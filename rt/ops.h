@@ -26,14 +26,16 @@ constexpr int IHEADS = 4, IDIM = 128;   // indexer q heads (one k head), head si
 // a page's indexer region, one layer: KP raw keys, then KP / IBLK block keys, then each token's rotary position (3 floats)
 constexpr int IPAGE = (KP + KP / IBLK) * IDIM + 3 * KP;
 
-// The recurrent state (GDN state, conv tails, n-gram history) of the first n2 slots has two buffers (MTP drafts): a
-// rejected draft falls back to the state after the segment's token ckpt, which the kernels also write to the other.
-// Buffer index of slot s: s < n2 ? 2 s + buf : n2 + s.
+// The recurrent state (GDN state, conv tails, n-gram history) of the first n2 slots has nb buffers (MTP drafts): the
+// kernels also write the state after each of a segment's tokens from ckpt on, but its last, to the next buffers in
+// turn, so a step that keeps its first acc tokens of n continues from buffer (buf + acc) % nb (acc < n), a rejected
+// draft falling back to the state before it. Buffer index of slot s: s < n2 ? nb s + buf : n2 (nb - 1) + s.
 struct Meta {
     int T;      // tokens
     int nseg;   // segments
     int nlog;   // logit rows
-    int n2;     // slots with two state buffers
+    int n2;     // slots with nb state buffers
+    int nb;     // state buffers of such a slot (2: one draft a step)
 
     // per token
     int pos[MT];     // position in its sequence
@@ -46,7 +48,8 @@ struct Meta {
     int sn[MS];      // rows
     int sslot[MS];   // slot
     int sbuf[MS];    // the slot's current state buffer
-    int ckpt[MS];    // checkpoint token: the state after it goes to the other buffer (-1: none)
+    int ckpt[MS];    // first checkpoint token: the state after it and each later token but the last goes to the
+                     // next buffers in turn (-1: none)
     int poff[MS];    // its first entry in page
 
     int lrow[MS];          // rows whose logits are computed
@@ -63,16 +66,21 @@ inline size_t meta_bytes(const Meta& m) {
 inline void meta_init(Meta& m) {
     m.npages = 0;
     m.maxpos = 0;
+    m.nb = 2;
     m.rope_factor = yarn_factor;
     m.rope_original = yarn_original;
 }
 
 // y[r] = x[r] / rms(x[r]) * w[(r % wmod)] (w may be null), rows of n with strides ldx / ldy
 void op_rms(const float* x, int ldx, float* y, int ldy, const float* w, int wmod, int rows, int n, float eps, cudaStream_t st);
+// op_rms (wmod 1) then op_sigmul(y, z) in one launch: the GDN output's gated norm (z rows of ldy, as y)
+void op_rms_gate(const float* x, int ldx, float* y, int ldy, const float* w, int rows, int n, float eps, const float* z, cudaStream_t st);
 // Y[M][N] = X[M][K] W[N][K]^T, W float type wt: 0 f32, 1 f16, 2 bf16
 void op_gemvf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, cudaStream_t st);
-// decode-sized bf16 GEMV, M <= 8: Y1[M][N1] = X W1^T and (N2 > 0) Y2[M][N2] = X W2^T in one launch; false if not applicable
-bool op_gemvb(const void* W1, int N1, float* Y1, const void* W2, int N2, float* Y2, const float* X, int M, int K, cudaStream_t st);
+// decode-sized bf16 GEMV, M <= 8: Y1[M][N1] = X W1^T and (N2 > 0) Y2[M][N2] = X W2^T in one launch; false if not applicable.
+// silu1 > 0: then Y1 = op_silu_scale(Y1, silu1) in the same launch
+bool op_gemvb(const void* W1, int N1, float* Y1, const void* W2, int N2, float* Y2, const float* X, int M, int K, cudaStream_t st,
+              float silu1 = 0);
 void op_silu_scale(float* x, size_t n, float scale, cudaStream_t st);
 // GR read tail: x[t][i] = mean_c sigmoid(G[t][c][i]) * Rh[t][c][i]
 // Optional s: also transform the inject logits to 2 sigmoid(s / 4).
@@ -126,8 +134,13 @@ void op_gather_rows(const float* R, int ld, int n, float* out, const Meta* m, cu
 void op_gather_idx(const float* x, int ld, const int* idx, int n, float* out, cudaStream_t st);
 // R[t][c] += y[t] for the 4 branches c (the MTP layer's input: the embedding branch on every stream)
 void op_add_streams(float* R, const float* y, int T, cudaStream_t st);
-// out[r] = the first index of the maximum of row r (rows of n floats), through map[] if given
-void op_argmax_rows(const float* x, int rows, int n, const int* map, int* out, cudaStream_t st);
+// out[r] = the first index of the maximum of row r (rows of n floats), through map[] if given; prob[r] (if given) its
+// softmax probability. With scratch (rows * ARGMAX_SCRATCH floats) many blocks share a row: wide rows (a vocabulary)
+constexpr int ARGMAX_SCRATCH = 64 * 3;
+void op_argmax_rows(const float* x, int rows, int n, const int* map, int* out, cudaStream_t st, float* prob = nullptr,
+                    float* scratch = nullptr);
+// out[i] = the bf16 row inv[ids[i]] of table (rows of n; zeros for -1), i < rows: chained MTP drafts' embeddings
+void op_embed_rows(const uint16_t* table, const int* inv, const int* ids, int rows, int n, float* out, cudaStream_t st);
 void op_swiglu(float* g, const float* u, size_t n, cudaStream_t st);
 // y[t] = yr[t] (the CPU's experts, mapped host memory in format yrt (0 f32, 1 f16, 2 bf16), read only if *nmiss)
 // + yg[t] (if yg) + sigmoid(gs[t]) * ys[t]

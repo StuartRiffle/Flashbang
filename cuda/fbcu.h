@@ -19,6 +19,7 @@ enum CuPath { CU_AUTO, CU_MMA, CU_GEMV };
 bool cu_supported(int w);                                      // weight type w has a GPU kernel
 void cu_init();                                                // on each device before use: the IQ codebooks, the split-K workspace
 void cu_quant(int w, const float* A, int M, int K, CuAct a);   // M * K % 256 == 0
+int cu_act(int w);   // the activation format cu_quant writes for w: types with equal values can share one cu_quant
 // path CU_AUTO: GEMV for M <= 8, else tensor-core MMA. W: 16-byte aligned, 16 bytes of readable tail padding.
 void cu_gemm(int w, const uint8_t* W, size_t ldw, CuAct a, float* C, int M, int N, int K, int path);
 // grouped GEMV (MoE): group g < *ng (device; launched for gmax groups) multiplies W + gslot[g] * wstride (N rows of

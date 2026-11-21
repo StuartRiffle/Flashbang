@@ -8,7 +8,7 @@
 //           streams sequences, gen tokens each, no front end, then a throughput summary
 //           [--late <file: a line of token ids> [--late-at 10]]: that prompt arrives late-at seconds into the measured
 //           pass; decode rates and token gaps before and during its prefill
-//   kbench: [--op all|list|<op,...>] [--T 1,8,256] [--reps 20] [--pos 2048] [--json <file>] [--graph 0|1]
+//   kbench: [--op all|list|<op,...>] [--T 1,8,256] [--reps 20] [--pos 2048] [--json <file>] [--graph 0|1] [--cold 0|1]
 //           GPU ops one at a time on the model's weights
 //   vision: --image <file: int32 width, height, then RGB bytes> -> <file>.f32, the encoder's embeddings
 //   histograms: every tensor's sorted values, a JSON line each (tool/histograms.py)
@@ -575,6 +575,8 @@ int main(int argc, char** argv) {
             ka.json = v;
         else if (a == "--graph")
             ka.graph = atoi(v.c_str());
+        else if (a == "--cold")
+            ka.cold = atoi(v.c_str());
         else if (a == "--streams")
             streams = atoi(v.c_str());
         else if (a == "--gen")
@@ -830,6 +832,17 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    if (!dense) {   // the MTP chain: its drafts' embeddings are the draft vocabulary's rows
+        qfn::mtp_depth = has_mtp && !dvoc.empty() ? std::clamp(cfg.i("mtp_depth"), 1, 4) : 1;
+        qfn::mtp_min_p = (float)atof(cfg.s("mtp_min_p").c_str());
+        qfn::mtp_q8 = cfg.b("mtp_q8");
+        qfn::mtp_head_q4 = cfg.b("mtp_head_q4") && !dvoc.empty();
+        if (qfn::mtp_depth > 1)
+            printf("MTP chain: up to %d drafts a step, each after the first at a draft-head probability of %.2f or more\n",
+                   qfn::mtp_depth, qfn::mtp_min_p);
+    }
+    const int nbuf = dense ? 2 : qfn::mtp_depth + 1;   // a drafting slot's recurrent-state buffers
 
     // The vision encoder in the archive (or beside a loose manifest); its projection must match the model's width.
     vis::Encoder venc;
@@ -1727,7 +1740,10 @@ int main(int argc, char** argv) {
                 continue;
 
             const int dev = m->g->device, g0 = M::gdn_before(m->l0);
-            const size_t b = slot < m->n2 ? (size_t)slot * 2 + (sbuf & 1) : (size_t)m->n2 + slot;   // the current buffer
+            int nb = 2;   // a drafting slot's buffers
+            if constexpr (requires(M * x) { x->nbuf; })
+                nb = m->nbuf;
+            const size_t b = slot < m->n2 ? (size_t)slot * nb + sbuf % nb : (size_t)m->n2 * (nb - 1) + slot;   // the current buffer
             ps->push_back({ dev, (uint8_t*)m->S + b * m->sS * sb, m->sS * sb, h + g0 * M::SW * sb });
             ps->push_back({ dev, (uint8_t*)(m->ctail + b * m->sC), m->sC * 4, h + oC + g0 * M::CW * 4 });
             if constexpr (M::PB > 0)
@@ -1921,7 +1937,16 @@ int main(int argc, char** argv) {
             const bool draft = sample && q->draft >= 0 && q->mtp_ok && q->slot < n2 && (int)act.size() <= mtp_streams() &&
                                q->toks.size() + 3 <= (size_t)qfn::CTX && q->toks.size() + 2 <= room;
             if (draft) {
-                add(q, { q->next, q->draft }, 2, false);
+                vector<int> tk{ q->next, q->draft };
+                for (int d : q->more) {   // the chain's further drafts, while the step, the pages and the context hold them
+                    const size_t n = tk.size() + 1;
+                    if (T + (int)n > qfn::TMAX || nl + (int)n > qfn::LMAX || q->toks.size() + n > room || q->toks.size() + n + 1 > (size_t)qfn::CTX)
+                        break;
+                    tk.push_back(d);
+                }
+
+                const int n = (int)tk.size();
+                add(q, std::move(tk), n, false);
                 segs->back().draft = q->draft;
             } else {
                 add(q, { q->next }, 1, false);
@@ -2067,12 +2092,13 @@ int main(int argc, char** argv) {
                 g.sq->chain.reset();
             g.sq->toks.insert(g.sq->toks.end(), g.tok.begin(), g.tok.begin() + n);
             if (g.draft >= 0) {
-                pump.n_draft++;
-                pump.n_accept += g.acc == 2;
-                pump.all_draft++;
-                pump.all_accept += g.acc == 2;
-                if (g.acc == 1)
-                    g.sq->sbuf ^= 1;
+                const int nd = (int)g.tok.size() - 1;
+                pump.n_draft += nd;
+                pump.n_accept += g.acc - 1;
+                pump.all_draft += nd;
+                pump.all_accept += g.acc - 1;
+                if (g.acc <= nd)
+                    g.sq->sbuf = (g.sq->sbuf + g.acc) % nbuf;   // the state after its last kept token
             }
         }
 
@@ -2583,6 +2609,7 @@ int main(int argc, char** argv) {
             q->next = -1;
             q->fresh = true;
             q->draft = -1;
+            q->more.clear();
             q->sbuf = 0;
             q->mtp_ok = true;
             q->blob.reset();
@@ -3272,7 +3299,14 @@ int main(int argc, char** argv) {
                     if (q->think >= 0 && q->gen >= q->think && !std::binary_search(q->partial.begin(), q->partial.end(), q->next))
                         q->think = -1;
                 };
-                for (int t : { g.out, g.acc == 2 ? g.out2 : -1 }) {
+                vector<int> outs = g.outs;   // the kept rows' samples (a dense model's step: out, out2)
+                if (outs.empty()) {
+                    outs.push_back(g.out);
+                    if (g.acc == 2)
+                        outs.push_back(g.out2);
+                }
+
+                for (int t : outs) {
                     if (t < 0 || done)
                         continue;
 
@@ -3302,6 +3336,11 @@ int main(int argc, char** argv) {
                 if (!done) {
                     spend();
                     q->draft = forced || (q->think < 0 && !q->close.empty()) ? -1 : g.mdraft;   // a sample's draft
+                    // the chain's further drafts: not with presence or frequency penalties (a row's would need every
+                    // sample before it), nor while a reasoning budget may force a token
+                    q->more.clear();
+                    if (q->draft >= 0 && q->think < 0 && q->close.empty() && !q->smp.presence && !q->smp.frequency)
+                        q->more = g.mmore;
                 }
                 // the end of its prompt, unless a cache point is a few tokens before it (a chat's generation prompt:
                 // running them again costs a step, a snapshot another copy of the slot's state)

@@ -93,7 +93,11 @@ python tool\load.py --n 16                                        the same throu
 - **MTP**: drafts pay while the GPUs have slack (light load) and cost VRAM (the layer, the draft head, second state
   buffers). `mtp_streams` sets the cutoff; `--mtp 0` for throughput-only serving. A dense model's automatic cutoff
   is 6 or 64, by its 8-row / 4-row GEMV time ratio against 1.15; near that ratio neither is clearly right, so measure
-  4, 8 and 16 streams and pin `mtp_streams` in the model's section.
+  4, 8 and 16 streams and pin `mtp_streams` in the model's section. `mtp_depth` 2-4 chains more drafts a step: on 4x
+  RTX 4090 (QFN Q3, greedy, one stream) tokens per step rose from 1.65 to 1.83-1.94 but each further verified row cost
+  about 2 ms a step (the experts it routes to), so 123.5 tok/s fell to 117-119 (`mtp_min_p` 0.5 to 0.85).
+  `mtp_q8` / `mtp_head_q4` cut the MTP pass about a fifth (0.72 -> 0.57 ms on a 3090, one row) without changing the
+  output; the Q4_0 head may draft slightly worse.
 - **Prefill**: a chunk touches nearly every expert of a layer, so single-stream prefill is bound by the CPU experts
   under the cpu policy. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to hurt.
 - **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own
@@ -168,8 +172,10 @@ rt\flashbang.exe --mode kbench --op attn,gdn --T 1,8,256     median and min of 2
 
 Real weights (layer 0's GDN, layer 3's attention, the lm head) with random activations; ops that modify state get
 it restored. `--pos` sets the attention context (2048), `--json out.jsonl` appends results. On Windows a kernel launch
-costs about 10 µs; decode-sized steps run as CUDA graphs in the engine, so use `--graph 1` for T <= 16. Add an op to
-the table in `rt/kbench.h` to benchmark it (QFN only).
+costs about 10 µs; decode-sized steps run as CUDA graphs in the engine, so use `--graph 1` for T <= 16. Repeated runs
+keep one layer's weights in L2 (72 MB on a 4090), which the engine never does: `--cold 1` (with `--graph 1`) evicts L2
+before each run and subtracts the evictions' time, so the weights come from DRAM. Add an op to the table in
+`rt/kbench.h` to benchmark it (QFN only).
 
 ### 4.2 sass.py and ncu.py
 

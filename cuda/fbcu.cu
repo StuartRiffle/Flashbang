@@ -1167,6 +1167,15 @@ void cu_quant(int w, const float* A, int M, int K, CuAct a) {
 #undef X
 }
 
+int cu_act(int w) {
+#define X(T)                                                                                                                               \
+    if (w == T)                                                                                                                            \
+        return (Fmt<T>::SG < 32 ? 32 : Fmt<T>::SG) << 8 | (Fmt<T>::MIN ? Fmt<T>::G : 0);
+    CU_TYPES(X)
+#undef X
+    return -1;
+}
+
 template <int T> static void launch(const uint8_t* W, size_t ldw, CuAct a, float* C, int M, int N, int K, int path) {
     if (path == CU_GEMV || (path == CU_AUTO && M <= 8)) {
         for (int m0 = 0; m0 < M; m0 += 8) {   // up to 8 rows per pass

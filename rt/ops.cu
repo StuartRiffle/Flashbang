@@ -102,6 +102,39 @@ __global__ void k_rms4(const float* x, int ldx, float* y, int ldy, const float* 
     }
 }
 
+// k_rms4 with the GDN output gate: y = rms(x) w * sigm(z), z rows of ldy as y (op_rms then op_sigmul, one launch)
+__global__ void k_rms4_gate(const float* x, int ldx, float* y, int ldy, const float* w, int n, float eps, const float* z) {
+    const float* xr = x + (size_t)blockIdx.x * ldx;
+    float* yr = y + (size_t)blockIdx.x * ldy;
+    const float* zr = z + (size_t)blockIdx.x * ldy;
+    float ss = 0;
+    for (int i = 4 * threadIdx.x; i < n; i += 4 * blockDim.x) {
+        const float4 v = *(const float4*)(xr + i);
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+
+    const float r = rsqrtf(block_sum(ss) / n + eps);
+    for (int i = 4 * threadIdx.x; i < n; i += 4 * blockDim.x) {
+        const float4 v = *(const float4*)(xr + i), g = *(const float4*)(w + i), q = *(const float4*)(zr + i);
+        float4 o = make_float4(v.x * r * g.x, v.y * r * g.y, v.z * r * g.z, v.w * r * g.w);
+        o.x *= sigm(q.x);
+        o.y *= sigm(q.y);
+        o.z *= sigm(q.z);
+        o.w *= sigm(q.w);
+        *(float4*)(yr + i) = o;
+    }
+}
+
+void op_rms_gate(const float* x, int ldx, float* y, int ldy, const float* w, int rows, int n, float eps, const float* z, cudaStream_t st) {
+    if ((n | ldx | ldy) % 4 == 0 && n / 4 <= 1024 && (((uintptr_t)x | (uintptr_t)y | (uintptr_t)w | (uintptr_t)z) & 15) == 0) {
+        cu_launch(k_rms4_gate, rows, (n / 4 + 31) / 32 * 32, 0, st, x, ldx, y, ldy, w, n, eps, z);
+        return;
+    }
+
+    op_rms(x, ldx, y, ldy, w, 1, rows, n, eps, st);
+    op_sigmul(y, z, (size_t)rows * ldy, st);
+}
+
 void op_rms(const float* x, int ldx, float* y, int ldy, const float* w, int wmod, int rows, int n, float eps, cudaStream_t st) {
     if ((n | ldx | ldy) % 4 == 0 && (((uintptr_t)x | (uintptr_t)y | (uintptr_t)w) & 15) == 0) {
         int th = n / 4;
@@ -351,10 +384,11 @@ void op_gemvf(const void* W, int wt, const float* X, float* Y, int M, int N, int
 
 // decode-sized bf16 GEMV (M <= MT rows): groups of G threads, each group RN output rows, 16-byte weight loads, U loads
 // per row in flight. Rows [0, N1) come from W1 into Y1 (stride N1), rows [N1, N) from W2 into Y2 (stride N - N1): two
-// matrices over the same input in one launch
+// matrices over the same input in one launch. silu1 > 0: Y1's outputs become v sigm(v), v = the sum * silu1 (the GR read's
+// SiLU, as op_silu_scale)
 template <int G, int RN, int MT>
 __global__ void __launch_bounds__(256) k_gemvb(const uint16_t* W1, const uint16_t* W2, int N1, int N, const float* X, float* Y1,
-                                               float* Y2, int M, int K) {
+                                               float* Y2, int M, int K, float silu1) {
     constexpr int U = 4, NW = 256 / 32;
     const int grp = threadIdx.x / G, t = threadIdx.x % G, K8 = K / 8;
     const int n0 = (blockIdx.x * (256 / G) + grp) * RN;
@@ -416,8 +450,13 @@ __global__ void __launch_bounds__(256) k_gemvb(const uint16_t* W1, const uint16_
             for (int w = 0; w < G / 32; w++)
                 s += red[grp * (G / 32) + w][t];
             const int r = t / MT, m = t % MT, n = n0 + r;
-            if (n < N && m < M)
+            if (n < N && m < M) {
+                if (n < N1 && silu1 > 0) {
+                    s *= silu1;
+                    s *= sigm(s);
+                }
                 (n < N1 ? Y1 + (size_t)m * N1 + n : Y2 + (size_t)m * (N - N1) + n - N1)[0] = s;
+            }
         }
     } else if (!t) {
 #pragma unroll
@@ -425,47 +464,56 @@ __global__ void __launch_bounds__(256) k_gemvb(const uint16_t* W1, const uint16_
 #pragma unroll
             for (int m = 0; m < MT; m++) {
                 const int n = n0 + r;
-                if (n < N && m < M)
-                    (n < N1 ? Y1 + (size_t)m * N1 + n : Y2 + (size_t)m * (N - N1) + n - N1)[0] = acc[r][m];
+                if (n < N && m < M) {
+                    float v = acc[r][m];
+                    if (n < N1 && silu1 > 0) {
+                        v *= silu1;
+                        v *= sigm(v);
+                    }
+                    (n < N1 ? Y1 + (size_t)m * N1 + n : Y2 + (size_t)m * (N - N1) + n - N1)[0] = v;
+                }
             }
     }
 }
 
 template <int G, int RN>
-static void gemvb(const void* W1, const void* W2, int N1, int N, const float* X, float* Y1, float* Y2, int M, int K, cudaStream_t st) {
+static void gemvb(const void* W1, const void* W2, int N1, int N, const float* X, float* Y1, float* Y2, int M, int K, cudaStream_t st,
+                  float silu1) {
     const unsigned nb = blocks(N, 256 / G * RN);
     auto* a = (const uint16_t*)W1;
     auto* b = (const uint16_t*)W2;
     if (M == 1)
-        cu_launch(k_gemvb<G, RN, 1>, nb, 256, 0, st, a, b, N1, N, X, Y1, Y2, M, K);
+        cu_launch(k_gemvb<G, RN, 1>, nb, 256, 0, st, a, b, N1, N, X, Y1, Y2, M, K, silu1);
     else if (M == 2)
-        cu_launch(k_gemvb<G, RN, 2>, nb, 256, 0, st, a, b, N1, N, X, Y1, Y2, M, K);
+        cu_launch(k_gemvb<G, RN, 2>, nb, 256, 0, st, a, b, N1, N, X, Y1, Y2, M, K, silu1);
     else if (M <= 4)
-        cu_launch(k_gemvb<G, RN, 4>, nb, 256, 0, st, a, b, N1, N, X, Y1, Y2, M, K);
+        cu_launch(k_gemvb<G, RN, 4>, nb, 256, 0, st, a, b, N1, N, X, Y1, Y2, M, K, silu1);
     else
-        cu_launch(k_gemvb<G, RN, 8>, nb, 256, 0, st, a, b, N1, N, X, Y1, Y2, M, K);
+        cu_launch(k_gemvb<G, RN, 8>, nb, 256, 0, st, a, b, N1, N, X, Y1, Y2, M, K, silu1);
 }
 
 template <int G>
-static void gemvb_g(const void* W1, const void* W2, int N1, int N, const float* X, float* Y1, float* Y2, int M, int K, cudaStream_t st) {
+static void gemvb_g(const void* W1, const void* W2, int N1, int N, const float* X, float* Y1, float* Y2, int M, int K, cudaStream_t st,
+                    float silu1) {
     if (blocks(N, 256 / G * 2) >= 160)   // two rows a group while that still leaves blocks for every SM
-        gemvb<G, 2>(W1, W2, N1, N, X, Y1, Y2, M, K, st);
+        gemvb<G, 2>(W1, W2, N1, N, X, Y1, Y2, M, K, st, silu1);
     else
-        gemvb<G, 1>(W1, W2, N1, N, X, Y1, Y2, M, K, st);
+        gemvb<G, 1>(W1, W2, N1, N, X, Y1, Y2, M, K, st, silu1);
 }
 
-bool op_gemvb(const void* W1, int N1, float* Y1, const void* W2, int N2, float* Y2, const float* X, int M, int K, cudaStream_t st) {
+bool op_gemvb(const void* W1, int N1, float* Y1, const void* W2, int N2, float* Y2, const float* X, int M, int K, cudaStream_t st,
+              float silu1) {
     if (M < 1 || M > 8 || K % 8 || (((uintptr_t)W1 | (uintptr_t)W2 | (uintptr_t)X) & 15))
         return false;
     const int N = N1 + N2, q = std::max(8, K / 8 / 4);   // about 4 loads a thread per row
     if (q >= 256)
-        gemvb_g<256>(W1, W2, N1, N, X, Y1, Y2, M, K, st);
+        gemvb_g<256>(W1, W2, N1, N, X, Y1, Y2, M, K, st, silu1);
     else if (q >= 64)
-        gemvb_g<64>(W1, W2, N1, N, X, Y1, Y2, M, K, st);
+        gemvb_g<64>(W1, W2, N1, N, X, Y1, Y2, M, K, st, silu1);
     else if (q >= 32)
-        gemvb_g<32>(W1, W2, N1, N, X, Y1, Y2, M, K, st);
+        gemvb_g<32>(W1, W2, N1, N, X, Y1, Y2, M, K, st, silu1);
     else
-        gemvb_g<8>(W1, W2, N1, N, X, Y1, Y2, M, K, st);
+        gemvb_g<8>(W1, W2, N1, N, X, Y1, Y2, M, K, st, silu1);
     return true;
 }
 
@@ -531,10 +579,16 @@ static unsigned segs(int T) {
     return T < MS ? T : MS;
 }   // grid.y over segments (a segment has >= 1 row)
 
-// element offset of segment s's recurrent state in buffer (current ^ other) of its slot, stride per buffer
-__device__ __forceinline__ size_t sbase(const Meta* m, int s, size_t stride, int other) {
-    const int slot = m->sslot[s];
-    return (slot < m->n2 ? (size_t)slot * 2 + ((m->sbuf[s] ^ other) & 1) : (size_t)m->n2 + slot) * stride;
+// element offset of segment s's recurrent state in buffer (current + ahead) % nb of its slot, stride per buffer
+__device__ __forceinline__ size_t sbase(const Meta* m, int s, size_t stride, int ahead) {
+    const int slot = m->sslot[s], nb = m->nb;
+    return (slot < m->n2 ? (size_t)slot * nb + (m->sbuf[s] + ahead) % nb : (size_t)m->n2 * (nb - 1) + slot) * stride;
+}
+
+// the buffer ahead of the current one that takes the state after token t of segment s (0: not a checkpoint)
+__device__ __forceinline__ int ckpt_ahead(const Meta* m, int s, int t) {
+    const int k = t - m->s0[s] - m->ckpt[s];
+    return m->ckpt[s] >= 0 && k >= 0 && t < m->s0[s] + m->sn[s] - 1 ? k + 1 : 0;
 }
 
 __global__ void k_conv_silu(float* x, float* tail, size_t tstride, const float* w, int C, const Meta* m) {
@@ -542,7 +596,7 @@ __global__ void k_conv_silu(float* x, float* tail, size_t tstride, const float* 
     if (c >= C || s >= m->nseg)
         return;
 
-    float *tl = tail + sbase(m, s, tstride, 0), *ck = tail + sbase(m, s, tstride, 1);   // the tail, the checkpoint's
+    float* tl = tail + sbase(m, s, tstride, 0);
     float t0 = tl[c], t1 = tl[C + c], t2 = tl[2 * C + c];
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     for (int t = m->s0[s], e = t + m->sn[s]; t < e; t++) {
@@ -551,7 +605,8 @@ __global__ void k_conv_silu(float* x, float* tail, size_t tstride, const float* 
         t1 = t2;
         t2 = in;
         x[(size_t)t * C + c] = o * sigm(o);
-        if (t - m->s0[s] == m->ckpt[s]) {
+        if (const int k = ckpt_ahead(m, s, t)) {
+            float* ck = tail + sbase(m, s, tstride, k);
             ck[c] = t0;
             ck[C + c] = t1;
             ck[2 * C + c] = t2;
@@ -611,8 +666,7 @@ template <int ST> __global__ void __launch_bounds__(GJ* GG) k_gdn(const float* q
     const int jj = threadIdx.x % GJ, g = threadIdx.x / GJ, j = blockIdx.x % (GD / GJ) * GJ + jj, i0 = g * GI, kh = h % GK;
     const int QKV = 2 * GK * GD + gv * GD;
     __shared__ float qs[GD], ks[GD], red[GG][GJ];
-    const size_t sh = sbase(m, sg, sstride, 0) + (size_t)h * GD * GD, sk = sbase(m, sg, sstride, 1) + (size_t)h * GD * GD;
-    const int ck = m->s0[sg] + m->ckpt[sg];   // the checkpoint token (a row index; before s0 when there is none)
+    const size_t sh = sbase(m, sg, sstride, 0) + (size_t)h * GD * GD;
     float s[GI];
 #pragma unroll
     for (int ii = 0; ii < GI; ii++)
@@ -662,7 +716,8 @@ template <int ST> __global__ void __launch_bounds__(GJ* GG) k_gdn(const float* q
             y[(size_t)t * gv * GD + h * GD + j] = acc * scale;
         }
 
-        if (t == ck) {
+        if (const int k = ckpt_ahead(m, sg, t)) {
+            const size_t sk = sbase(m, sg, sstride, k) + (size_t)h * GD * GD;
 #pragma unroll
             for (int ii = 0; ii < GI; ii++)
                 sstore<ST>(S, sk + (i0 + ii) * GD + j, s[ii]);
@@ -1447,7 +1502,7 @@ void op_add_streams(float* R, const float* y, int T, cudaStream_t st) {
 }
 
 // one block per row: each thread's best (first on ties), then a block reduction
-__global__ void k_argmax_rows(const float* x, int n, const int* map, int* out) {
+__global__ void k_argmax_rows(const float* x, int n, const int* map, int* out, float* prob) {
     __shared__ float bv[32];
     __shared__ int bi[32];
     const float* r = x + (size_t)blockIdx.x * n;
@@ -1485,12 +1540,154 @@ __global__ void k_argmax_rows(const float* x, int n, const int* map, int* out) {
         }
 
         out[blockIdx.x] = map ? map[ix] : ix;
+        bv[0] = v;
+    }
+
+    if (!prob)
+        return;
+    __syncthreads();
+    const float mx = bv[0];
+    float se = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        se += __expf(r[i] - mx);
+    se = block_sum(se);
+    if (threadIdx.x == 0)
+        prob[blockIdx.x] = 1.f / se;
+}
+
+// the wide path: AB blocks per row each find their chunk's maximum (the first index of it), and the sum of exp(x - it)
+// for the probability; then one block per row merges them. Scratch: AB * 3 floats a row.
+constexpr int AB = 64;
+
+__global__ void k_argmax_part(const float* x, int n, float* part, bool prob) {
+    __shared__ float bv[8], bs[8];
+    __shared__ int bi[8];
+    const int row = blockIdx.y, b = blockIdx.x, l = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const float* r = x + (size_t)row * n;
+    const int lo = (int)((long long)n * b / AB), hi = (int)((long long)n * (b + 1) / AB);
+    float v = -INFINITY;
+    int ix = 0x7fffffff;
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x)
+        if (r[i] > v) {
+            v = r[i];
+            ix = i;
+        }
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, ix, o);
+        if (ov > v || (ov == v && oi < ix)) {
+            v = ov;
+            ix = oi;
+        }
+    }
+    if (!l) {
+        bv[w] = v;
+        bi[w] = ix;
+    }
+    __syncthreads();
+    v = bv[0];
+    ix = bi[0];
+    for (int k = 1; k < (int)(blockDim.x >> 5); k++)
+        if (bv[k] > v || (bv[k] == v && bi[k] < ix)) {
+            v = bv[k];
+            ix = bi[k];
+        }
+
+    float s = 0;
+    if (prob) {
+        for (int i = lo + threadIdx.x; i < hi; i += blockDim.x)
+            s += __expf(r[i] - v);
+        for (int o = 16; o; o >>= 1)
+            s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (!l)
+            bs[w] = s;
+        __syncthreads();
+        s = 0;
+        for (int k = 0; k < (int)(blockDim.x >> 5); k++)
+            s += bs[k];
+    }
+
+    if (threadIdx.x == 0) {
+        float* p = part + ((size_t)row * AB + b) * 3;
+        p[0] = v;
+        p[1] = __int_as_float(ix);
+        p[2] = s;
     }
 }
 
-void op_argmax_rows(const float* x, int rows, int n, const int* map, int* out, cudaStream_t st) {
+__global__ void k_argmax_fin(const float* part, const int* map, int* out, float* prob) {
+    __shared__ float bv[AB / 32];
+    __shared__ int bi[AB / 32];
+    __shared__ float gm;
+    const float* p = part + ((size_t)blockIdx.x * AB + threadIdx.x) * 3;
+    float v = p[0], s = p[2];
+    int ix = __float_as_int(p[1]);
+    const float v0 = v;
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, ix, o);
+        if (ov > v || (ov == v && oi < ix)) {
+            v = ov;
+            ix = oi;
+        }
+    }
+    const int l = threadIdx.x & 31, w = threadIdx.x >> 5;
+    if (!l) {
+        bv[w] = v;
+        bi[w] = ix;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        v = bv[0];
+        ix = bi[0];
+        for (int k = 1; k < AB / 32; k++)
+            if (bv[k] > v || (bv[k] == v && bi[k] < ix)) {
+                v = bv[k];
+                ix = bi[k];
+            }
+        out[blockIdx.x] = map ? map[ix] : ix;
+        gm = v;
+    }
+
+    if (!prob)
+        return;
+    __syncthreads();
+    float e = v0 > -INFINITY ? s * __expf(v0 - gm) : 0.f;   // this block's sum at the row's maximum
+    for (int o = 16; o; o >>= 1)
+        e += __shfl_xor_sync(0xffffffffu, e, o);
+    __shared__ float bs[AB / 32];
+    if (!l)
+        bs[w] = e;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0;
+        for (int k = 0; k < AB / 32; k++)
+            t += bs[k];
+        prob[blockIdx.x] = 1.f / t;
+    }
+}
+
+void op_argmax_rows(const float* x, int rows, int n, const int* map, int* out, cudaStream_t st, float* prob, float* scratch) {
+    if (rows <= 0)
+        return;
+    if (!scratch) {
+        cu_launch(k_argmax_rows, rows, 1024, 0, st, x, n, map, out, prob);
+        return;
+    }
+
+    cu_launch(k_argmax_part, dim3(AB, rows), 256, 0, st, x, n, scratch, prob != nullptr);
+    cu_launch(k_argmax_fin, rows, AB, 0, st, (const float*)scratch, map, out, prob);
+}
+
+__global__ void k_embed_rows(const uint16_t* table, const int* inv, const int* ids, int n, float* out) {
+    const int r = inv[ids[blockIdx.x]];
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        out[(size_t)blockIdx.x * n + i] = r < 0 ? 0.f : __uint_as_float((uint32_t)table[(size_t)r * n + i] << 16);
+}
+
+void op_embed_rows(const uint16_t* table, const int* inv, const int* ids, int rows, int n, float* out, cudaStream_t st) {
     if (rows > 0)
-        cu_launch(k_argmax_rows, rows, 1024, 0, st, x, n, map, out);
+        cu_launch(k_embed_rows, rows, 256, 0, st, table, inv, ids, n, out);
 }
 
 // transfer formats: f32 <-> f16 / bf16
@@ -1850,7 +2047,7 @@ __global__ void k_ple_conv(float* R, const float* vt, const float* u, float* his
     if (c >= DR || s >= m->nseg)
         return;
 
-    float* ck = hist + sbase(m, s, hstride, 1);   // the checkpoint's history
+    float* const all = hist;   // every buffer: the checkpoints' histories
     hist += sbase(m, s, hstride, 0);
     float r[9];
 #pragma unroll
@@ -1868,7 +2065,8 @@ __global__ void k_ple_conv(float* R, const float* vt, const float* u, float* his
         for (int i = 0; i < 8; i++)
             r[i] = r[i + 1];
         r[8] = cur;
-        if (t - m->s0[s] == m->ckpt[s]) {
+        if (const int k = ckpt_ahead(m, s, t)) {
+            float* ck = all + sbase(m, s, hstride, k);
 #pragma unroll
             for (int i = 0; i < 9; i++)
                 ck[(size_t)i * DR + c] = r[i];

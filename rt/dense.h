@@ -134,6 +134,7 @@ struct Model {
     float* me = nullptr;                 // the next tokens' embeddings
     int* mrow = nullptr;                 // per MTP row: its row of X
     int* dids = nullptr;                 // the drafts
+    float* amx = nullptr;                // the draft argmax's scratch
     Meta* mm = nullptr;                  // its metadata
     Meta* hmm = nullptr;                 // host staging of mm, mrow, dids and the embeddings
     int* hmrow = nullptr;
@@ -266,6 +267,7 @@ struct Model {
             me = dv(T2 * D, "MTP workspace: me");
             mrow = (int*)dv(T2, "MTP workspace: mrow");
             dids = (int*)dv(LMAX, "MTP workspace: dids");
+            amx = dv(LMAX * ARGMAX_SCRATCH, "MTP workspace: amx");
             mm = (Meta*)dv(sizeof(Meta) / 4, "MTP workspace: mm");
         }
     }
@@ -552,10 +554,10 @@ struct Model {
         op_rms(Xg, D, Xg, D, (const float*)mtp.head_norm.p, 1, nf, D, eps, st);
         if (dvoc.empty()) {
             gemm(out, Xg, logits, nf, st);
-            op_argmax_rows(logits, nf, NV, nullptr, dids, st);
+            op_argmax_rows(logits, nf, NV, nullptr, dids, st, nullptr, amx);
         } else {
             gemm(dhead, Xg, logits, nf, st);
-            op_argmax_rows(logits, nf, dhead.N, dvmap, dids, st);
+            op_argmax_rows(logits, nf, dhead.N, dvmap, dids, st, nullptr, amx);
         }
     }
 

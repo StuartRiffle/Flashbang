@@ -124,10 +124,22 @@ struct Config {
             "the .flashbang.zip model package (one of model/models.h; a file name alone is looked for in FLASHBANG_MODEL_PATH, "
             "else .cache/flashbang/models in the home folder); a loose manifest.txt also works");
         add("mtp", "1", "restart", "Model and server", "bool", "",
-            "draft one token per step with the model's bundled MTP layer, verified in the next step");
+            "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth), verified in the next step");
         add("mtp_streams", "0", "drain", "Model and server", "int", "",
             "drafts only while at most this many streams run (MTP pays at light load; under load the GPUs are better used without), and "
             "that many slots keep a second state buffer (0: auto; 8, a dense model 6 or 64 from a startup GEMV benchmark)");
+        add("mtp_depth", "1", "restart", "Model and server", "int", "",
+            "MTP drafts a step at most (QFN with a draft vocabulary, up to 4): the MTP layer runs again on its own output for each "
+            "further draft, which runs while the draft head is at least mtp_min_p sure of it; a drafting slot keeps a state buffer "
+            "more per draft, the last GPU the draft vocabulary's embeddings (545 MiB)");
+        add("mtp_min_p", "0.5", "restart", "Model and server", "str", "",
+            "the draft head's probability a chained MTP draft needs to run (mtp_depth above 1)");
+        add("mtp_q8", "0", "restart", "Model and server", "bool", "",
+            "QFN: the MTP layer's bf16 matrices as Q8_0 copies (half their bytes; the drafts may change, the output does not: "
+            "every draft is verified)");
+        add("mtp_head_q4", "0", "restart", "Model and server", "bool", "",
+            "QFN: the MTP draft head (the draft vocabulary's rows of the lm head) as a Q4_0 copy (two thirds of its bytes; the "
+            "drafts may change, the output does not)");
         add("vision", "1", "restart", "Model and server", "bool", "",
             "the bundled vision encoder: images in chat requests; its weights and workspace take VRAM from its GPU (vision_gpu): from "
             "QFN's expert cache, from a dense model's slots");

@@ -216,7 +216,7 @@ loop:
   wait up to 2 ms for finished steps: commit tokens, reply, take snapshots
 ```
 
-- `build(w)`: one decode token per decoding sequence of wave w ([next, draft] when it may draft), then prompt chunks
+- `build(w)`: one decode token per decoding sequence of wave w ([next, draft, ..] when it may draft), then prompt chunks
   up to 256 tokens in all, at most `prefill_budget` beside decode tokens, at most 64 logit rows / segments. A chunk
   ends at the next cache point. Only positions its KV pages hold. A sequence in a step in flight is skipped.
 - Chained chunks (`prefill_overlap`, default 3 in flight per prompt, 1: off): while a prompt chunk runs, the prompt's
@@ -245,8 +245,19 @@ loop:
   waits at the back of the queue.
 - **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model's from a startup
   GEMV benchmark, 6 or 64). A sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). Drafting
-  slots (the first `mtp_streams`) keep a second recurrent-state buffer; a rejected draft falls back to it.
-  Sampling row 0 normally and keeping the draft only if it comes out is exact for any sampling.
+  slots (the first `mtp_streams`) keep `mtp_depth` + 1 recurrent-state buffers: the kernels also write the state after
+  each drafted step's tokens but its last to the next buffers in turn, and a step that keeps acc of its n tokens
+  continues from buffer (sbuf + acc) % that count, so a rejected draft falls back to the state before it. Sampling each
+  row normally and keeping its draft only if it comes out is exact for any sampling.
+- **MTP chain** (QFN, `mtp_depth` > 1, opt-in): the MTP pass runs the layer again on its own draft rows' residual and
+  their drafts' embeddings (the draft vocabulary's rows of `token_embd` in bf16 on the last GPU), one position further
+  each time, up to `mtp_depth` drafts; each draft after the first runs only while the draft head's probability is at
+  least `mtp_min_p`. A level whose position its sequence's pages (or the step's attention) do not reach runs at
+  position 0 of a trash page of the MTP KV cache and its draft is dropped. Not with presence or frequency penalties or
+  a reasoning budget that may force a token. Measured slower than one draft (TUNING.md 2.1).
+- **Lighter MTP** (QFN, opt-in, output unchanged: drafts are verified): `mtp_q8` uses Q8_0 copies of the MTP layer's
+  bf16 matrices (not the K = 320 hyper-connection ones), `mtp_head_q4` a Q4_0 copy of the draft head, both made at load
+  from the package. The draft argmax over the vocabulary runs in many blocks a row (`ARGMAX_SCRATCH`).
 
 Modes: `serve` (front end), `test` (goldens), `bench` (no front end), `kbench` (one GPU op at a time), `vision` (an
 image's embeddings), `models` (the model list). test, bench and kbench exit through `std::_Exit`: lane threads are
@@ -314,7 +325,7 @@ the file (head and tail of each tensor). `token_embd` stays in host memory: the 
 ### 6.4 Sequence state
 
 - **Slots** (`slots`, 0: auto): per stage the GDN states and conv tails of its layers, the n-gram history (QFN).
-  Buffer index of slot s: `s < n2 ? 2s + sbuf : n2 + s` (drafting slots have two).
+  Buffer index of slot s: `s < n2 ? nb s + sbuf : n2 (nb - 1) + s` (drafting slots have nb = `mtp_depth` + 1).
 - **KV pages** (`kv_pages`, 0: 12 a slot, at least one full `context`): 128 tokens, the same page numbers on every
   stage; a page holds that stage's attention layers' K/V rows, the MTP layer's rows, and QFN's indexer keys
   (`IPAGE` floats a layer). A sequence's page table travels in `Meta`. A free page that held tokens keeps its page

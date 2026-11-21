@@ -13,6 +13,7 @@ struct KbenchArgs {
     vector<int> T = { 1, 8, 256 };   // token counts
     int reps = 20;                   // timed runs per op and T
     int graph = 0;                   // time reps runs in one CUDA graph
+    int cold = 0;                    // with graph: evict L2 before each run (weights from DRAM, as the engine's layers)
     int pos = 2048;                  // the attention's positions end here
 };
 
@@ -340,6 +341,8 @@ inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
     printf("kbench: layer %d (GDN) and %d (attention) on GPU%d, lm head on GPU%d, positions up to %d, %d reps\n", lg, la, m->g->device,
            h->g->device, ka.pos, ka.reps);
     printf("%-14s %4s %11s %11s %9s\n", "op", "T", "us", "us_min", "GB/s");
+    std::map<int, void*> flushes;
+    const size_t flush_bytes = (size_t)256 << 20;
     for (int T : ka.T) {
         meta(T);
         CK(cudaSetDevice(m->g->device));
@@ -353,6 +356,9 @@ inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
 
             CK(cudaSetDevice(o.on->g->device));
             cudaStream_t st = cudaStreamPerThread;
+            void*& flush = flushes[o.on->g->device];   // --cold: L2 evictions, a buffer well past any L2
+            if (ka.cold && !flush)
+                CK(cudaMalloc(&flush, flush_bytes));
             IO io = o.io(T);
             vector<void*> saved;
             for (auto [p, n] : io) {
@@ -386,32 +392,49 @@ inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
                 CK(cudaEventCreate(&e1));
                 o.run(T, st);
                 if (ka.graph && !o.cpu) {   // reps runs in one CUDA graph, as the engine runs decode steps: no launch overhead
-                    cudaGraph_t g;
-                    cudaGraphExec_t ex;
-                    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-                    for (int r = 0; r < ka.reps; r++)
-                        o.run(T, st);
-                    CK(cudaStreamEndCapture(st, &g));
+                    // a graph of reps runs (each after an L2 eviction when cold, the evictions alone timed too): us per run
+                    auto graph_us = [&](bool op, bool evict) {
+                        cudaGraph_t g;
+                        cudaGraphExec_t ex;
+                        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+                        for (int r = 0; r < ka.reps; r++) {
+                            if (evict)
+                                CK(cudaMemsetAsync(flush, r & 255, flush_bytes, st));
+                            if (op)
+                                o.run(T, st);
+                        }
+                        CK(cudaStreamEndCapture(st, &g));
 #if CUDART_VERSION >= 12000
-                    CK(cudaGraphInstantiate(&ex, g, 0));
+                        CK(cudaGraphInstantiate(&ex, g, 0));
 #else
-                    CK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0));
+                        CK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0));
 #endif
-                    for (int r = 0; r < 7; r++) {
-                        CK(cudaEventRecord(e0, st));
-                        CK(cudaGraphLaunch(ex, st));
-                        CK(cudaEventRecord(e1, st));
-                        CK(cudaEventSynchronize(e1));
-                        float ms;
-                        CK(cudaEventElapsedTime(&ms, e0, e1));
-                        t.push_back(ms * 1e3 / ka.reps);
+                        vector<double> u;
+                        for (int r = 0; r < 7; r++) {
+                            CK(cudaEventRecord(e0, st));
+                            CK(cudaGraphLaunch(ex, st));
+                            CK(cudaEventRecord(e1, st));
+                            CK(cudaEventSynchronize(e1));
+                            float ms;
+                            CK(cudaEventElapsedTime(&ms, e0, e1));
+                            u.push_back(ms * 1e3 / ka.reps);
+                        }
+
+                        CK(cudaGraphExecDestroy(ex));
+                        CK(cudaGraphDestroy(g));
+                        std::sort(u.begin(), u.end());
+                        return u;
+                    };
+
+                    t = graph_us(true, ka.cold);
+                    if (ka.cold) {   // less the evictions' median
+                        const double ev = graph_us(false, true)[3];
+                        for (double& x : t)
+                            x -= ev;
                     }
 
-                    CK(cudaGraphExecDestroy(ex));
-                    CK(cudaGraphDestroy(g));
                     CK(cudaEventDestroy(e0));
                     CK(cudaEventDestroy(e1));
-                    std::sort(t.begin(), t.end());
                     return pair<double, double>{ t[0], t[t.size() / 2] };
                 }
 
