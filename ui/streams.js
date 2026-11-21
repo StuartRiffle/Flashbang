@@ -1,7 +1,7 @@
-// Stream list (dashboard, under the KV page table): one row per sequence with a status icon, its wave (a chip in the
-// wave's color, lit while a step with the stream runs), its slot, prefill progress, counts, rate and, on a second line,
-// a token band or a terminal thumbnail (F_TEXT from the front end). Finished streams fade out after four seconds;
-// an open terminal popover keeps its final screen and stats until closed.
+// Stream list (dashboard, full width under the timeline): one row per sequence with a status icon, its wave (a chip in
+// the wave's color, lit while a step with the stream runs), its slot, prefill progress, counts, rate and, on a second
+// line, a token band; or in console mode a grid of cards, each with a terminal thumbnail (F_TEXT from the front end).
+// Finished streams fade out after four seconds; an open terminal popover keeps its final screen and stats until closed.
 import { st, waveName, waveColor } from "./state.js";
 import { Terminal, TerminalRenderer, terminalView } from "./terminal.js";
 

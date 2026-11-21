@@ -36,7 +36,7 @@ tool\checks.bat                                    unit checks (C++, CUDA, JS); 
   compare `total agreement` lines and `bench: output hash` between the old and new engine:
 
   ```
-  copy models\expert-stats.bin stats-a.bin      (a fresh copy for every run: runs update it)
+  copy %USERPROFILE%\.cache\flashbang\models\expert-stats.bin stats-a.bin      (a fresh copy for every run: runs update it)
   --stats stats-a.bin --promote 0 --preload wait --expert-mib 12000,12000 --split <fixed>
   --mode test | --incr 1 | --batch 5 | --mode bench --streams 1|4 --gen 64
   ```
@@ -96,10 +96,15 @@ python tool\load.py --n 16                                        the same throu
   4, 8 and 16 streams and pin `mtp_streams` in the model's section.
 - **Prefill**: a chunk touches nearly every expert of a layer, so single-stream prefill is bound by the CPU experts
   under the cpu policy. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to hurt.
-- **Prefill beside decoding streams**: decoding work goes first in the CPU pool and prompts get waves of their own
-  (RUNTIME.md 4, 5), so a long prompt does not set every stream's pace. What is left is the memory system: while a
-  prompt's CPU expert items run on other cores, decode's run several times slower. `prefill_workers` trades prompt
-  speed for decode speed; the last workers share the last L3, so a CCD's worth of them keeps the prompt on one CCD.
+- **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own
+  (RUNTIME.md 4, 5) and a GPU keeps at most `prefill_kernels` of a prompt's kernels in flight, so a long prompt does
+  not set every stream's pace. With most experts resident the GPU is what they share: QFN Q2 on a 4090 + 3090, 20
+  streams and a 7.7k-token prompt arriving (`bench --streams 20 --gen 600 --late <file> --late-at 5`), the streams'
+  token gaps during the prefill were p50 / p90 171 / 277 ms with no limit (0), 56 / 117 at 4, 48 / 90 at 2 and
+  44 / 71 at 1 (46 / 50 before it), and the prompt's first token came after 9.7, 17.5, 22.9 and 26.6 s. With more
+  experts on the CPU it is the CPU: while a prompt's CPU expert items run on other cores, decode's run several times
+  slower. `prefill_workers` trades prompt speed for decode speed there; the last workers share the last L3, so a
+  CCD's worth of them keeps the prompt on one CCD.
   Prompt routings also pull the residency their way, and decode's hit rate takes a while to recover afterwards.
 - **GPU lane polling**: `poll_spin_us` / `poll_max_us`. Napping sooner saves CPU but costs throughput (waking a
   thread takes tens of µs on Windows). A lane sees few completions while a stage runs (only jobs something waits on
@@ -129,10 +134,9 @@ python tool\trace.py perfetto run.csv out.json for https://ui.perfetto.dev
 ```
 
 `--from S --to S` limits any of these; the same commands read UI snapshots. GPU spans are intervals between events,
-including launch gaps; they are not kernel execution time (Nsight separates those). An event record costs about 8 us
-on Windows, so a job records an end event only when something needs it (another stream, the host, a dependent that
-still waits for something else); the others end where the next job was submitted. While the lane runs ahead of the
-GPU such a span shows short and the next one includes it (a mixer in `route`); `FB_GPU_EVENTS=all` gives exact spans.
+including launch gaps; they are not kernel execution time (Nsight separates those). Every GPU job records an end event;
+its span starts at its submission, the previous job's end on its stream or its other-stream inputs' ends, whichever is
+last.
 
 ### 3.2 Nsight Systems
 

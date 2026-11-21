@@ -54,7 +54,8 @@ static double cpu_seconds() {
 #endif
 }
 
-// the hello frame's JSON: the telemetry rows, the job kinds, the clock, the mode, and `extra` (",key:value ...")
+// the hello frame's JSON: the telemetry rows, the job kinds, the copies' names, the clock, the mode, and `extra`
+// (",key:value ...")
 static string hello_json(const string& mode, const string& extra) {
     string j = "{\"rows\":[";
     {
@@ -66,6 +67,9 @@ static string hello_json(const string& mode, const string& extra) {
     j += "],\"kinds\":[";
     for (int k = 0; k < K_COUNT; k++)
         j += (k ? ",\"" : "\"") + string(kKindNames[k]) + "\"";
+    j += "],\"copies\":[";
+    for (int k = 0; k < C_COUNT; k++)
+        j += (k ? ",\"" : "\"") + string(kCopyNames[k]) + "\"";
     char tail[160];
     snprintf(tail, sizeof(tail), "],\"now\":%llu,\"mode\":\"%s\"", (unsigned long long)now_ns(), mode.c_str());
     return j + tail + extra + "}";
@@ -369,6 +373,22 @@ static const ModelInfo* identify(const fbr::Model& m) {
     return nullptr;
 }
 
+// a package named without a folder and not in the working directory: in FLASHBANG_MODEL_PATH, else
+// .cache/flashbang/models in the user's home folder (the front end's default; it passes full paths)
+static string model_path(const string& model) {
+    namespace fs = std::filesystem;
+    if (model.empty() || fs::exists(model) || fs::path(model).has_parent_path())
+        return model;
+#ifdef _WIN32
+    const char* home = getenv("USERPROFILE");
+#else
+    const char* home = getenv("HOME");
+#endif
+    const char* env = getenv("FLASHBANG_MODEL_PATH");
+    const fs::path dir = env && *env ? fs::path(env) : fs::path(home ? home : "") / ".cache" / "flashbang" / "models";
+    return (dir / model).string();
+}
+
 // a golden case: a line of golden.txt, "<prompt tokens> <golden tokens> <their ids ...>"
 struct Golden {
     int np, ng;
@@ -607,6 +627,7 @@ int main(int argc, char** argv) {
     int graph_max = cfg.i("graphs");
     int prefill_budget = cfg.i("prefill_budget");
     int prefill_workers = cfg.i("prefill_workers"), pool_cap = 0;   // the CPU workers for prompt work, and those in force
+    int prefill_kernels = cfg.i("prefill_kernels");                 // a prompt's kernels in flight on a GPU
     int gpus = cfg.i("gpus");
 
     // head_gpu: CUDA's devices reordered before CUDA starts, that GPU last (gperm[d]: device d's GPU number)
@@ -689,7 +710,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- memory and formats
-    string manifest = cfg.s("model"), stats = cfg.s("stats");
+    string manifest = model_path(cfg.s("model")), stats = cfg.s("stats");
     const bool direct = cfg.b("direct_io");
     vector<int> reserve_mib, expert_mib, vram_limit;   // per GPU (the last value for the rest)
     auto mem_settings = [&] {
@@ -2511,6 +2532,7 @@ int main(int argc, char** argv) {
                     p.residual = cfg.choice("residual_format");
                 stage0_waves = cfg.i("stage0_waves");
                 prefill_workers = cfg.i("prefill_workers");
+                prefill_kernels = cfg.i("prefill_kernels");
                 lanes();
                 kv_sizes();
                 if (kv.on && (p->key == "kv_disk_days" || p->key == "kv_disk_gib"))
@@ -3075,12 +3097,15 @@ int main(int argc, char** argv) {
                 next_id++, submit(pstep);
         }
 
-        // prompt work on the last prefill_workers CPU workers while some sequence decodes, else on all of them
+        // while some sequence decodes, prompt work on the last prefill_workers CPU workers (else all of them) and at most
+        // prefill_kernels of its kernels in flight on each GPU
         {
             const bool decoding = std::any_of(act.begin(), act.end(), [](auto& q) { return q->pending.empty(); });
             const int c = decoding ? prefill_workers : 0;
             if (c != pool_cap)
                 cpool.cap(pool_cap = c);
+            for (GpuLane* g : gpu)
+                g->prompt_cap = decoding ? prefill_kernels : 0;
         }
 
         // the idle waves, longest idle first, while stage 0 has room for another

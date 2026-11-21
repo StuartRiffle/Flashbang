@@ -84,6 +84,7 @@ main#main { min-width: 0; overflow-y: auto; padding: 14px; display: flex; flex-d
 .page.on { display: flex; }
 .dash { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 3fr); gap: 14px; align-items: start; }
 .dash > .col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.dash > .wide { grid-column: 1 / -1; }
 @media (max-width: 1000px) { .dash { grid-template-columns: minmax(0, 1fr); } }
 
 /* cards */
@@ -185,6 +186,11 @@ pre { background: var(--surface-3); border: 1px solid var(--border); border-radi
 .terminal-thumb:hover { border-color: var(--accent); background: #000; }
 .console-mode .terminal-thumb { display: block; }
 .console-mode .tail { display: none; }
+.streams.console-mode { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; }
+.console-mode .srow { grid-template-columns: 16px 20px 44px minmax(0, 1fr) 48px; align-content: start; padding: 6px;
+  background: var(--surface-2); border: 1px solid var(--border); }
+.console-mode .srow .scount, .console-mode .srow .swhere { display: none; }
+.console-mode .terminal-thumb { grid-column: 1 / -1; width: 100%; margin: 4px 0 0; }
 .stream-dialog { width: min(1000px, calc(100vw - 32px)); max-width: none; max-height: calc(100vh - 32px);
   box-sizing: border-box; padding: 18px; border: 1px solid var(--border); border-radius: 12px;
   background: var(--surface-1); color: var(--text-primary); box-shadow: 0 16px 80px #0009; }
@@ -401,14 +407,14 @@ input[type=range] { width: 100%; padding: 0; border: 0; background: none; accent
             <div class="legend" id="pt-legend"></div>
             <div class="cv"><canvas id="pt" aria-label="KV cache cells per slot, colored by wave"></canvas><div class="tip"></div></div>
           </div>
-          <div class="card">
-            <div class="card-h"><h2>Streams</h2><span class="sub" id="streams-sub">no streams</span>
-              <div class="right seg" id="stream-modes" aria-label="Stream preview mode">
-                <button data-stream-mode="tokens" class="on" aria-pressed="true">Tokens</button>
-                <button data-stream-mode="console" aria-pressed="false">Console</button>
-              </div></div>
-            <div class="streams" id="streams"></div>
-          </div>
+        </div>
+        <div class="card wide">
+          <div class="card-h"><h2>Streams</h2><span class="sub" id="streams-sub">no streams</span>
+            <div class="right seg" id="stream-modes" aria-label="Stream preview mode">
+              <button data-stream-mode="tokens" class="on" aria-pressed="true">Tokens</button>
+              <button data-stream-mode="console" aria-pressed="false">Console</button>
+            </div></div>
+          <div class="streams" id="streams"></div>
         </div>
       </div>
     </section>

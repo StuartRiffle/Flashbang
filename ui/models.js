@@ -14,7 +14,8 @@ const el = (tag, text, cls) => {
   if (cls) e.className = cls;
   return e;
 };
-const gb = (n) => `${(n / 1e9).toFixed(n < 10e9 ? 1 : 0)} GB`;
+const gb = (n) => `${(n / 1e9).toFixed(n < 10e9 ? 1 : 0)} GB`;   // files, as the Hub counts them
+const gib = (n) => `${Math.round(n / 2 ** 30)} GiB`;               // memory
 const eta = (s) => (s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min` : s >= 60 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`);
 const post = async (url, body) => {
   const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -117,7 +118,7 @@ export function modelsView(host) {
     const cards = [];
     const top = el("div", undefined, "card"), h = el("div", undefined, "card-h");
     const rec = data.packages.find((p) => p.recommended);
-    h.append(el("h2", "Models"), el("span", `this PC: ${gb(data.ram)} RAM · ${gb(data.vram)} VRAM`, "sub"));
+    h.append(el("h2", "Models"), el("span", `this PC: ${gib(data.ram)} RAM · ${gib(data.vram)} VRAM`, "sub"));
     top.append(h, el("div", rec ? `Recommended to start with: ${rec.name}, the largest Qwen3.8 Flash Next package that runs at full speed here.`
       : "No package of Qwen3.8 Flash Next is in the catalog.", "mdl-lead"));
     if (data.update) {   // a newer release: its installer replaces the program and starts it again

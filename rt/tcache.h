@@ -112,6 +112,7 @@ struct TensorCache {
                 if (Job* p = last[e.gpu * K + slot])
                     edge(p, rd);
                 Job* up = add_job(s, gpu[e.gpu], K_COPY, e.layer, 1);
+                up->what = C_WEIGHTS;
                 uint8_t* dst = e.ptr + off;
                 up->gpu = [dst, buf, n](Job&, void* st) { CK(cudaMemcpyAsync(dst, buf, n, cudaMemcpyHostToDevice, (cudaStream_t)st)); };
                 up->aux = (uint32_t)n;

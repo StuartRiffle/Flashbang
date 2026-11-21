@@ -61,6 +61,27 @@ enum Kind : uint8_t {
 inline const char* kKindNames[K_COUNT] = { "embed",   "ngram", "engram", "gdn",  "qsa",  "route",  "experts",
                                            "combine", "head",  "copy",   "load", "plan", "step", "vision", "mtp", "kv store", "kv load" };
 
+// what a copy job moves (telemetry: a span's flags >> 8; the UI labels copies with these)
+enum Copy : uint8_t {
+    C_NONE,
+    C_META,       // a step's metadata
+    C_EMBED,      // its embeddings into the first stage
+    C_NGRAM,      // the n-gram rows
+    C_RESIDUAL,   // the residual from one GPU's layers to the next GPU's (with its 16-bit pack and unpack)
+    C_ROUTING,    // routing to the host (upload policy)
+    C_TO_CPU,     // routing and input rows for the CPU experts
+    C_XIN,        // expert weights into GPU slots (load, promotions, uploads)
+    C_XOUT,       // expert weights out of GPU slots back to DRAM
+    C_WEIGHTS,    // dense weights (load)
+    C_LOGITS,
+    C_MTP,        // the MTP pass's metadata, rows and embeddings
+    C_DRAFTS,
+    C_COUNT
+};
+inline const char* kCopyNames[C_COUNT] = { "copy",       "metadata", "embeddings", "n-gram rows", "residual", "routing",
+                                           "to CPU",     "experts in", "experts out", "weights",  "logits",   "MTP rows",
+                                           "drafts" };
+
 // telemetry span, also the wire format (32 bytes)
 struct Ev {
     uint64_t t0, t1;   // start, end (ns)
@@ -70,7 +91,7 @@ struct Ev {
     uint8_t kind;      // Kind
     uint8_t wave;
     int16_t layer;    // -1: none
-    uint16_t flags;   // 1: a step's span, 2: a step's span opening
+    uint16_t flags;   // 1: a step's span, 2: a step's span opening; a copy's Copy << 8
 };
 static_assert(sizeof(Ev) == 32);
 
@@ -121,6 +142,7 @@ struct Job {
     function<void(Job&)> prep;         // CPU lanes: runs once on release, may set items from data
     function<void(Job&, void*)> gpu;   // GPU lanes: enqueue on the given cudaStream_t
     uint32_t aux = 0;                  // telemetry: bytes copied
+    uint8_t what = C_NONE;             // telemetry: what a copy moves
     Step* st = nullptr;                // its step
     void* ev[2] = {};                  // GPU lanes: ev[1] the end cudaEvent_t (ev[0] unused)
 

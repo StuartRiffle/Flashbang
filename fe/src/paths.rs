@@ -1,6 +1,6 @@
-// The app's folders: the install folder (the executables, which an update replaces) and the data folder (settings,
-// logs, the desktop's own settings, models by default), which updates leave alone. A checkout of the repository is
-// both, so development keeps its files where they always were.
+// The app's folders: the install folder (the executables, which an update replaces), the data folder (settings,
+// logs, the desktop's own settings), which updates leave alone, and the models folder. A checkout of the repository
+// is its own install and data folder.
 use serde_json::{Map, Value};
 use std::{
     path::{Path, PathBuf},
@@ -67,9 +67,18 @@ pub fn set(key: &str, value: Value) -> std::io::Result<()> {
     std::fs::write(data().join("desktop.json"), serde_json::to_vec_pretty(map)?)
 }
 
-// Where model packages are: the models_dir setting, else models in the data folder
+// Where model packages are: the models_dir setting, else the default
 pub fn models() -> PathBuf {
     setting("models_dir")
         .and_then(|v| v.as_str().map(PathBuf::from))
-        .unwrap_or_else(|| data().join("models"))
+        .unwrap_or_else(default_models)
+}
+
+// FLASHBANG_MODEL_PATH, else .cache/flashbang/models in the user's home folder (as the engine and tools)
+pub fn default_models() -> PathBuf {
+    if let Some(dir) = std::env::var_os("FLASHBANG_MODEL_PATH").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    home.unwrap_or_default().join(".cache").join("flashbang").join("models")
 }

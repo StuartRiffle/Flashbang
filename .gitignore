@@ -2,7 +2,6 @@ build/
 prof/
 snap/
 local/
-models/
 *.flashbang.zip
 flashbang.yaml
 __pycache__/

@@ -648,10 +648,11 @@ struct Pipe {
         const int nlog = M.nlog;
 
         // job builders: a copy or GPU work on a stage's GPU
-        auto copy = [&](Model& m, Kind k, int l, int dir, void* dst, const void* src, size_t n) {
-            Job* j = add_job(s, m.g, k, l, dir);
+        auto copy = [&](Model& m, Copy what, int l, int dir, void* dst, const void* src, size_t n) {
+            Job* j = add_job(s, m.g, K_COPY, l, dir);
             j->gpu = [dst, src, n](Job&, void* q) { CK(cudaMemcpyAsync(dst, src, n, cudaMemcpyDefault, (cudaStream_t)q)); };
             j->aux = (uint32_t)n;
+            j->what = what;
             return j;
         };
 
@@ -665,7 +666,7 @@ struct Pipe {
         vector<Job*> pre(stages.size(), nullptr);
         for (size_t k = 0; k < stages.size(); k++) {
             Model* m = stages[k];
-            pre[k] = copy(*m, K_COPY, -1, 1, m->md, m->hm, meta_bytes(*m->hm));
+            pre[k] = copy(*m, C_META, -1, 1, m->md, m->hm, meta_bytes(*m->hm));
             if (fresh) {
                 Job* r = gpu(*m, K_LOAD, -1, [m, segs](cudaStream_t q) {
                     for (auto& g : *segs)
@@ -687,7 +688,7 @@ struct Pipe {
             m0->embed(tok->data(), img->data(), i * qfn::Model::ER, std::min(T, (i + 1) * qfn::Model::ER));
         };
 
-        Job* prev = copy(*m0, K_COPY, -1, 1, m0->X, m0->hX, (size_t)T * D * 4);
+        Job* prev = copy(*m0, C_EMBED, -1, 1, m0->X, m0->hX, (size_t)T * D * 4);
         edge(emb, prev);
 
         size_t k = 0;
@@ -704,19 +705,21 @@ struct Pipe {
                     Model* sp = &src;
                     Job* pack = gpu(src, K_COPY, l,
                                     [sp, T, rf](cudaStream_t q) { op_to_half(sp->X, (uint16_t*)sp->H, (size_t)T * D, rf == 2, q); });
+                    pack->what = C_RESIDUAL;
                     edge(prev, pack);
                     prev = pack;
                 }
 
-                Job* down = copy(src, K_COPY, l, 2, m->hX, rf ? (const void*)src.H : src.X, rb);
+                Job* down = copy(src, C_RESIDUAL, l, 2, m->hX, rf ? (const void*)src.H : src.X, rb);
                 edge(prev, down);
 
-                Job* up = copy(*m, K_COPY, l, 1, rf ? (void*)m->H : m->X, m->hX, rb);
+                Job* up = copy(*m, C_RESIDUAL, l, 1, rf ? (void*)m->H : m->X, m->hX, rb);
                 edge(down, up);
                 prev = up;
                 if (rf) {
                     Job* unpack = gpu(*m, K_COPY, l,
                                       [m, T, rf](cudaStream_t q) { op_from_half((const uint16_t*)m->H, m->X, (size_t)T * D, rf == 2, q); });
+                    unpack->what = C_RESIDUAL;
                     edge(up, unpack);
                     prev = unpack;
                 }
@@ -748,7 +751,7 @@ struct Pipe {
         if (nlog) {
             Job* hd = gpu(*h, K_HEAD, -1, [h, nlog](cudaStream_t q) { h->run(NL, nlog, q, [=](cudaStream_t sq) { h->head(nlog, sq); }); });
             edge(prev, hd);
-            Job* logits_d2h = copy(*h, K_COPY, -1, 2, h->hlogits, h->logits, (size_t)nlog * NV * 4);
+            Job* logits_d2h = copy(*h, C_LOGITS, -1, 2, h->hlogits, h->logits, (size_t)nlog * NV * 4);
             edge(hd, logits_d2h);
             if (!nsample)
                 return s;
@@ -841,6 +844,7 @@ struct Pipe {
 
         edge(smp, mtp_in);
         Job* mtp_up = add_job(s, h->g, K_COPY, -1, 1);   // meta, rows and embeddings (sizes bound by the step's rows)
+        mtp_up->what = C_MTP;
         mtp_up->gpu = [h, Tm0](Job&, void* q) {
             CK(cudaMemcpyAsync(h->mm, h->hmm, meta_bytes(*h->hmm), cudaMemcpyHostToDevice, (cudaStream_t)q));
             CK(cudaMemcpyAsync(h->mrow, h->hmrow, (size_t)Tm0 * 4, cudaMemcpyHostToDevice, (cudaStream_t)q));
@@ -856,6 +860,7 @@ struct Pipe {
 
         edge(mtp_up, mtp_run);
         Job* drafts = add_job(s, h->g, K_COPY, -1, 2);
+        drafts->what = C_DRAFTS;
         drafts->gpu = [h](Job&, void* q) {
             if (h->mtp_drafts)
                 CK(cudaMemcpyAsync(h->hdids, h->dids, (size_t)h->mtp_drafts * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));

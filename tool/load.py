@@ -1,7 +1,7 @@
 # Load test: N concurrent streaming chat requests with different prompts; aggregate and per-stream token rates.
 #   python tool/load.py [--n 8] [--max-tokens 300] [--port 11434] [--temperature 0.8]
 #   python tool/load.py --n 16 --dump prompts.txt [--model <package>]   the same prompts, tokenized, for flashbang --mode bench --prompts
-import argparse, asyncio, json, sys, time
+import argparse, asyncio, json, os, sys, time
 from pathlib import Path
 import aiohttp
 
@@ -11,7 +11,8 @@ ap.add_argument("--max-tokens", type=int, default=300)
 ap.add_argument("--port", type=int, default=11434)
 ap.add_argument("--temperature", type=float, default=0.8)
 ap.add_argument("--dump", help="write the tokenized prompts (one line of ids each) and exit")
-ap.add_argument("--model", default=str(Path(__file__).resolve().parents[1] / "models/Qwen-3.8-Flash-Next-Q3.flashbang.zip"),
+MODELS = Path(os.environ.get("FLASHBANG_MODEL_PATH") or Path.home() / ".cache/flashbang/models")   # as the app
+ap.add_argument("--model", default=str(MODELS / "Qwen-3.8-Flash-Next-Q3.flashbang.zip"),
                 help="--dump: the model package whose tokenizer and template to use")
 a = ap.parse_args()
 TOPICS = ["a cat who runs a tiny bakery", "a lighthouse keeper's cat", "a cat who learns to sail", "a cat detective in Paris",

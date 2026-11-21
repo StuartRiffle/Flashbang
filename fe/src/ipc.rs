@@ -29,9 +29,11 @@ const COMMANDS: usize = 4096;
 const COMMAND_BYTES: usize = 64 << 20;
 const REPLIES: usize = COMMANDS + COMMAND_BYTES;
 const REPLY_BYTES: usize = 8 << 20;
+const VERSION: u32 = 2; // of the layout (rt/shared.h checks it)
 const STATES: usize = REPLIES + REPLY_BYTES;
 const STATE_BYTES: usize = 256 << 10;
-const JOURNAL: usize = STATES + 12 * STATE_BYTES;
+const STATE_SLOTS: u64 = 16; // a ring per state kind (hello, stats, mem, config)
+const JOURNAL: usize = STATES + 4 * STATE_SLOTS as usize * STATE_BYTES;
 const JOURNAL_BYTES: usize = 64 << 10;
 const JOURNAL_COUNT: u64 = 256;
 const BYTES: usize = JOURNAL + JOURNAL_COUNT as usize * JOURNAL_BYTES;
@@ -94,7 +96,7 @@ impl SharedMemory {
             name,
         };
         unsafe {
-            this.ptr(8).cast::<u32>().write(1);
+            this.ptr(8).cast::<u32>().write(VERSION);
             this.ptr(12).cast::<u32>().write(BYTES as u32);
         }
         this.word(0).store(MAGIC, Ordering::Release);
@@ -338,18 +340,24 @@ pub fn check_peer(executable: &std::path::Path) -> Result<()> {
 }
 
 impl Reader {
+    // every state record not seen yet, oldest first per kind (the engine's rings keep the last STATE_SLOTS of each)
     pub fn state(&mut self, memory: &SharedMemory) -> Vec<Record> {
         let mut records = Vec::new();
         for kind in [0, 2, 3, 1] {
-            let published = memory.word(LATEST + kind * 64).load(Ordering::Acquire);
-            if published == 0 || published == self.seen[kind] {
+            let latest = memory.word(LATEST + kind * 64).load(Ordering::Acquire);
+            if latest <= self.seen[kind] {
                 continue;
             }
-            let offset = STATES + (kind * 3 + (published & 3) as usize) * STATE_BYTES;
-            if let Some(record) = memory.slot(offset, STATE_BYTES, published & !3) {
-                records.push(record);
-                self.seen[kind] = published;
+            let first = (self.seen[kind] + 1).max(latest.saturating_sub(STATE_SLOTS - 1));
+            self.missed += first - (self.seen[kind] + 1);
+            for seq in first..=latest {
+                let offset = STATES + (kind * STATE_SLOTS as usize + ((seq - 1) % STATE_SLOTS) as usize) * STATE_BYTES;
+                match memory.slot(offset, STATE_BYTES, seq << 2) {
+                    Some(record) => records.push(record),
+                    None => self.missed += 1,
+                }
             }
+            self.seen[kind] = latest;
         }
         records
     }

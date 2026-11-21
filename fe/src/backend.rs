@@ -599,8 +599,7 @@ mod tests {
 
     #[test]
     fn generated_tokens_follow_replies_and_survive_replay() {
-        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../models/Qwen-3.8-Flash-Next-Q3.flashbang.zip");
+        let model = crate::paths::default_models().join("Qwen-3.8-Flash-Next-Q3.flashbang.zip");
         if !model.is_file() {
             eprintln!("Needs {} (its tokenizer)", model.display());
             return;

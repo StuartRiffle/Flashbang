@@ -431,7 +431,6 @@ struct GpuLane : Lane {
     deque<Job*> q;                 // ready jobs
     deque<Job*> fl[3];             // per stream: launched jobs, not seen finished yet
     uint64_t last_end[3] = {};     // per stream: the end of the last job seen finished
-    bool all_events = getenv("FB_GPU_EVENTS") && !strcmp(getenv("FB_GPU_EVENTS"), "all");   // exact spans (TUNING.md)
     cudaStream_t s[3] = {};        // compute, h2d, d2h
     cudaStream_t scal = nullptr;   // the clock reference's stream
     mutex pmu;                     // guards pool
@@ -440,6 +439,8 @@ struct GpuLane : Lane {
     cudaEvent_t ref = nullptr;   // the clock reference: recorded at host time ref_ns
     uint64_t ref_ns = 0;
     int row0 = 0;   // the compute stream's telemetry row (h2d, d2h follow)
+    atomic<int> prompt_cap{ 0 };   // prompt work's compute jobs in flight at most (0: any; prefill_kernels while some stream decodes)
+    int prompt_runs = 0;           // prompt work's compute jobs launched and not finished
     atomic<bool> ready{ false };
     function<void(GpuLane&)> init;   // runs on the lane thread at startup
 
@@ -571,14 +572,9 @@ struct GpuLane : Lane {
             bool any = false;
             inflight = false;
             for (int k = 0; k < 3; k++) {
-                for (;;) {   // the first job with an end event, and the riders before it
-                    size_t e = 0;
-                    while (e < fl[k].size() && !fl[k][e]->ev[1])
-                        e++;
-                    if (e == fl[k].size() || cudaEventQuery((cudaEvent_t)fl[k][e]->ev[1]) != cudaSuccess)
-                        break;
-                    finish(k, e);
-                    fl[k].erase(fl[k].begin(), fl[k].begin() + e + 1);
+                while (!fl[k].empty() && cudaEventQuery((cudaEvent_t)fl[k].front()->ev[1]) == cudaSuccess) {   // in stream order
+                    finish(k);
+                    fl[k].pop_front();
                     any = true;
                 }
 
@@ -594,12 +590,19 @@ struct GpuLane : Lane {
             bool busy = false;
             for (;;) {
                 // the oldest step first (FIFO within a step): waves that start together then drift apart into a
-                // pipeline over the stages instead of moving through them as a convoy
+                // pipeline over the stages instead of moving through them as a convoy. Prompt work (steps with prompt
+                // tokens, as in the CPU pool) keeps at most prompt_cap compute jobs in flight, so a decoding step's
+                // next kernel waits behind that many of a prompt's kernels rather than its queued layers
                 Job* j = nullptr;
                 {
                     lock_guard l(mu);
-                    if (!q.empty()) {
-                        auto it = std::min_element(q.begin(), q.end(), [](Job* a, Job* b) { return a->st->id < b->st->id; });
+                    const int cap = prompt_cap.load(std::memory_order_relaxed);
+                    const bool hold = cap > 0 && prompt_runs >= cap;
+                    auto it = q.end();
+                    for (auto i = q.begin(); i != q.end(); ++i)
+                        if (!(hold && prompt(*i) && (*i)->stream == 0) && (it == q.end() || (*i)->st->id < (*it)->st->id))
+                            it = i;
+                    if (it != q.end()) {
                         j = *it;
                         q.erase(it);
                     }
@@ -648,18 +651,13 @@ struct GpuLane : Lane {
         for (Job* p : j->deps)
             if (p->lane == this && p->stream != k)
                 CK(cudaStreamWaitEvent(st, (cudaEvent_t)p->ev[1], 0));
-        // an event record costs about 8 us on Windows, as much as a graph launch: only an end event, and only when the
-        // host or another stream needs it (completion or other-stream dependents), nothing follows on the stream, or a
-        // dependent still waits for something else (its gap, e.g. a CPU leg, stays visible in the spans). Without one
-        // the job rides on the next evented job of its stream: done when that one is (stream order)
-        bool need = all_events || !j->on_done.empty() || j->on_launch.empty();
-        for (Job* d : j->on_launch)
-            need |= d->stream != k || d->wait > 1;
-        j->ev[1] = need ? take() : nullptr;
-        j->t_start = now_ns();   // its submission; finish infers the start and riders' ends
+        // every job records an end event, so its span ends when the GPU finished it (bench throughput at 1 and 16
+        // streams is the same within noise as with events only where the host or another stream needs one)
+        j->ev[1] = take();
+        prompt_runs += prompt(j) && k == 0;
+        j->t_start = now_ns();   // its submission; finish infers the start
         j->gpu(*j, st);
-        if (need)
-            CK(cudaEventRecord((cudaEvent_t)j->ev[1], st));
+        CK(cudaEventRecord((cudaEvent_t)j->ev[1], st));
         fl[k].push_back(j);
         launched(j);
     }
@@ -670,29 +668,21 @@ struct GpuLane : Lane {
         return ref_ns + (int64_t)(b * 1e6);
     }
 
-    // stream k's jobs 0..e, e the first with an end event (now passed). A start is not before the job's submission,
-    // the previous job's end, or its other-stream deps' ends; a rider ends when the next job was submitted (or e ended).
-    // Submissions run ahead of the GPU, so the first heavy rider (a mixer, the head) takes the time to e's end, and the
-    // jobs after it (e.g. the routing) are left empty: one block, the right kind
-    void finish(int k, size_t e) {
-        const uint64_t te = event_ns(fl[k][e]->ev[1]);
-        size_t big = e;
-        for (size_t i = 0; i < e && big == e; i++) {
-            const Kind kd = fl[k][i]->kind;
-            if (kd == K_GDN || kd == K_QSA || kd == K_HEAD || kd == K_MTP || kd == K_VISION || kd == K_EXPERTS)
-                big = i;
-        }
-        for (size_t i = 0; i <= e; i++) {
-            Job* j = fl[k][i];
-            uint64_t t0 = std::max(j->t_start, last_end[k]);
-            for (Job* p : j->deps)
-                if (p->lane == this && p->stream != k)
-                    t0 = std::max(t0, event_ns(p->ev[1]));
-            j->t_end = i == e || i == big ? te : std::min(te, std::max(t0, fl[k][i + 1]->t_start));
-            j->t_start = std::min(t0, j->t_end);
-            last_end[k] = j->t_end;
-            g_tel.emit({ j->t_start, j->t_end, j->st->id, j->aux, (uint16_t)(row0 + k), j->kind, j->wave, j->layer, 0 });
-            complete(j);
-        }
+    // stream k's first job, its end event passed. It started at its submission, the previous job's end on the stream,
+    // or its other-stream deps' ends, whichever came last
+    void finish(int k) {
+        Job* j = fl[k].front();
+        uint64_t t0 = std::max(j->t_start, last_end[k]);
+        for (Job* p : j->deps)
+            if (p->lane == this && p->stream != k)
+                t0 = std::max(t0, event_ns(p->ev[1]));
+        j->t_end = event_ns(j->ev[1]);
+        j->t_start = std::min(t0, j->t_end);
+        last_end[k] = j->t_end;
+        prompt_runs -= prompt(j) && k == 0;
+        g_tel.emit({ j->t_start, j->t_end, j->st->id, j->aux, (uint16_t)(row0 + k), j->kind, j->wave, j->layer, (uint16_t)(j->what << 8) });
+        complete(j);
     }
+
+    static bool prompt(const Job* j) { return j->st && j->st->prefill > 0; }
 };

@@ -30,6 +30,7 @@ export const st = {
   waves: 0,                // waves (from the hello's wave rows)
   rows: [],                // per telemetry row: { name, group, ev (closed spans), open (a running span), gpu, cpu }
   kinds: [],               // job kind names
+  copies: [],              // what a copy moves, by a span's `what`
   style: [],               // per kind: { color, ink }
   famOf: [],               // famOf[kind] = family index
   offset: -Infinity,       // backend clock - performance.now(), ms (from the least delayed frame)
@@ -72,6 +73,7 @@ export function setHello(j) {
   st.paused = false;
   st.hello = j;
   st.kinds = j.kinds;
+  st.copies = j.copies || [];
   st.famOf = j.kinds.map((k) => Math.max(0, FAMILIES.findIndex((f) => f.kinds.includes(k))));
   st.style = j.kinds.map((k, i) => {
     const f = FAMILIES[st.famOf[i]];

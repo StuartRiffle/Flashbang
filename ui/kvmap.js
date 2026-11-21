@@ -1,6 +1,6 @@
 // KV page table (dashboard, right column): the pool of KV pages in VRAM (each page KP tokens, the same page on every GPU
-// for its attention layers), one cell per page, 32 to a row (4096 tokens). A page takes the color of the wave its
-// sequence rides in: full brightness and outlined in white while a step of that sequence runs, half brightness while
+// for its attention layers), one cell per page, 32 to a row (4096 tokens). A page takes the color of its sequence's own
+// wave (the one it decodes in; its prompt's chunks run on idle waves and leave it): full brightness and outlined in white while a step of that sequence runs, half brightness while
 // held otherwise, and once let go a quarter, darkening slowly to free (dark grey) like a phosphor. A free page that keeps
 // its tokens (the engine gives it to a stream that starts with them without a copy, and to others last) stays dim with
 // an outline in its color until it is taken again. Copies mark the pages they move with moving stripes: light ones

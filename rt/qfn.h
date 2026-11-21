@@ -1302,7 +1302,8 @@ struct Model {
             mo.ord.push_back(k);
         std::sort(mo.ord.begin(), mo.ord.end(), [&](int i, int j) { return mo.used[i] < mo.used[j]; });
 
-        // chunks of 64-row multiples while every worker (of all the domains) still gets one
+        // chunks of 64-row multiples while every worker (of all the domains) still gets one: a few misses are on the
+        // critical path, and one core reads an expert's weights too slowly (one stream decodes 1.5x faster with 10)
         for (int c : { 2, 5, 10 })
             if (n * c <= workers)
                 mo.C = c;
@@ -1539,6 +1540,7 @@ struct Pipe {
         for (CpuLane* c : xc->lane)
             nw += c->workers;
         Job* copy = add_job(s, gpu, K_COPY, l, 2);
+        copy->what = mo ? C_TO_CPU : C_ROUTING;
         copy->gpu = [m, mo, l, T](Job&, void* st) {
             CK(cudaMemcpyAsync(m->hids + l * Model::A2, m->ids, T * TOPK * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
             CK(cudaMemcpyAsync(m->hpos + l * Model::A2, m->pos, T * TOPK * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
@@ -1640,6 +1642,7 @@ struct Pipe {
                 rd->cpu = [xc, m, swaps, l](Job&, int i) { xc->fetch(l, (*swaps)[i], m->expert_up + i * xc->L[l].bytes); };
                 edge(choose, rd);
                 Job* out = add_job(s, gpu, K_COPY, l, 2);
+                out->what = C_XOUT;
                 out->gpu = [xc, m, swaps, l, bytes](Job& j, void* st) {
                     auto& y = xc->L[l];
                     for (size_t i = 0; i < swaps->size(); i++) {
@@ -1661,6 +1664,7 @@ struct Pipe {
                 edge(out, kept);
                 edge(rd, kept);
                 Job* up = add_job(s, gpu, K_COPY, l, 1);
+                up->what = C_XIN;
                 up->gpu = [xc, m, swaps, l, bytes](Job& j, void* st) {
                     auto& y = xc->L[l];
                     if (swaps->empty())
@@ -1804,10 +1808,11 @@ struct Pipe {
         };
 
         // job builders: a copy or GPU work on a stage's GPU, CPU work (one item, or `items`) on the shared queue
-        auto copy = [&](Model& m, Kind k, int l, int dir, void* dst, const void* src, size_t n) {
-            Job* j = add_job(s, m.g, k, l, dir);
+        auto copy = [&](Model& m, Copy what, int l, int dir, void* dst, const void* src, size_t n) {
+            Job* j = add_job(s, m.g, K_COPY, l, dir);
             j->gpu = [dst, src, n](Job&, void* st) { CK(cudaMemcpyAsync(dst, src, n, cudaMemcpyDefault, (cudaStream_t)st)); };
             j->aux = (uint32_t)n;
+            j->what = what;
             return j;
         };
 
@@ -1834,7 +1839,7 @@ struct Pipe {
         vector<vector<Job*>> pre(stages.size());
         for (size_t k = 0; k < stages.size(); k++) {
             Model* m = stages[k];
-            pre[k].push_back(copy(*m, K_COPY, -1, 1, m->md, m->hm, meta_bytes(*m->hm)));
+            pre[k].push_back(copy(*m, C_META, -1, 1, m->md, m->hm, meta_bytes(*m->hm)));
             if (fresh) {
                 pre[k].push_back(gpu(*m, K_LOAD, -1, [m, segs](cudaStream_t q) {
                     for (auto& g : *segs)
@@ -1857,7 +1862,7 @@ struct Pipe {
         Job* emb = cpun(K_EMBED, -1, nr,
                         [m0, tok, img, T](int i) { m0->embed(tok->data(), img->data(), i * Model::ER, std::min(T, (i + 1) * Model::ER)); });
         emb->lane = m0->xc->io;
-        Job* prev = copy(*m0, K_COPY, -1, 1, m0->R, m0->hR, (size_t)T * DR * 4);
+        Job* prev = copy(*m0, C_EMBED, -1, 1, m0->R, m0->hR, (size_t)T * DR * 4);
         edge(emb, prev);
 
         // the n-gram rows on IO workers, up to their layer's stage: head i % NG of the rows i / NG * ER .. of the step, over
@@ -1874,7 +1879,7 @@ struct Pipe {
             }
         });
 
-        Job* ngram_up = copy(*pm, K_COPY, pm->ple_layer, 1, pm->e, pm->he, (size_t)T * D * 4);
+        Job* ngram_up = copy(*pm, C_NGRAM, pm->ple_layer, 1, pm->e, pm->he, (size_t)T * D * 4);
         ngram->lane = pm->xc->io;
         edge(ngram, ngram_up);
 
@@ -1891,20 +1896,22 @@ struct Pipe {
                 if (rf) {
                     Job* pack = gpu(*src, K_COPY, l,
                                     [src, T, rf](cudaStream_t q) { op_to_half(src->R, (uint16_t*)src->Rh, (size_t)T * DR, rf == 2, q); });
+                    pack->what = C_RESIDUAL;
                     edge(prev, pack);
                     prev = pack;
                 }
 
-                Job* down = copy(*src, K_COPY, l, 2, m->hR, rf ? (const void*)src->Rh : src->R, rb);
+                Job* down = copy(*src, C_RESIDUAL, l, 2, m->hR, rf ? (const void*)src->Rh : src->R, rb);
                 edge(prev, down);
 
-                Job* up = copy(*m, K_COPY, l, 1, rf ? (void*)m->Rh : m->R, m->hR, rb);
+                Job* up = copy(*m, C_RESIDUAL, l, 1, rf ? (void*)m->Rh : m->R, m->hR, rb);
                 edge(down, up);
                 prev = up;
                 if (rf) {
                     Job* unpack = gpu(*m, K_COPY, l, [m, T, rf](cudaStream_t q) {
                         op_from_half((const uint16_t*)m->Rh, m->R, (size_t)T * DR, rf == 2, q);
                     });
+                    unpack->what = C_RESIDUAL;
                     enter(m, unpack);
                     edge(up, unpack);
                     prev = unpack;
@@ -1964,6 +1971,7 @@ struct Pipe {
             } else {
                 // the routing and the experts' input rows to the CPU
                 Job* to_cpu = add_job(s, m->g, K_COPY, l, 2);
+                to_cpu->what = C_TO_CPU;
                 to_cpu->gpu = [m, l, T](Job&, void* st) {
                     const size_t A = (size_t)T * TOPK, o = l * Model::A2;
                     CK(cudaMemcpyAsync(m->hids + o, m->ids, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
@@ -2016,7 +2024,7 @@ struct Pipe {
             Job* hd =
                 gpu(*h, K_HEAD, -1, [h, nlog](cudaStream_t q) { h->run(NL * 8, nlog, q, [=](cudaStream_t sq) { h->head(nlog, sq); }); });
             edge(prev, hd);
-            Job* logits_d2h = copy(*h, K_COPY, -1, 2, h->hlogits, h->logits, (size_t)nlog * NV * 4);
+            Job* logits_d2h = copy(*h, C_LOGITS, -1, 2, h->hlogits, h->logits, (size_t)nlog * NV * 4);
             edge(hd, logits_d2h);
             if (!nsample)
                 return no_mtp();
@@ -2112,6 +2120,7 @@ struct Pipe {
 
         edge(smp, mtp_in);
         Job* mtp_up = add_job(s, h->g, K_COPY, -1, 1);   // meta, rows and embeddings (sizes bound by the step's rows)
+        mtp_up->what = C_MTP;
         mtp_up->gpu = [h, Tm0](Job&, void* q) {
             CK(cudaMemcpyAsync(h->mm, h->hmm, meta_bytes(*h->hmm), cudaMemcpyHostToDevice, (cudaStream_t)q));
             CK(cudaMemcpyAsync(h->mrow, h->hmrow, (size_t)Tm0 * 4, cudaMemcpyHostToDevice, (cudaStream_t)q));
@@ -2128,6 +2137,7 @@ struct Pipe {
         edge(mtp_up, mtp_run);
         chained(mtp_run, NL);
         Job* drafts = add_job(s, h->g, K_COPY, -1, 2);
+        drafts->what = C_DRAFTS;
         drafts->gpu = [h](Job&, void* q) {
             if (h->mtp_drafts)
                 CK(cudaMemcpyAsync(h->hdids, h->dids, (size_t)h->mtp_drafts * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));

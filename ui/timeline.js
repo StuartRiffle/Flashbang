@@ -85,7 +85,7 @@ export function timeline(cv, tip, onLayout) {
       }
       g = r.group;
       r.thin = collapsed.has(g);
-      r.copy = /(h2d|d2h)$/.test(r.name);   // a GPU's up / down lanes: thinner than its compute lane
+      r.copy = /(h2d|d2h)$/.test(r.name) || g === "KV";   // a GPU's up / down lanes and the KV rows: thinner
       r.mark = r.group === "experts" ? MARKS[short(r)] : null;
       r.h = r.thin ? THIN_H : r.copy ? COPY_H : ROW_H;
       r.y = y;
@@ -112,7 +112,8 @@ export function timeline(cv, tip, onLayout) {
     const k = st.kinds[e.kind];
     if (k === "step") return `step ${e.step}`;
     if (k === "kv store" || k === "kv load") return kvWhat(e, k) + (e.step ? ` ${e.step}` : "");
-    return e.layer >= 0 ? `${k} ${e.layer}` : k;
+    const name = k === "copy" && e.what ? st.copies[e.what] || k : k;   // a copy by what it moves
+    return e.layer >= 0 ? `${name} ${e.layer}` : name;
   };
 
   function draw() {

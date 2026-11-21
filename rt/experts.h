@@ -561,6 +561,7 @@ struct ExpertCache {
                 if (Job* p = last[y.gpu * K + slot])
                     edge(p, rd);
                 Job* up = add_job(s, gpu[y.gpu], K_COPY, l, 1);
+                up->what = C_XIN;
                 uint8_t* dst = y.slab + (size_t)s0 * y.bytes;
                 const size_t n = ns * y.bytes;
                 up->gpu = [dst, buf, n](Job&, void* st) { CK(cudaMemcpyAsync(dst, buf, n, cudaMemcpyHostToDevice, (cudaStream_t)st)); };
@@ -663,6 +664,7 @@ struct ExpertCache {
             };
 
             Job* up = add_job(s, gpu[y.gpu], K_COPY, l, 1);
+            up->what = C_XIN;
             uint8_t* dst = y.slab + (size_t)to * y.bytes;
             up->gpu = [dst, buf, nb](Job&, void* st) { CK(cudaMemcpyAsync(dst, buf, nb, cudaMemcpyHostToDevice, (cudaStream_t)st)); };
             up->aux = (uint32_t)nb;
@@ -678,6 +680,7 @@ struct ExpertCache {
                 uint8_t* bb = back + (kept.size() % BACK) * stride;
                 const uint8_t* src = y.slab + (size_t)from * y.bytes;
                 Job* dn = add_job(s, gpu[y.gpu], K_COPY, l, 2);
+                dn->what = C_XOUT;
                 dn->gpu = [bb, src, nb](Job&, void* st) { CK(cudaMemcpyAsync(bb, src, nb, cudaMemcpyDeviceToHost, (cudaStream_t)st)); };
                 dn->aux = (uint32_t)nb;
                 Job* kp = add_job(s, io, K_LOAD, l);

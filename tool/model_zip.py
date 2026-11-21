@@ -1,10 +1,11 @@
-import argparse, hashlib, json, shutil, struct, subprocess, sys, tempfile, urllib.request, zipfile
+import argparse, hashlib, json, os, shutil, struct, subprocess, sys, tempfile, urllib.request, zipfile
 from pathlib import Path
 from export_gguf import digest_range, inspect_file
 import histograms
 
 HERE = Path(__file__).resolve().parent
 SOURCES = json.loads((HERE / "model_sources.json").read_text())
+MODELS = Path(os.environ.get("FLASHBANG_MODEL_PATH") or Path.home() / ".cache/flashbang/models")   # as the app
 CHUNK = 8 << 20
 
 
@@ -201,7 +202,7 @@ def main():
     ap = argparse.ArgumentParser(description="Build one stored ZIP per model, including MTP, vision and frontend assets.")
     models = sorted({r["model"] for r in SOURCES["models"].values()})
     ap.add_argument("model", choices=[*SOURCES["models"], *models, "all"], help="a recipe (<model>-q2 / -q3 / -q4), a model (its quants) or all")
-    ap.add_argument("--out", type=Path, default=HERE.parent / "models")
+    ap.add_argument("--out", type=Path, default=MODELS, help=f"where the packages go (default {MODELS})")
     ap.add_argument("--gguf-dir", type=Path, action="append", default=[], help="reuse matching local GGUFs (searched recursively, never deleted)")
     ap.add_argument("--keep-gguf", action="store_true", help="keep downloaded GGUFs and MTP intermediates after successful verification")
     args = ap.parse_args()

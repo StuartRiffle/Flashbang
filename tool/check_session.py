@@ -5,11 +5,12 @@
 #   python tool/check_session.py --model qfn|27b|9b --out <new folder> [--expect-reuse] [--engine-args "--split 28"]
 # The restarted engine must place the experts as the first one did for the same reply: --promote 0 and the stats are
 # reset, and on several GPUs pin the layout (--engine-args "--split <n> --expert-mib <a>,<b>").
-import argparse, json, re, shlex, shutil, subprocess, sys, time
+import argparse, json, os, re, shlex, shutil, subprocess, sys, time
 from pathlib import Path
 from openai import OpenAI
 
 ROOT = Path(__file__).resolve().parents[1]
+MODELS = Path(os.environ.get('FLASHBANG_MODEL_PATH') or Path.home() / '.cache/flashbang/models')   # as the app
 from tok import Tok
 
 ap = argparse.ArgumentParser()
@@ -18,7 +19,7 @@ ap.add_argument('--turns', type=int, default=8)
 ap.add_argument('--tokens', type=int, default=8192)
 ap.add_argument('--growth', type=int, default=3072)
 ap.add_argument('--out', type=Path, required=True)
-ap.add_argument('--models', type=Path, default=ROOT / 'models', help='the folder with the packages')
+ap.add_argument('--models', type=Path, default=MODELS, help='the folder with the packages')
 ap.add_argument('--exe', type=Path, default=ROOT / 'fe/flashbang-desktop.exe')
 ap.add_argument('--engine-exe', type=Path, default=ROOT / 'rt/flashbang.exe')
 ap.add_argument('--engine-args', default='', help='more engine settings')
@@ -115,7 +116,7 @@ def ask(label, history, expected, stream=True):
 
 
 with (a.out / 'frontend.log').open('wb') as log:
-    process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=log, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=log, env={**os.environ, 'FLASHBANG_MODEL_PATH':str(a.models)}, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     try:
         for _ in range(600):
             if process.poll() is not None: raise RuntimeError('Frontend exited')

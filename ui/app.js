@@ -109,7 +109,7 @@ function onEvents(dv, n) {
     const e = {
       t0: Number(dv.getBigUint64(o, true)) / 1e6, t1: Number(dv.getBigUint64(o + 8, true)) / 1e6,
       step: dv.getUint32(o + 16, true), aux: dv.getUint32(o + 20, true), kind: dv.getUint8(o + 26),
-      wave: dv.getUint8(o + 27), layer: dv.getInt16(o + 28, true),
+      wave: dv.getUint8(o + 27), layer: dv.getInt16(o + 28, true), what: dv.getUint16(o + 30, true) >> 8,
     };
     if (dv.getUint16(o + 30, true) & 2) {
       r.open = e;
@@ -128,9 +128,10 @@ function onStep(j) {
   if (st.steps.size > 4000) st.steps.delete(st.steps.keys().next().value);
   st.waveStep[j.w] = j;
   for (const [slot, rid, nt, p0, prompt] of j.seg) {
-    const s = st.slots[slot], q = st.seqs.get(rid);
-    if (s && s.id === rid) Object.assign(s, { w: j.w, kv: p0 + nt, lit: now + 5000, stepN: nt, stepPrompt: !!prompt, step: j.id });
-    if (q) Object.assign(q, { w: j.w, kv: p0 + nt, phase: prompt ? "prefill" : "decode", reset: prompt && q.reset });
+    // a prompt's chunks run on whichever waves are idle: the stream keeps its own wave (and its pages their color)
+    const s = st.slots[slot], q = st.seqs.get(rid), w = prompt ? {} : { w: j.w };
+    if (s && s.id === rid) Object.assign(s, w, { kv: p0 + nt, lit: now + 5000, stepN: nt, stepPrompt: !!prompt, step: j.id });
+    if (q) Object.assign(q, w, { kv: p0 + nt, phase: prompt ? "prefill" : "decode", reset: prompt && q.reset });
   }
 }
 

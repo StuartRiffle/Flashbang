@@ -142,7 +142,7 @@ fn streamed_tool_arguments_and_indices() {
 
 #[test]
 fn chat_cache_survives_omitted_reasoning() {
-    let packages = std::fs::read_dir(root().join("models"))
+    let packages = std::fs::read_dir(crate::paths::default_models())
         .map(|d| {
             d.filter_map(|e| e.ok().map(|e| e.path()))
                 .collect::<Vec<_>>()

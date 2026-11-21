@@ -107,6 +107,9 @@ struct Config {
         add("prefill_workers", "0", "live", "Scheduling", "int", "",
             "while some stream decodes, only the last this many CPU workers take prompt work (0: all; decoding work always goes "
             "first); fewer: faster decoding beside a long prompt, a slower prompt. A prompt alone uses every worker");
+        add("prefill_kernels", "2", "live", "Scheduling", "int", "",
+            "while some stream decodes, at most this many of the prompts' kernels in flight on a GPU (0: no limit): a decoding "
+            "step's kernel waits behind that many of them; more: a faster prompt, decoding slower beside it");
         add("prefill_overlap", "3", "live", "Scheduling", "int", "",
             "a prompt's chunks in flight at once, each on an idle wave no sequence calls home, chained per layer to the one before, "
             "so GPU work overlaps the CPU experts (1: one at a time)");
@@ -117,8 +120,9 @@ struct Config {
             "a GPU lane yields this long when nothing is ready, then naps (shorter costs speed: a step leaves few events to see)");
         add("poll_max_us", "4", "live", "Scheduling", "int", "",
             "longest nap of a GPU lane (0: never nap, a spinning core; Windows: under 500 sleeps ~28 us)");
-        add("model", "models/Qwen-3.8-Flash-Next-Q3.flashbang.zip", "restart", "Model and server", "str", "",
-            "the .flashbang.zip model package (one of model/models.h); a loose manifest.txt also works");
+        add("model", "Qwen-3.8-Flash-Next-Q3.flashbang.zip", "restart", "Model and server", "str", "",
+            "the .flashbang.zip model package (one of model/models.h; a file name alone is looked for in FLASHBANG_MODEL_PATH, "
+            "else .cache/flashbang/models in the home folder); a loose manifest.txt also works");
         add("mtp", "1", "restart", "Model and server", "bool", "",
             "draft one token per step with the model's bundled MTP layer, verified in the next step");
         add("mtp_streams", "0", "drain", "Model and server", "int", "",

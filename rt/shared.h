@@ -16,8 +16,9 @@ namespace ipc {
 constexpr uint64_t magic = 0x314d48534246ull;
 constexpr size_t commands = 4096, command_bytes = 64u << 20;
 constexpr size_t replies = commands + command_bytes, reply_bytes = 8u << 20;
-constexpr size_t states = replies + reply_bytes, state_bytes = 256u << 10;
-constexpr size_t journal = states + 12 * state_bytes, journal_bytes = 64u << 10, journal_count = 256;
+constexpr uint32_t version = 2;   // of the layout (the front end writes it, the engine checks it)
+constexpr size_t states = replies + reply_bytes, state_bytes = 256u << 10, state_slots = 16;   // a ring per state kind
+constexpr size_t journal = states + 4 * state_slots * state_bytes, journal_bytes = 64u << 10, journal_count = 256;
 constexpr size_t bytes = journal + journal_count * journal_bytes;
 constexpr size_t ready = 16, fault = 24, watch = 32, published = 40, dropped = 48;
 constexpr size_t command_write = 64, command_read = 128, reply_write = 192, reply_read = 256;
@@ -59,7 +60,7 @@ struct Shared {
         if (p != MAP_FAILED)
             data = (char*)p;
 #endif
-        return data && word(0).load(std::memory_order_acquire) == magic && *(uint32_t*)(data + 8) == 1 && *(uint32_t*)(data + 12) == bytes;
+        return data && word(0).load(std::memory_order_acquire) == magic && *(uint32_t*)(data + 8) == version && *(uint32_t*)(data + 12) == bytes;
     }
 
     ~Shared() {
@@ -159,24 +160,19 @@ struct Shared {
         return true;
     }
 
+    // A state record (hello, stats, mem, config) into its kind's ring of state_slots: the reader takes every one it has
+    // not seen, oldest first, so a late reader catches up. The writer never waits: a record whose slot the reader is
+    // copying (state_slots records behind) is dropped, and counted.
     void snapshot(int kind, uint16_t type, const void* p, size_t n) {
         if (n > state_bytes - 64) {
             word(fault).store(3, std::memory_order_release);
             return;
         }
 
-        auto pub = word(latest + kind * 64);
-        const int current = (int)(pub.load(std::memory_order_relaxed) & 3);
-        uint64_t version = ++serial[kind] << 2;
-
-        // Readers pin one immutable buffer. The writer always has another; it never waits for them.
-        for (int i = 1; i <= 2; i++) {
-            int slot = (current + i) % 3;
-            if (write_slot(states + (kind * 3 + slot) * state_bytes, version, type, p, n)) {
-                pub.store(version | slot, std::memory_order_release);
-                return;
-            }
-        }
+        const uint64_t seq = ++serial[kind];
+        if (!write_slot(states + (kind * state_slots + (seq - 1) % state_slots) * state_bytes, seq << 2, type, p, n))
+            word(dropped).fetch_add(1, std::memory_order_relaxed);
+        word(latest + kind * 64).store(seq, std::memory_order_release);
     }
 
     void append(uint16_t type, const void* p, size_t n) {

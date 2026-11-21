@@ -182,9 +182,12 @@ mixer L+1 ...
 ## 4. Lanes (`rt/lanes.h`)
 
 - **GPU lane**: one thread per GPU. Streams: compute (the thread's per-thread default stream, where fbcu launches),
-  h2d, d2h. Launches every ready job, oldest step first; polls pooled events for completion; yields for
-  `poll_spin_us` with nothing done, then naps up to `poll_max_us`. Event times are mapped to the host clock through
-  a reference event.
+  h2d, d2h. Launches every ready job, oldest step first, except that while some stream decodes at most
+  `prefill_kernels` compute jobs of prompt work (steps with prompt tokens) are in flight, so a decoding step's kernel
+  waits behind that many of a prompt's kernels rather than its queued layers. Every job records an end event; polls
+  them for completion; yields for `poll_spin_us` with nothing done, then naps up to `poll_max_us`. Event times are
+  mapped to the host clock through a reference event. A GeForce card under WDDM has one copy engine for both
+  directions, so an upload can wait behind downloads queued before it (the last GPU's logits, for one).
 - **CPU pool**: `workers` threads (0: one per physical core, pinned to its last hyperthread; -1: half; `worker_affinity
   none`: every logical CPU, unpinned). Queue 0 is shared (routing, sampling, dense glue); queue 1 + d is CPU domain
   d's experts (`cpu_domains`: NUMA node, L3 cache, or one). A worker serves its domain's queue and the shared one,
@@ -379,11 +382,13 @@ tokens.
   engine (stop old, then spawn new with a fresh shared-memory session). On Windows the engine runs in a
   kill-on-close Job Object; on Linux with a parent-death signal. Engine settings come from `flashbang.yaml` plus
   front end arguments after `--`; model, ipc, config and mode belong to the front end.
-- **Folders** (`fe/src/paths.rs`): the install folder (the executables; `rt/` beside the front end) and the data
-  folder (`flashbang.yaml`, `desktop.json` with the front end's own settings, logs in `local/flashbang/`, models by
-  default). A checkout of the repository is both; an installed app keeps its data in `%LOCALAPPDATA%\Flashbang`,
-  which updates and uninstalls leave alone. `models_dir` and `kv_dir` (passed to the engine as `--kv-dir`) are set on
-  the Model page.
+- **Folders** (`fe/src/paths.rs`): the install folder (the executables; `rt/` beside the front end), the data folder
+  (`flashbang.yaml`, `desktop.json` with the front end's own settings, logs in `local/flashbang/`) and the models
+  folder. A checkout of the repository is its own install and data folder; an installed app keeps its data in
+  `%LOCALAPPDATA%\Flashbang`, which updates and uninstalls leave alone. The models folder is `models_dir`, else
+  `FLASHBANG_MODEL_PATH`, else `.cache/flashbang/models` in the home folder (the engine looks there for a `model`
+  given as a file name alone, and the tools default to it). `models_dir` and `kv_dir` (passed to the engine as
+  `--kv-dir`) are set on the Model page.
 - **Packages** (`fe/src/catalog.rs`): a selection key is `<model>-<quant>` (`qfn-q3`), or a model id for an installed
   package of it. The catalog (built in; a `catalog.json` in the data folder replaces it) lists every package, whether
   it runs at full speed here (QFN's weights apart from its n-gram table in RAM plus VRAM with 16 GiB to spare, a
@@ -399,8 +404,8 @@ tokens.
   silently and quits, and the installer starts the app again. `installer\build.bat` builds the installer (Inno
   Setup 6, per user, no administrator).
 - **Shared memory** (`rt/shared.h`, `fe/src/ipc.rs`, same layout): 4 KiB header, 64 MiB command ring, 8 MiB reply
-  ring (SPSC, reliable), triple-buffered state records (HELLO, STATS, MEM, CONFIG; readers never block the engine),
-  and an overwriting 256-slot journal for EVENTS and STEP. Frames are `u32 length | u16 type | u16 flags | payload`.
+  ring (SPSC, reliable), a 16-slot ring per kind of state record (HELLO, STATS, MEM, CONFIG: a late reader takes every
+  record it missed, oldest first) and an overwriting 256-slot journal for EVENTS and STEP; neither blocks the engine. Frames are `u32 length | u16 type | u16 flags | payload`.
   A full reply ring fails the session rather than losing tokens.
 - **Frames** (`rt/net.h`): front end -> engine `submit` (id, sampling, stops, prompt ids, images, cache points,
   minimum new tokens, penalties, logit bias), `cancel`, `set`, `heap`, `tensor`. Engine -> front end `hello`
