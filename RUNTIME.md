@@ -1,0 +1,471 @@
+# Flashbang runtime
+
+How the engine works. Read the section for the code you are changing; TUNING.md covers measuring.
+
+## 1. Overview
+
+Two processes:
+
+- **`rt/flashbang`** (C++20 + CUDA): token ids in, sampled tokens out, plus telemetry. Owns the GPUs, the CPU
+  experts, the KV cache, scheduling and settings.
+- **`fe/flashbang-desktop`** (Rust, Axum/Tokio): the OpenAI-style HTTP API, chat template (MiniJinja), tokenizer (HF
+  `tokenizers`), image decoding, output parsing (reasoning, tool calls), the embedded browser UI (`ui/`), the Windows
+  tray. It spawns and owns one engine, talking to it over shared memory.
+
+Inside the engine:
+
+- **Conductor** (main thread, `rt/main.cpp`): owns all scheduling state (sequences, slots, KV pages, waves,
+  settings) without locks. Plans steps, builds their job graphs, pushes the root jobs, and hears back only when a
+  whole step is done.
+- **Lanes** (`rt/lanes.h`) run jobs: one driver thread per GPU (compute, h2d, d2h streams), one pool of CPU workers
+  (a shared queue plus one per CPU domain), an IO lane, and a KV snapshot thread. Lanes release each other's
+  dependents directly; the conductor is not on the per-job path.
+- **Step**: one forward pass of one *wave*: any mix of decode tokens, MTP drafts and prompt chunks from the
+  sequences homed on that wave. Several waves are in flight so GPUs, CPU and copy engines overlap.
+- **Pipeline stages**: each GPU owns a contiguous layer range. Only the residual crosses a stage boundary, through
+  pinned host memory (no P2P assumed).
+
+## 2. Models
+
+`model/` has one header per supported model and `models.h` listing them (`kModels`). A `ModelInfo` holds the id
+(front end `--model`, tray, `tool/model_zip.py` recipes `<id>-q2` / `-q3` / `-q4`), display name, its packages' name
+stem (`<stem>-<quant>.flashbang.zip`, which also picks its section of `flashbang.yaml`), architecture and shape. The
+engine identifies a loaded package by architecture (from its tensors), width and layer count (`identify` in
+`rt/main.cpp`); an unregistered model is refused. `flashbang --mode models` prints the list as JSON; the front end
+reads it at startup, so adding a model is a header, its `kModels` entry and its sources in `tool/model_sources.json`.
+
+Two architectures, both 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated attention; GDN has
+16 k heads of 128 (v head h uses k head h % 16), attention heads are 256 wide:
+
+| arch | code | models | shape |
+|---|---|---|---|
+| `Arch::QFN` (`qwen4exp`) | `rt/qfn.h` | Qwen3.8 Flash Next | compile time: `model/qwen-3.8-flash-next.h`, namespace `qfn` |
+| `Arch::DENSE` (`qwen35`) | `rt/dense.h` | Qwen3.8 27B, Qwen3.5 9B | runtime globals in `dn::`, set once by `dn::shape(info->shape)` before any Model exists |
+
+The dense path reuses QFN's `Seq`, `Seg`, `Wt`, sampling and step machinery; it has no experts, n-grams or
+hyper-connections, and one wave per GPU by default.
+
+### 2.1 QFN forward pass
+
+48 layers, width 2560, vocab 248320, native context 262144. All stored norm weights already include the "+1" of
+zero-centered RMSNorm (plain `x / rms(x) * w`), except the GDN norm. `ssm_a` is stored as `-exp(A)`.
+
+```
+R_c = E[tok]                         4 residual branches c (hyper-connections): R is 4 x 2560 = 10240 floats a token
+for L in 0..47:
+  if L == ple_layer (1): R_c += Ngram_c(tokens, R)                 n-gram branch, before the mixer
+  for (sub, F) in [(attn, GDN or QSA), (ffn, MoE)]:                GR tensors hc_<sub>_{norm,down,up,inject}
+    R̂_c = RMSNorm(R_c; γ_c)
+    G   = σ(W_up · SiLU(W_down · vec(R̂) / 4))                      rank-320 bottleneck, 4 x 2560 gates
+    x   = mean_c(G_c ⊙ R̂_c)
+    s   = 2σ(W_inject · vec(R̂) / 4)                                one scalar per branch
+    R_c += s_c · F(x)
+logits = W_out · GRread(R; output_hc_*)
+
+GDN(x):  [q|k|v] = SiLU(CausalConv4(W_qkv x)); q,k L2-normed per head; z = W_gate x
+         β = σ(W_β x); α = exp(ssm_a · softplus(W_α x + dt_bias))                      per v head
+         per v head h: S = αS; S += β k (v - Sᵀk)ᵀ; y = Sᵀq / √128
+         out = W_ssm_out [σ(z) ⊙ RMSNorm_head(y; ssm_norm)]
+QSA(x):  q|g = W_q x (per head [q 256 | gate 256]); k, v = W_k x, W_v x (2 kv heads); q, k RMSNorm per head
+         RoPE rotate-half on the first 64 dims, theta 1e7, interleaved M-RoPE (pair i turns by component i % 3)
+         indexer: qi = RMSNorm(W_iq x) (4 x 128); kb = RMSNorm(mean of W_ik x over each 4-token block)
+                  score_b = Σ_h ReLU(qi_h · kb_b); keep the best 512 complete blocks plus the incomplete tail block
+                  dense (all blocks) while a query has <= 512 complete blocks (2051 positions)
+         out = W_attn_output [σ(g) ⊙ softmax attention over the kept positions]          (GQA 12:1)
+MoE(x):  p = top10(softmax(W_router x)), renormalized; Σ_e p_e W_down,e (SiLU(W_gate,e x) ⊙ W_up,e x)
+         + σ(w_shexp_gate · x) · SharedExpert(x)                                       512 experts, FF 640
+Ngram:   mix_2 = t0·m0 ^ t1·m1; mix_3 = mix_2 ^ t2·m2 (m = ple.layer_multipliers; t_j = token j back, pad before start)
+         16 heads (8 use mix_2, 8 mix_3): row_h = offset_h + mix mod V_h -> 16 dequantized 160-wide rows = e
+         v = W_value e; per branch: s_c = RMSNorm(R_c; nq_c) · RMSNorm(W_key,c e; nk_c) / √2560
+         α_c = σ(sign(s_c) √|s_c|); ṽ_c = α_c v; R_c += SiLU(DWConv4_c(RMSNorm(ṽ_c; nc_c), dilation 3)) + ṽ_c
+         an EOS (or the sequence start) in the window cuts it: that token and older ones hash as EOS
+```
+
+MTP (separate `mtp.manifest.txt` in the package): `R'_c = W_fh RMSNorm(R)_c + W_fe RMSNorm(E[next])`, one attention
+and one MoE sublayer (every expert resident) through GR read/write, then the GR mixer and the main lm head. The draft
+is its argmax over an optional subset of the vocabulary (`draft_vocab.bin`).
+
+Sizes that drive the design: dense weights 3.4 GiB; routed experts 46.8 GiB (1.4-2.5 MiB per expert per layer, one
+format per layer); n-gram table 26.8 GiB (90 B rows, 16 a token); GDN state 113 MiB a sequence in f32 (57 in bf16),
+fixed; KV 24 KiB a token in f16. Experts do not fit two 24 GB GPUs; the hottest half take 95%+ of routings.
+
+### 2.2 Dense forward pass (llama.cpp `qwen35`)
+
+```
+x = E[tok]; per layer: x += mixer(RMSNorm(x; attn_norm)); x += SwiGLU_FFN(RMSNorm(x; post_attention_norm))
+logits = W_out RMSNorm(x; output_norm)
+GDN as QFN's, but its gated norm uses SiLU(z); attention as QFN's (4 kv heads, no indexer: always dense)
+MTP from the nextn layer blk.<NL>: x = W_eh [RMSNorm(E[next]; enorm) | RMSNorm(RMSNorm(x_L; output_norm); hnorm)],
+    one attention layer with its FFN, draft = argmax W_out RMSNorm(x; shared_head_norm)
+```
+
+### 2.3 Packages
+
+One stored (uncompressed) ZIP64 per model and quant, `<stem>-<Q2|Q3|Q4>.flashbang.zip`, built by
+`tool/model_zip.py` from pinned GGUFs (`tool/model_sources.json`, a recipe per model and quant): `manifest.txt` (one
+line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte boundaries, `mtp.manifest.txt` (QFN),
+`vision.manifest.txt`, `draft_vocab.bin`, tokenizer, chat template, generation config, the base model's `LICENSE`,
+provenance. Each model's quants share its vision encoder and MTP layer; QFN's share the n-gram table.
+`tool/model_publish.py` puts them in the app's catalog (`fe/catalog.json`: URL at a pinned revision, size, SHA-256,
+the bytes that want RAM or VRAM) and onto the Hugging Face Hub, a public repository per model with a `.torrent` per
+package whose web seed is the Hub. The engine reads tensor ranges in place (`rt/zip.h`, `rt/model.h`), never extracts.
+Loose `*.manifest.txt` trees (`tool/export_gguf.py`, `tool/manifest.py`) load too; their parts are
+`<manifest>-mtp.manifest.txt` and `<manifest>-vision.manifest.txt` (`fbr::model_part`).
+
+## 3. Jobs and steps
+
+### 3.1 Records (`rt/core.h`)
+
+- `Job`: kind, layer, wave, lane, stream (GPU: 0 compute, 1 h2d, 2 d2h). `wait` counts unsatisfied edges; `deps`,
+  `on_launch`, `on_done` hold the edges. A GPU job's `gpu(job, stream)` enqueues work; a CPU job's `cpu(job, item)`
+  runs one of `items` work items, and `prep(job)` runs once on release (it may set `items` from data, e.g. the
+  routing). Workers take items from an atomic counter; whoever finishes the last completes the job.
+- `Step`: its jobs and a count of those not done; `past0` when it has left stage 0.
+- `edge(a, b)`: same GPU lane: a *launch* edge (stream order, or `cudaStreamWaitEvent` across that GPU's streams;
+  nothing waits on the host). Anything else: a *completion* edge, released by whichever thread sees `a` finish.
+- A sequence is in at most one step in flight, so there are no edges between steps.
+- Jobs may append jobs to their running step (CPU expert down jobs, upload batches) as long as they add them to
+  `Step::left` before releasing them.
+
+### 3.2 Job kinds
+
+| kind | lane | work |
+|---|---|---|
+| embed | IO | token rows dequantized into pinned residual rows (images: their embeddings), copied to stage 0 |
+| ngram | IO | QFN's n-gram rows through the row cache, copied to the n-gram layer's stage |
+| engram | GPU | the n-gram branch into `R` |
+| gdn / qsa | GPU | a layer's GR read, mixer, GR write |
+| route | GPU | the FFN's GR read, router top-10, the resident experts' plan, the shared expert |
+| experts | GPU, CPU | grouped GEMVs over resident (or uploaded) experts; CPU experts for misses |
+| combine | GPU, CPU | CPU: the misses' weighted sum into mapped host memory; GPU: FFN sum into `R` (GR write) |
+| head | GPU, CPU, IO | GR read + lm head, MTP pass; CPU sampling; IO the MTP inputs' embeddings |
+| copy | GPU streams | metadata, stage boundaries, routing, logits, MTP rows |
+| load | IO, GPU | weight loading, expert transfers, slot resets |
+| vision | GPU | one image through the encoder: a step of its own |
+
+### 3.3 One QFN layer (`Pipe::plan` in `rt/qfn.h`)
+
+```
+GPU compute                     GPU copy                          CPU pool
+mixer L
+route L ───────── launch ─────► d2h routing + xf ─── done ──────► routing(): count, misses by domain
+experts L (resident)                                              per domain: IO reads of missing bundles,
+combine L ◄─────────────── completion edge ─────────────────────  gate/up, down, column sums into hyr (mapped)
+mixer L+1 ...
+```
+
+- No misses (every expert resident in that layer): no CPU leg at all. Otherwise the combine waits on the CPU sum
+  (a completion edge; with no actual misses that step it completes as soon as the routing lands).
+- CPU experts are dealt to domains by `expert % domains`, largest first. With enough experts each work item runs a
+  whole expert; with few, rows are split in `C` chunks, and the last down chunk touching a sum column reduces it
+  (`reduce_ready`). The sum order is always by expert number (deterministic rounding).
+- Upload policies (`upload_experts`): a per-layer `ExpertCache::Gate` serializes slot ownership; routing selects
+  LRU victims (`choose`), IO reads the incoming bundles (`fetch`) while d2h copies victims out (`retain`), then the
+  new experts run on the GPU and add into `yg`. Experts with fewer than `min_rows` routed rows stay on the CPU.
+- At up to 4 tokens the combine follows resident/uploaded experts in stream order instead of a completion barrier.
+- Graph keys: `layer * 8 + job` (0 mixer, 1 route, 2 experts, 3 combine, 4 n-gram, 5 uploads), head `NL * 8`,
+  MTP `65536 + drafts`; bit 20 marks the long-context attention path (positions > 4096).
+
+### 3.4 The whole step
+
+- Per stage: the metadata copy (and fresh slots' state reset) ahead of its first compute job.
+- Stage boundary: residual d2h into the next stage's pinned `hR`, then h2d. Leaving stage 0 sets `past0` and wakes
+  the conductor (it may start another wave there).
+- End: head over the logit rows, logits d2h (f32), sampling on the CPU (one item per sampled segment), then the
+  MTP pass when drafting: the CPU lays out every row whose next token is now known with that token's embedding, the
+  GPU runs the MTP layer (and the draft head on draft rows), drafts go back to their segments. Prompt-only steps
+  still run MTP up to its KV append so its cache stays whole.
+- `Meta` (`rt/ops.h`): per token position, slot, segment and rotary triple; per segment first row, length, slot,
+  state buffer, checkpoint token, page-table offset; the packed page tables. Kernels that mix positions read it, so a
+  CUDA graph built once serves every later step of the same token count.
+
+## 4. Lanes (`rt/lanes.h`)
+
+- **GPU lane**: one thread per GPU. Streams: compute (the thread's per-thread default stream, where fbcu launches),
+  h2d, d2h. Launches every ready job, oldest step first; polls pooled events for completion; yields for
+  `poll_spin_us` with nothing done, then naps up to `poll_max_us`. Event times are mapped to the host clock through
+  a reference event.
+- **CPU pool**: `workers` threads (0: one per physical core, pinned to its last hyperthread; -1: half; `worker_affinity
+  none`: every logical CPU, unpinned). Queue 0 is shared (routing, sampling, dense glue); queue 1 + d is CPU domain
+  d's experts (`cpu_domains`: NUMA node, L3 cache, or one). A worker serves its domain's queue and the shared one,
+  and steals from other domains when both are empty. Each queue has two classes: prompt work (jobs of steps with
+  prompt tokens) runs only when no other work is ready, and while some stream decodes only on the last
+  `prefill_workers` workers (0: all). Workers take a job's items one at a time, so a decoding step's job waits for
+  the next free worker rather than for a prompt layer's hundreds of CPU experts.
+- **IO lane**: `io_workers` threads (0: as many as CPU workers): weight loads, embeddings, n-gram rows, expert
+  bundle reads and upload/eviction copies. `direct_io` bypasses the OS file cache.
+- **KV snapshot thread** (`rt/kvstore.h`): device copies on its own streams, disk IO.
+
+## 5. Conductor (`rt/main.cpp`)
+
+```
+loop:
+  housekeeping: save routing counts (30 s), sweep old snapshots (1 h), publish graph memory changes (1 s)
+  apply settings from the front end (live: now; drain: flag a reconfiguration; restart: record for the UI)
+  take new requests (refusing over-context prompts and bad images; queue image encodes), apply cancels
+  finished copies: parked streams to the back of the queue, restores done, held slots released
+  admit from the queue head while a slot and its pages are free (resume from a snapshot when one matches)
+  nothing in flight: reconfigure (drain settings)
+  CPU-policy expert promotions: a plan when none is in flight and every running step began after the last one ended
+  each idle wave, longest idle first, while stage 0 has room (stage0_waves): end cancelled / full sequences,
+      grow or park at page boundaries, rebalance (decoders off prompt waves), build() and launch() its step
+  each still idle wave no sequence calls home, while stage 0 has room: a prompt's next chunk chained to its last one
+  wait up to 2 ms for finished steps: commit tokens, reply, take snapshots
+```
+
+- `build(w)`: one decode token per decoding sequence of wave w ([next, draft] when it may draft), then prompt chunks
+  up to 256 tokens in all, at most `prefill_budget` beside decode tokens, at most 64 logit rows / segments. A chunk
+  ends at the next cache point. Only positions its KV pages hold. A sequence in a step in flight is skipped.
+- Chained chunks (`prefill_overlap`, default 3 in flight per prompt, 1: off): while a prompt chunk runs, the prompt's
+  next one starts on an idle wave that no sequence calls home, so one chunk's GPU work overlaps another's CPU experts
+  and the GPUs pipeline a single prompt. The waves share the slot state, so the later step's slot-state work waits for
+  the earlier one's per layer (its mixer; the n-gram conv; the MTP pass), through a `Chain` the earlier step signals,
+  and its last job for the conductor to have committed the earlier step's tokens (sampling and `toks` see them in
+  order). Positions count the tokens in flight (`ahead`); a segment carries the two tokens before it for the n-gram
+  rows. No chunk follows one that ends at a cache point (its snapshot sees the state of exactly those tokens).
+  Output is bit-identical with and without. It shortens a long prompt's time to first token when the CPU workers
+  have slack (a warm expert cache); a cold cache saturates the CPU and gains nothing.
+- Prompt waves (QFN): a wave homing a sequence with prompt tokens left, or running a chained chunk, hands its decoding
+  sequences to the other waves when it is idle and takes none, while some wave has no prompt (otherwise the waves
+  share evenly). A prompt chunk's step then carries no decode tokens that would wait for its CPU experts for the
+  whole step, and gets all 256 tokens. With the CPU pool's classes this keeps a long prompt from setting the pace of
+  every stream.
+- Waves (`waves`, 0: two per GPU for QFN with CPU experts, one per GPU for dense models or when every expert fits):
+  each has fixed per-stage workspaces sized for 256 tokens, so the count is fixed at startup. Every wave is used
+  at any load; the streams are spread evenly. More waves than needed only add weight reads; a count that is not a
+  multiple of the GPUs convoys.
+- Admission is FIFO: new requests, parked streams and (after a reconfiguration) sequences beyond the new memory
+  share one queue; nobody passes the head. A joining sequence takes the lowest free slot (the drafting ones) and
+  pages for its tokens plus one.
+- **Timeslicing**: a sequence that fills its last page is at a boundary. With a free page and nobody waiting it
+  takes one more; otherwise it is parked (slot state and pages copied to a host blob, slot and pages freed) and
+  waits at the back of the queue.
+- **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model's from a startup
+  GEMV benchmark, 6 or 64). A sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). Drafting
+  slots (the first `mtp_streams`) keep a second recurrent-state buffer; a rejected draft falls back to it.
+  Sampling row 0 normally and keeping the draft only if it comes out is exact for any sampling.
+
+Modes: `serve` (front end), `test` (goldens), `bench` (no front end), `kbench` (one GPU op at a time), `vision` (an
+image's embeddings), `models` (the model list). test, bench and kbench exit through `std::_Exit`: lane threads are
+never joined.
+
+## 6. Memory
+
+### 6.1 Spaces (`rt/mem.h`)
+
+Fixed-capacity bump arenas with a label per allocation, reported to the UI. Per GPU: VRAM (dense weights, the
+waves' workspaces), experts (slabs and slot maps), state (slots and KV pages), and an accounting-only graphs/driver
+space (observed growth during graph preparation). Host: pinned staging (mapped: the GPU combine reads the CPU sum in
+place), the load ring (released after loading), promotion staging, snapshot staging, per-wave upload buffers, and
+the full expert preload (pageable, one block per layer).
+
+Sizing at startup: free VRAM per GPU, less `reserve_mib`, capped by `vram_limit_mib` and `expert_mib`; dense
+weights, workspaces and state first; the expert cache gets the rest. `rt/heap.h` replaces global `new`/`delete` and
+counts every C++ allocation by scoped tag (`heap::Scope`) for the Memory page; it does not see CUDA, CRT internals
+or the front end.
+
+### 6.2 Dense weights (`rt/tcache.h`)
+
+Placed on the GPU of their layer (the head on the last), loaded by IO jobs through a pinned ring, verified against
+the file (head and tail of each tensor). `token_embd` stays in host memory: the CPU embeds.
+
+### 6.3 Expert cache (`rt/experts.h`, QFN)
+
+- **Residency**: after the split is fixed, each GPU's expert capacity is filled greedily with the hottest experts of
+  its layers, from routing counts saved in `expert-stats.bin` (next to the model, or `stats`; an installed app copies
+  the ones it ships there before QFN first loads, `installer/expert-stats.bin`). Per layer a slab of
+  fixed-size slots (one format per layer), `slot[expert]` and its device copy `dslot`.
+- **cpu policy** (default): misses compute on the CPU. Residency follows a score per (layer, expert): the CPU time a
+  resident copy saves, one read of its weights in every step that uses it plus 0.45 of that per routed row (a
+  prefill miss of about 9 rows costs about 5 reads, a decode miss 1.5), fading with a half-life of 32 decode steps'
+  time (a step of T tokens counts 1 + T / 32, so a long prompt fades as fast as it ran). The scores start from the
+  saved statistics and order every fill, so a reconfiguration keeps what was learned. Promotions (`promote`) run
+  alongside the steps: each layer has 8 spare slots, and per spare the j-th best non-resident expert replaces the
+  j-th worst resident one when their scores differ by more than 1.5 times their noise (the root of their sum), the
+  largest margins first. Bundles go through a 32-bundle pinned ring to the h2d stream, then a patch of `dslot` on the
+  layer's compute stream switches them in (earlier steps keep the old map, later ones the new). Freed slots are
+  spares again after the plan, reused once the steps that may still read them are done (the conductor's fence).
+  The constants come from replaying routing dumps (`FB_ROUTES=<file>` writes one) of stories, code, reasoning, chat,
+  other languages and agent prompts: half-lives from 32 to 128 do about equally well, the noise multiple trades
+  adaptation (1) against churn under load (2), and the swaps per layer and plan are the lever for prefill. No single
+  static set serves all of these loads as well as adapting does, so a cold start is short-lived.
+- **upload / hybrid**: misses are uploaded on demand into LRU slots (hybrid: only for steps with a prompt segment of
+  at least `expert_upload_min` tokens). `expert_upload_rows` / `expert_prefill_rows` leave thin misses on the CPU.
+  `expert_host_copies` keeps uploaded bundles in DRAM so evictions need no d2h copy. Promotions are off.
+- **DRAM caches**: per CPU domain a cache of bundles `[gate | up | down]` (`expert_dram_mib` split evenly), filled by
+  IO reads (`fio::BlobLru`). `preload` fills them at startup with the hottest non-resident experts, on their domain's
+  CPUs (first touch). `expert_preload_all` instead loads every bundle into one immutable store (no cache). Under the
+  cpu policy:
+  - A miss of a step with prompt tokens evicts the lowest DRAM score (`drec`: the residency score with each step's
+    units divided by its 1 + T / 32, so what a copy saves per unit of time), in order from a scan's 32 lowest. A
+    prompt chunk uses nearly every expert of a layer, so an LRU cycles through them all; this way a prompt's experts
+    make way for each other, and a decode's stay. Every other insertion evicts the least recent: decode misses less
+    with recency than with scores.
+  - A promotion takes its hot expert out of DRAM (it moves to the GPU) and copies its cold one back from its slot:
+    d2h into an 8-bundle pinned ring, paced by the hot reads, then an IO worker. Most of those are hit on the CPU
+    later; without it a demoted expert is a file read away even when the cache could hold every CPU expert.
+  - Up to 16 evicted bundles nobody holds are reused by the next loads of their size: fresh pages cost about as much
+    as the read itself.
+  - `xreads` in the stats counts the bundles read from the file (TUNING.md 2.1).
+
+### 6.4 Sequence state
+
+- **Slots** (`slots`, 0: auto): per stage the GDN states and conv tails of its layers, the n-gram history (QFN).
+  Buffer index of slot s: `s < n2 ? 2s + sbuf : n2 + s` (drafting slots have two).
+- **KV pages** (`kv_pages`, 0: 12 a slot, at least one full `context`): 128 tokens, the same page numbers on every
+  stage; a page holds that stage's attention layers' K/V rows, the MTP layer's rows, and QFN's indexer keys
+  (`IPAGE` floats a layer). A sequence's page table travels in `Meta`. A free page that held tokens keeps its page
+  key (section 7) in an LRU: a copy into VRAM (a restore, an unpark) takes back the pages that still hold its tokens
+  instead of copying them, and other uses take such pages only when no empty one is left, the longest free first (a
+  sequence's last pages before its first ones, which more prompts share). The empty pages are a stack, sorted whenever
+  every page is free so they are handed out from 0 again (the UI's page table stays tidy).
+- Formats: `state_format` (bf16 default; f32, f16), `kv_format` (f16 default; f32, bf16, e4m3).
+- Context: `context` up to 1048576 (`KPS` pages). Up to position 4096 the original attention/indexer kernels run;
+  beyond, dense attention uses tiled online softmax and QSA a global score pass with exact radix selection.
+  `yarn_factor` / `yarn_original` apply static YaRN to every rotation (attention, MTP, indexer).
+- **Reconfiguration** (drain settings): with nothing in flight, graphs are destroyed, state and expert spaces are
+  reallocated, residency refilled and uploaded, graphs prepared again, and running sequences prefilled again from
+  their tokens. Dense models record drain settings as restart-only.
+
+### 6.5 Safety rules
+
+1. A step's workspaces are its wave's; a wave runs one step at a time.
+2. The state a step touches belongs to its sequences, each in at most one step.
+3. A job starts only when its inputs are complete, or ordered before it on the same GPU.
+4. Slot ownership spans GPU completion: upload policies hold the layer's gate; promotions write only a spare slot and
+   reuse a freed one after every step that began before its patch; reconfigurations run with nothing in flight.
+5. A copy holds its sequence (or a finished one's slot and pages) until it is done.
+
+## 7. KV snapshots (`rt/kvstore.h`)
+
+A hybrid model's recurrent state exists only at positions it ran, so prefix reuse needs whole-state snapshots at token
+boundaries. Taken at the front end's cache points (a prompt chunk ends there), at the end of a stream and at the end
+of a prompt (streams of at least `kv_min_tokens`; not a prompt's end 16 tokens or less after a cache point, as a
+chat's generation prompt is). A full KV page is a function of the tokens up to its end, so it is stored once, keyed by
+their hash (its page key, which also says whether its MTP rows are whole), and shared by every snapshot that starts
+with those tokens. A snapshot's record holds its tokens, the slot's state (GDN states, conv tails, n-gram history) and
+its last, partial page; a page holds every attention layer's K/V rows, the MTP layer's and QFN's indexer page; both in
+layer order (restores under any split). A save copies only the pages not stored yet and a restore only those not still
+in VRAM (section 6.4), so a tool loop's turn moves the slot state (59 MiB for QFN) and its new pages, not the whole
+context's KV. Records and pages share a DRAM LRU (`kv_dram_mib`) in front of a file each (`kv_dir`, by default
+`flashbang-kv` in the temporary folder; aged out by `kv_disk_days`,
+`kv_disk_gib`; a save touches the page files it refers to, at most hourly). One worker does the copies and, while no
+copy waits, the file writes. A request resumes from the longest snapshot that is a proper prefix of its prompt.
+`kv_fp` (model, formats, MTP, YaRN, layout) is hashed into every key: change it whenever what a page or snapshot holds
+changes. In keys an image's pad tokens stand for a hash of its pixels, and no snapshot ends inside an image. Parking
+uses the same copy path into a host blob that is not indexed; an unpark also takes back the pages that still hold its
+tokens.
+
+## 8. Kernels
+
+- `rt/ops.cu`: norms, float-weight GEMV / tensor-core GEMM (GR, router, n-gram), GR read/inject/write, causal conv,
+  GDN delta rule (per segment, the state in registers), RoPE, KV append, paged attention (short and long paths),
+  QSA indexer, routing (fused top-k + plan at <= 4 tokens), SwiGLU, expert gather/combine, n-gram gate and conv,
+  argmax, the vision encoder's f16 tensor-core GEMM and flash attention.
+- `cuda/fbcu.cu` (fbcu): quantized GEMV (M <= 8 rows a pass) and int8 `mma.sync` GEMM over the GGUF integer
+  formats, GPU activation quantization (`cu_quant`), the grouped expert GEMV. `Model::gemm` picks GEMV up to 16
+  rows (32 for outputs <= 4096 wide), MMA above. `cu_quant` needs `M * K % 256 == 0`.
+- `src/` (fbop): the CPU experts through its int8 kernels (`rt/cpugemm.h`), highest ISA by default (`FB_CPU_ISA`
+  caps it; `FB_CPU_DISPATCH=rows` prefers AVX2 for small calls on VNNI CPUs). `rt/glue.cpp` (baseline and AVX2):
+  sampling scans, SwiGLU, axpy, activation quantization.
+- **CUDA graphs** (`rt/graphs.h`, `cuda/launch.h`): at startup (and after a drain) every GPU job of up to `graphs`
+  tokens records its launch plan per (job, T, wave) and is instantiated and uploaded; admission then closes.
+  Unprepared shapes launch directly. Plans sharing a kernel sequence share an executable, updating only changed
+  nodes. Below 128 MiB free VRAM no executable is created.
+
+## 9. Front end
+
+- **Process**: one instance per user (named mutex / file lock); `fe/src/engine.rs` loads, unloads and restarts the
+  engine (stop old, then spawn new with a fresh shared-memory session). On Windows the engine runs in a
+  kill-on-close Job Object; on Linux with a parent-death signal. Engine settings come from `flashbang.yaml` plus
+  front end arguments after `--`; model, ipc, config and mode belong to the front end.
+- **Folders** (`fe/src/paths.rs`): the install folder (the executables; `rt/` beside the front end) and the data
+  folder (`flashbang.yaml`, `desktop.json` with the front end's own settings, logs in `local/flashbang/`, models by
+  default). A checkout of the repository is both; an installed app keeps its data in `%LOCALAPPDATA%\Flashbang`,
+  which updates and uninstalls leave alone. `models_dir` and `kv_dir` (passed to the engine as `--kv-dir`) are set on
+  the Model page.
+- **Packages** (`fe/src/catalog.rs`): a selection key is `<model>-<quant>` (`qfn-q3`), or a model id for an installed
+  package of it. The catalog (built in; a `catalog.json` in the data folder replaces it) lists every package, whether
+  it runs at full speed here (QFN's weights apart from its n-gram table in RAM plus VRAM with 16 GiB to spare, a
+  dense model's in VRAM with 4 GiB) and the QFN package to recommend (the largest published one that does, else the
+  smallest). A download runs on threads of its own: 32 HTTP range requests of 32 MiB at once (the Hub's CDN gives a
+  connection 2 - 3 MB/s), in file order, to the CDN address the Hub redirects to (asked for again every half hour,
+  since the Hub allows 3000 redirects in 5 minutes), written into a preallocated `.part` file as they arrive. A
+  connection silent for 30 s is dropped and its chunk asked for again (20 tries; a chunk that runs out stops the
+  download). Finished chunks are kept in `.part.json` (a cancelled or broken download resumes), then the whole file's
+  SHA-256 is checked before it takes the package's name.
+- **Updates** (`fe/src/update.rs`): an installed app checks the GitHub repository's latest release (`update_repo`,
+  `StuartRiffle/Flashbang` by default) at startup and daily; installing runs its `Flashbang-Setup-<version>.exe`
+  silently and quits, and the installer starts the app again. `installer\build.bat` builds the installer (Inno
+  Setup 6, per user, no administrator).
+- **Shared memory** (`rt/shared.h`, `fe/src/ipc.rs`, same layout): 4 KiB header, 64 MiB command ring, 8 MiB reply
+  ring (SPSC, reliable), triple-buffered state records (HELLO, STATS, MEM, CONFIG; readers never block the engine),
+  and an overwriting 256-slot journal for EVENTS and STEP. Frames are `u32 length | u16 type | u16 flags | payload`.
+  A full reply ring fails the session rather than losing tokens.
+- **Frames** (`rt/net.h`): front end -> engine `submit` (id, sampling, stops, prompt ids, images, cache points,
+  minimum new tokens, penalties, logit bias), `cancel`, `set`, `heap`, `tensor`. Engine -> front end `hello`
+  (telemetry rows, slots, pages, context, split, vision, MTP streams, model path, memory and tensor catalogs),
+  `events` (32-byte spans; QFN's two `experts` rows hold zero-length marks: a batch of misses reaching the CPU, aux
+  its experts, and a promotion plan's slot-map patch on a GPU, aux its swaps), `stats` (250 ms JSON, with expert
+  misses and promotions a second), `mem`, `step`, `seq`, `config`, `tokens`, `heap`, `tensor`.
+- **Sampling is in the engine** (logits never leave it): bias, penalties, minimum-token stop masking, temperature,
+  top-k, min-p, top-p (`Seq::adjust`, `Model::sample`).
+- **API** (`fe/src/http.rs`, `api.rs`, `text.rs`): `/v1/chat/completions` (streaming, reasoning as
+  `reasoning_content`, images, Qwen XML/JSON tool calls streamed with stable indices), `/v1/completions` (with
+  `suffix`: fill-in-the-middle), `/infill` (llama.cpp), `/v1/models`, `/health`; control: `/engine`, `/settings`,
+  `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI). No grammar
+  constraints, logprobs or `n > 1`.
+- **Reasoning budget** (`api::reasoning_budget`, `Seq::think`): a share of the output limit by reasoning effort (the
+  `reasoning_budget` settings), or a request's `reasoning_budget_tokens` as in llama.cpp. Past it, at the end of a
+  character, the engine forces a close in the model's voice and `</think>` instead of samples, so the turn still
+  answers; no draft is made for a token that may be forced.
+- **Code completion** (`fe/src/fim.rs`): the suffix is left out of the prompt (the model completes better without
+  it) and only decides where a completion ends. Cache points at the start of the cursor's line, after other files
+  and every 512 tokens keep keystrokes cheap.
+- **Images** (`fe/src/vision.rs`, `rt/vision.h`): the front end decodes and resizes (Pillow-compatible bicubic,
+  sides multiples of 32, up to `vision_max_tokens`), expands each `<|image_pad|>` to nx x ny pads and sends the RGB.
+  The encoder (Qwen3-VL ViT, 27 blocks of 1152, 2 x 2 merger to the model's width) runs as a step on `vision_gpu`;
+  its rows replace the pads' embeddings. Positions: an image's tokens share t and add (row, column); text after it
+  continues max(nx, ny) later.
+- **UI** (`ui/`, plain JS modules, Canvas 2D / WebGL 2, no build step; the front end embeds the files at build
+  time): timeline of every lane, the experts' marks and the KV store's copies and files, load strip (right-click: the
+  pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept),
+  streams (token bands or 80x25 consoles), Memory page (bars, budgets, Optimize), Model (packages: fit, download,
+  load, delete; folders; updates), Tensors (tensor viewer), Settings.
+  Telemetry arrives batched over `/ws?batch=1`.
+- **Tray** (`fe/src/desktop/windows.rs`, Windows): the installed packages' menu (and an update when there is one), and
+  a status window with the last 10 s of tokens / s, expert cache hits and MTP drafts kept, a download's progress, or
+  with nothing installed the package to start with (it opens by itself then). Its Model button loads, downloads or
+  cancels; its Dashboard button brings forward a browser window whose active tab is the dashboard (by title), else
+  searches the browsers' tab strips (not their pages, at most 1.5 s), else opens a new tab.
+
+## 10. Settings (`rt/config.h`)
+
+Defaults, then `flashbang.yaml` (data folder; written with every default commented out on the first run), then
+the running model's section of it, then `--<key> <value>`. The UI changes them through `set` frames and every change
+is saved to the file. Classes:
+**live** (next step), **drain** (rebuilds memory with nothing in flight, see 6.4), **restart** (the front end
+restarts the engine). Every setting's help text is in the table in `rt/config.h`. The Settings page groups them by
+section with their own controls; a setting at its default shows as Auto (choosing Auto writes the default, which
+the file keeps commented out), restart settings are marked, and the Memory page owns the budgets and DRAM caches.
+`poll_spin_us`, `poll_max_us`, `stats` and `yarn_original` are only in the file and on the command line.
+
+Per model: a section at the end of the file, named by the model's id (`qfn:`, `27b:`, `9b:`, model/models.h), holds
+its own values over the shared ones (indented `key: value` lines). The engine finds it by the package's file name
+(`settings:` at startup names the values in force) and checks that against the tensors once the model is open. The
+settings whose good value depends on the model's layers and KV page (`split`, `vram_limit_mib`, `reserve_mib`,
+`expert_mib`, `slots`, `kv_pages`, `waves`, `stage0_waves`, `graphs`, `mtp_streams`) are saved there when the UI
+changes them, and so is any setting the section already has; a value equal to the shared one leaves the section. The
+UI marks them with the model's id. What is shared is what describes the machine or the client (GPUs, workers, DRAM
+caches, context, formats): a split or KV page count tuned for QFN can keep a dense model from starting, or slow it.
+
+## 11. Correctness tools
+
+- `rt/ref.cpp` (fbref): a plain f32 CPU reference of the QFN forward pass. `dbg=1` prints per-layer stats, `dump=1`
+  named intermediates.
+- Goldens: reference greedy continuations (Strata for QFN IQ3_S, llama-server for the rest, `tool/oracle.py`);
+  `--mode test` teacher-forces them and counts argmax agreement. Misses with small logit gaps are near-ties
+  (int8 activation rounding, CPU/GPU expert split); bugs miss early, often, with large gaps.
+- `tool/checks.bat`: unit checks of attention/YaRN/indexer, graphs, kernel fusion, sampling, expert exchanges and
+  schedules, heap accounting, ZIP loading, CPU GEMM dispatch, shared memory, terminal and memory-planner JS.
+  `cd fe && cargo test --release` covers the front end.

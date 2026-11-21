@@ -1,0 +1,1139 @@
+use crate::{
+    App,
+    api::{self, ApiError, Result, Sampling},
+    backend::{Backend, Generation, Submit, Subscription, Think, Token},
+    fim, ipc,
+    text::{Detokenizer, StopText, ToolText},
+    vision,
+};
+use axum::{
+    Json, Router,
+    extract::{
+        DefaultBodyLimit, Path, Query, State, WebSocketUpgrade,
+        rejection::JsonRejection,
+        ws::{Message, WebSocket},
+    },
+    http::{StatusCode, header},
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
+    routing::{get, post},
+};
+use futures_util::{SinkExt, Stream, StreamExt};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    pin::Pin,
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+type JsonBody = std::result::Result<Json<Value>, JsonRejection>;
+type Output = Pin<Box<dyn Stream<Item = Result<Value>> + Send>>;
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/", get(|| async { asset("index.html") }))
+        .route(
+            "/ui/{name}",
+            get(|Path(name): Path<String>| async move { asset(&name) }),
+        )
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/props", get(props))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/completions", post(completions))
+        .route("/infill", post(infill))
+        .route("/ws", get(websocket))
+        .route("/engine", get(engine_get).post(engine_post))
+        .route("/catalog", get(catalog_get).post(catalog_post))
+        .route("/paths", post(paths_post))
+        .route("/pick-folder", post(pick_folder))
+        .route("/update", post(update_post))
+        .route("/restart", post(restart))
+        .route("/settings", get(settings_get).post(settings_post))
+        .route("/snapshot", post(snapshot))
+        .route("/heap", post(heap_snapshot))
+        .route("/tensor", post(tensor_sample))
+        .route("/test", post(test_query))
+        .route(
+            "/speed-test",
+            get(speed_get).post(speed_start).delete(speed_stop),
+        )
+        .layer(DefaultBodyLimit::max(64 << 20))
+        .with_state(app)
+}
+
+fn body(body: JsonBody) -> Result<Value> {
+    let Json(value) = body.map_err(|_| ApiError::bad("Invalid JSON request body", ""))?;
+    if !value.is_object() {
+        return Err(ApiError::bad("Request body must be an object", ""));
+    }
+    Ok(value)
+}
+
+async fn health(State(app): State<Arc<App>>) -> Response {
+    if app.backend.ready().is_ok() {
+        Json(json!({"status":"ok"})).into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status":"unavailable"})),
+        )
+            .into_response()
+    }
+}
+async fn models(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let (session, meta) = app.backend.ready()?;
+    Ok(Json(
+        json!({"object":"list","data":[{"id":session.model,"object":"model","created":0,"owned_by":"flashbang","context_length":meta["ctx"],
+            "meta":{"n_ctx":meta["ctx"],"n_ctx_train":meta["ctx"]}}]}),
+    ))
+}
+// llama.cpp's server properties, which llama.cpp-style clients read for the context length; n_predict -1: the
+// output may run to the end of the context (clients like oh-my-pi otherwise assume a 32k output limit)
+async fn props(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let (_, meta) = app.backend.ready()?;
+    Ok(Json(json!({"default_generation_settings":{"n_ctx":meta["ctx"],"params":{"n_predict":-1}},
+        "modalities":{"vision":meta["vision"].as_u64().unwrap_or(0) > 0}})))
+}
+
+async fn select(app: Arc<App>, model: Option<String>, restart: bool) -> Result<()> {
+    tokio::spawn(async move { app.engine.lock().await.select(model, restart).await })
+        .await
+        .map_err(|e| ApiError::unavailable(e.to_string()))?
+}
+async fn engine_get(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(app.engine.lock().await.state())
+}
+async fn engine_post(State(app): State<Arc<App>>, request: JsonBody) -> Result<Json<Value>> {
+    let request = body(request)?;
+    let model = request
+        .get("model")
+        .ok_or_else(|| ApiError::bad("Expected a model key or null", "model"))?;
+    if !model.is_null() && !model.is_string() {
+        return Err(ApiError::bad("Expected a model key or null", "model"));
+    }
+    select(app.clone(), model.as_str().map(str::to_owned), false).await?;
+    Ok(Json(app.engine.lock().await.state()))
+}
+// the model packages: the catalog with their state here; a download started or cancelled, a package deleted
+async fn catalog_get(State(app): State<Arc<App>>) -> Json<Value> {
+    let loaded = app.engine.lock().await.model.clone();
+    let mut status = crate::catalog::status(&app.downloads, loaded.as_deref());
+    status["version"] = json!(crate::update::VERSION);
+    status["update"] = json!(crate::update::available().map(|r| r.version));
+    Json(status)
+}
+// install the newer release: the app quits once its installer runs, which starts it again
+async fn update_post(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    if crate::update::available().is_none() {
+        return Err(ApiError::bad("No update available", ""));
+    }
+    let _ = app.actions.send(crate::Action::Update);
+    Ok(Json(json!({"ok":true})))
+}
+async fn catalog_post(State(app): State<Arc<App>>, request: JsonBody) -> Result<Json<Value>> {
+    let request = body(request)?;
+    let key = request["key"].as_str().ok_or_else(|| ApiError::bad("Expected a package key", "key"))?;
+    match request["action"].as_str() {
+        Some("download") => app.downloads.start(key).map_err(|e| ApiError::bad(format!("{e:#}"), "key"))?,
+        Some("cancel") => app.downloads.cancel(key),
+        Some("delete") => {
+            if app.engine.lock().await.model.as_deref() == Some(key) {
+                return Err(ApiError::bad("Unload the model before deleting its package", "key"));
+            }
+            app.downloads.cancel(key);
+            crate::catalog::delete(key).map_err(|e| ApiError::bad(format!("{e:#}"), "key"))?;
+        }
+        _ => return Err(ApiError::bad("Expected action download, cancel or delete", "action")),
+    }
+    Ok(catalog_get(State(app)).await)
+}
+// a folder: models_dir (packages already in the old folder stay there) or kv_dir (from the engine's next start);
+// empty: the default
+async fn paths_post(State(app): State<Arc<App>>, request: JsonBody) -> Result<Json<Value>> {
+    let request = body(request)?;
+    let key = request["key"].as_str().filter(|k| ["models_dir", "kv_dir"].contains(k));
+    let (Some(key), Some(dir)) = (key, request["dir"].as_str()) else {
+        return Err(ApiError::bad("Expected key models_dir or kv_dir, and dir", "key"));
+    };
+    if key == "models_dir" && app.downloads.active().is_some() {
+        return Err(ApiError::bad("Wait for the download to finish or cancel it first", "dir"));
+    }
+    if !dir.is_empty() {
+        std::fs::create_dir_all(dir).map_err(|e| ApiError::bad(format!("Cannot use {dir}: {e}"), "dir"))?;
+    }
+    let value = if dir.is_empty() { Value::Null } else { json!(dir) };
+    crate::paths::set(key, value).map_err(|e| ApiError::unavailable(e.to_string()))?;
+    Ok(catalog_get(State(app)).await)
+}
+// a folder from the desktop's own dialog (null: cancelled)
+async fn pick_folder(request: JsonBody) -> Result<Json<Value>> {
+    let request = body(request)?;
+    let start = std::path::PathBuf::from(request["start"].as_str().unwrap_or_default());
+    let picked = tokio::task::spawn_blocking(move || crate::desktop::pick_folder(&start))
+        .await
+        .map_err(|e| ApiError::unavailable(e.to_string()))?;
+    Ok(Json(json!({"path":picked})))
+}
+async fn restart(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let model = app
+        .engine
+        .lock()
+        .await
+        .model
+        .clone()
+        .ok_or_else(|| ApiError::unavailable("No model loaded"))?;
+    select(app, Some(model), true).await?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn settings_get(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(
+        app.backend
+            .lock()
+            .frames
+            .get(&ipc::CONFIG)
+            .and_then(|r| serde_json::from_slice(&r.body).ok())
+            .unwrap_or(json!({"error":"no settings from the backend yet"})),
+    )
+}
+async fn heap_snapshot(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let (session, _) = app.backend.ready()?;
+    session
+        .memory
+        .send(ipc::HEAP, &[])
+        .map_err(|e| ApiError::unavailable(e.to_string()))?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn tensor_sample(State(app): State<Arc<App>>, request: JsonBody) -> Result<Json<Value>> {
+    let request = body(request)?;
+    let name = request["name"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() < 256)
+        .ok_or_else(|| ApiError::bad("Expected a tensor name", "name"))?;
+    let (session, _) = app.backend.ready()?;
+    session
+        .memory
+        .send(ipc::TENSOR, name.as_bytes())
+        .map_err(|e| ApiError::unavailable(e.to_string()))?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn settings_post(State(app): State<Arc<App>>, request: JsonBody) -> Result<Json<Value>> {
+    let request = body(request)?;
+    if ["model", "ipc"].iter().any(|k| request.get(k).is_some()) {
+        return Err(ApiError::bad(
+            "Select the model from the tray menu; the frontend manages the engine transport",
+            "",
+        ));
+    }
+    let values = request
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                json!(
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string())
+                ),
+            )
+        })
+        .collect();
+    let (session, _) = app.backend.ready()?;
+    session
+        .memory
+        .send(
+            ipc::SET,
+            &serde_json::to_vec(&Value::Object(values)).unwrap(),
+        )
+        .map_err(|e| ApiError::unavailable(e.to_string()))?;
+    Ok(Json(json!({"ok":true})))
+}
+
+fn chat_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    delta: Value,
+    finish: Value,
+    usage: bool,
+) -> Value {
+    let mut value = json!({"id":id,"object":"chat.completion.chunk","created":created,"model":model,
+        "choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+    if usage {
+        value["usage"] = Value::Null;
+    }
+    value
+}
+
+async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response> {
+    let request = body(request)?;
+    let (session, meta) = app.backend.ready()?;
+    let options = api::chat_options(&request)?;
+    let sampling = Sampling::parse(&request, session.tokens.vocab)?;
+    let stops = api::stop_strings(&request)?;
+    let effort = options.template.get("reasoning_effort").and_then(Value::as_str).unwrap_or("xhigh").to_owned();
+    let tokens = session.tokens.clone();
+    let (prompt, mut ids) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let prompt = tokens.render(options.messages, options.template)?;
+        let ids = tokens.encode(&prompt)?;
+        Ok((prompt, ids))
+    })
+    .await
+    .map_err(|e| ApiError::bad(e.to_string(), "messages"))?
+    .map_err(|e| ApiError::bad(e.to_string(), "messages"))?;
+    let mut pictures = Vec::new();
+    for message in request["messages"].as_array().unwrap() {
+        if let Some(parts) = message["content"].as_array() {
+            for part in parts.iter().filter(|p| {
+                p.get("image").is_some() || p.get("image_url").is_some() || p["type"] == "image"
+            }) {
+                let maximum = meta["vision"].as_u64().unwrap_or(0) as usize;
+                if maximum == 0 {
+                    return Err(ApiError::bad(
+                        "no vision encoder in the backend",
+                        "messages",
+                    ));
+                }
+                pictures.push(vision::prepare(part, maximum).await.map_err(|e| {
+                    ApiError::bad(format!("cannot read an image: {e}"), "messages")
+                })?);
+            }
+        }
+    }
+    if !pictures.is_empty() {
+        if ids.iter().filter(|&&n| n == vision::IMAGE_PAD).count() != pictures.len() {
+            return Err(ApiError::bad(
+                "image pads in the prompt do not match the images",
+                "messages",
+            ));
+        }
+        let mut expanded = Vec::new();
+        let mut next = pictures.iter_mut();
+        for token in ids {
+            if token == vision::IMAGE_PAD {
+                let picture = next.next().unwrap();
+                picture.position = expanded.len();
+                expanded.extend(std::iter::repeat_n(
+                    token,
+                    (picture.nx * picture.ny) as usize,
+                ));
+            } else {
+                expanded.push(token);
+            }
+        }
+        ids = expanded;
+    }
+    // without an output limit, as llama.cpp (n_predict -1 in /props): the rest of the context
+    let context = meta["ctx"].as_u64().unwrap_or(0) as usize;
+    let maximum = api::limits(&request, ids.len(), context, context)?;
+    let stop_ids = api::token_stops(
+        &request,
+        session.tokens.vocab,
+        session.tokens.eos.iter().copied(),
+    )?;
+    // the reasoning budget settings, from the engine's last settings frame ("" before one: auto)
+    let config: Value = app
+        .backend
+        .lock()
+        .frames
+        .get(&ipc::CONFIG)
+        .and_then(|r| serde_json::from_slice(&r.body).ok())
+        .unwrap_or_default();
+    let setting = ["reasoning_budget", "reasoning_budget_percent", "reasoning_budget_levels"].map(|key| {
+        let item = config["items"].as_array().into_iter().flatten().find(|s| s["key"] == key);
+        item.and_then(|s| s["value"].as_str()).unwrap_or("")
+    });
+    let think = match session.tokens.tokenizer.token_to_id("</think>") {
+        Some(end) if prompt.ends_with("<think>\n") => {
+            api::reasoning_budget(&request, setting, &effort, maximum)?.map(|budget| Think {
+                budget: budget as u32,
+                end,
+                close: session.tokens.encode(api::thinking_close(!options.tools.is_empty())).unwrap(),
+            })
+        }
+        _ => None,
+    };
+    let mut generation = app.backend.submit(
+        &session,
+        Submit {
+            ids: &ids,
+            maximum,
+            sampling: &sampling,
+            stops: &stop_ids,
+            pictures: &pictures,
+            keep: &session.tokens.chat_keeps(&ids),
+            think: think.as_ref(),
+        },
+    )?;
+    let stream = request["stream"] == true;
+    let include_usage = request["stream_options"]["include_usage"] == true;
+    let output: Output = Box::pin(async_stream::try_stream! {
+        let id = format!(
+            "chatcmpl-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..24]
+        );
+        let created = crate::unix_nanos() / 1_000_000_000;
+        let mut detok = Detokenizer::new(session.tokens.clone(), prompt.ends_with("<think>\n"));
+        let mut stopper = StopText::new(stops);
+        let mut output = ToolText::new(options.tools);
+        let (mut count, mut reasoning_tokens) = (0, 0);
+        let mut finish = "stop";
+        yield chat_chunk(
+            &id,
+            created,
+            &session.model,
+            json!({"role":"assistant","content":""}),
+            Value::Null,
+            include_usage,
+        );
+        loop {
+            match generation.next().await? {
+                Token::Done(reason) => {
+                    if reason == 2 || reason == 4 {
+                        finish = "length";
+                    }
+                    break;
+                }
+                Token::Id(token) => {
+                    count += 1;
+                    if session.tokens.eos.contains(&token) {
+                        continue;
+                    }
+                    if detok.thinking {
+                        reasoning_tokens += 1;
+                    }
+                    let raw = detok.decode(token);
+                    let text = if count > sampling.min_tokens {
+                        stopper.push(&raw, false)
+                    } else {
+                        raw
+                    };
+                    let (reasoning, content) = detok.route(&text, false);
+                    let (content, calls) = output.push(&content, false).map_err(|e| output.log(e))?;
+                    let delta = delta(&reasoning, &content, calls);
+                    if !delta.as_object().unwrap().is_empty() {
+                        yield chat_chunk(
+                            &id,
+                            created,
+                            &session.model,
+                            delta,
+                            Value::Null,
+                            include_usage,
+                        );
+                    }
+                    if stopper.hit {
+                        generation.cancel();
+                        break;
+                    }
+                }
+                Token::Failed(_) => unreachable!(),
+            }
+        }
+        // reasoning past its budget is the engine's close: the model did not end it on its own
+        if let Some(think) = &think
+            && reasoning_tokens > think.budget as usize
+        {
+            crate::note(&format!(
+                "reasoning budget: reasoning closed after {} tokens (reasoning_effort {effort}, output limit {maximum})",
+                think.budget
+            ));
+        }
+        let tail = detok.flush();
+        let (reasoning, content) = detok.route(&stopper.push(&tail, true), true);
+        let (content, calls) = output.finish(&content, finish == "length").map_err(|e| output.log(e))?;
+        let delta = delta(&reasoning, &content, calls);
+        if !delta.as_object().unwrap().is_empty() {
+            yield chat_chunk(
+                &id,
+                created,
+                &session.model,
+                delta,
+                Value::Null,
+                include_usage,
+            );
+        }
+        if finish != "length" && options.required && output.calls.is_empty() {
+            Err(ApiError::model(
+                "Model did not produce the required tool call",
+            ))?;
+        }
+        if request["parallel_tool_calls"] == false && output.calls.len() > 1 {
+            Err(ApiError::model(
+                "Model produced multiple calls with parallel_tool_calls disabled",
+            ))?;
+        }
+        if finish != "length" && !output.calls.is_empty() {
+            finish = "tool_calls";
+        }
+        let mut message = json!({"role":"assistant","content":if output.content.is_empty() && !output.calls.is_empty() { Value::Null } else { json!(output.content) }});
+        if !detok.reasoning.is_empty() {
+            message["reasoning_content"] = json!(detok.reasoning);
+        }
+        if !output.calls.is_empty() {
+            message["tool_calls"] = json!(output.calls);
+        }
+        yield json!({"id":id,"object":"chat.completion","created":created,"model":session.model,
+            "choices":[{"index":0,"message":message,"finish_reason":finish}],
+            "usage":{"prompt_tokens":ids.len(),"completion_tokens":count,"total_tokens":ids.len()+count as usize,
+            "completion_tokens_details":{"reasoning_tokens":reasoning_tokens}}});
+    });
+    respond(output, stream, include_usage, OutputKind::Chat).await
+}
+
+fn delta(reasoning: &str, content: &str, calls: Vec<Value>) -> Value {
+    let mut delta = json!({});
+    if !reasoning.is_empty() {
+        delta["reasoning_content"] = json!(reasoning);
+    }
+    if !content.is_empty() {
+        delta["content"] = json!(content);
+    }
+    if !calls.is_empty() {
+        delta["tool_calls"] = json!(calls);
+    }
+    delta
+}
+
+enum OutputKind {
+    Chat,
+    Completion,
+    Infill,
+}
+async fn respond(
+    mut output: Output,
+    stream: bool,
+    include_usage: bool,
+    kind: OutputKind,
+) -> Result<Response> {
+    if !stream {
+        let mut last = Value::Null;
+        while let Some(value) = output.next().await {
+            last = value?;
+        }
+        return Ok(Json(last).into_response());
+    }
+    let events = async_stream::stream! {
+        while let Some(value) = output.next().await {
+            let mut value = match value {
+                Ok(value) => value,
+                Err(error) => { yield Ok::<_, Infallible>(Event::default().data(error.body().to_string())); break; }
+            };
+            match kind {
+                OutputKind::Chat if value["object"] == "chat.completion" => {
+                    yield Ok(Event::default().data(chat_chunk(value["id"].as_str().unwrap(), value["created"].as_u64().unwrap(), value["model"].as_str().unwrap(), json!({}), value["choices"][0]["finish_reason"].clone(), include_usage).to_string()));
+                    if include_usage {
+                        value["object"] = json!("chat.completion.chunk"); value["choices"] = json!([]);
+                        yield Ok(Event::default().data(value.to_string()));
+                    }
+                    continue;
+                }
+                OutputKind::Completion if value.get("usage").is_some() => {
+                    value["choices"][0]["text"] = json!("");
+                    if !include_usage { value.as_object_mut().unwrap().remove("usage"); }
+                }
+                OutputKind::Infill if value["stop"] == true => { value["content"] = json!(""); }
+                _ => {}
+            }
+            yield Ok(Event::default().data(value.to_string()));
+        }
+        if !matches!(kind, OutputKind::Infill) { yield Ok(Event::default().data("[DONE]")); }
+    };
+    Ok(Sse::new(events)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response())
+}
+
+struct CompletionRun {
+    generation: Option<Generation>,
+    tokens: Arc<crate::tokenizer::Tokens>,
+    stops: Vec<String>,
+    cut: Option<fim::Cut>,
+    min_tokens: u32,
+    indent: usize,
+    timeout: f64,
+}
+struct Piece {
+    text: String,
+    finish: Option<&'static str>,
+    count: usize,
+    first: Option<Instant>,
+}
+
+fn completion_text(mut run: CompletionRun) -> impl Stream<Item = Result<Piece>> + Send {
+    async_stream::try_stream! {
+        let mut detok = Detokenizer::new(run.tokens.clone(), false);
+        let (mut text, mut sent, mut count, mut eligible) = (String::new(), 0, 0, 0);
+        let mut first = None;
+        let hold = run
+            .stops
+            .iter()
+            .map(|s| s.chars().count())
+            .max()
+            .unwrap_or(1)
+            .saturating_sub(1);
+        loop {
+            let token = match &mut run.generation {
+                Some(g) => g.next().await?,
+                None => Token::Done(2),
+            };
+            let done = match token {
+                Token::Id(token) => {
+                    count += 1;
+                    first.get_or_insert_with(Instant::now);
+                    if run.tokens.eos.contains(&token) || fim::STOPS.contains(&token) {
+                        continue;
+                    }
+                    text.push_str(&detok.decode(token));
+                    if count <= run.min_tokens as usize {
+                        eligible = text.len();
+                    }
+                    None
+                }
+                Token::Done(reason) => {
+                    text.push_str(&detok.flush());
+                    Some(if reason == 2 || reason == 4 {
+                        "length"
+                    } else {
+                        "eos"
+                    })
+                }
+                Token::Failed(_) => unreachable!(),
+            };
+            let mut end = run
+                .stops
+                .iter()
+                .filter_map(|s| text[eligible..].find(s).map(|i| eligible + i))
+                .min();
+            if count > run.min_tokens as usize {
+                let mut cut = run.cut.as_ref().and_then(|c| c.end(&text));
+                if cut.is_none() && run.indent > 0 {
+                    cut = text
+                        .match_indices('\n')
+                        .find(|(at, _)| {
+                            let line = text[at + 1..].split('\n').next().unwrap_or("");
+                            let body = line.trim_start_matches([' ', '\t']);
+                            !body.is_empty() && line.len() - body.len() < run.indent
+                        })
+                        .map(|(at, _)| at);
+                }
+                if cut.is_none()
+                    && run.timeout > 0.
+                    && first.is_some_and(|t| t.elapsed().as_secs_f64() * 1000. > run.timeout)
+                    && text.contains('\n')
+                {
+                    cut = Some(text.len());
+                }
+                end = end.into_iter().chain(cut).min();
+            }
+            if let Some(end) = end {
+                if let Some(g) = &run.generation {
+                    g.cancel();
+                }
+                yield Piece {
+                    text: text[sent..end.max(sent)].into(),
+                    finish: Some("cut"),
+                    count,
+                    first,
+                };
+                break;
+            }
+            if let Some(finish) = done {
+                yield Piece {
+                    text: text[sent..].into(),
+                    finish: Some(finish),
+                    count,
+                    first,
+                };
+                break;
+            }
+            let safe = text
+                .char_indices()
+                .rev()
+                .nth(hold.saturating_sub(1))
+                .map(|(i, _)| if hold == 0 { text.len() } else { i })
+                .unwrap_or(if hold == 0 { text.len() } else { 0 });
+            let safe = if run.cut.is_some() {
+                safe.min(text.rfind('\n').map(|i| i + 1).unwrap_or(0))
+            } else {
+                safe
+            };
+            let safe = safe.max(sent);
+            if safe > sent {
+                yield Piece {
+                    text: text[sent..safe].into(),
+                    finish: None,
+                    count,
+                    first,
+                };
+                sent = safe;
+            }
+        }
+    }
+}
+
+async fn completions(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response> {
+    let mut request = body(request)?;
+    if request.get("n").is_some_and(|n| n != 1) {
+        return Err(ApiError::bad("Only n=1 is supported", "n"));
+    }
+    if !request["logprobs"].is_null() {
+        return Err(ApiError::bad(
+            "Log probabilities are not supported",
+            "logprobs",
+        ));
+    }
+    let (session, meta) = app.backend.ready()?;
+    let context = meta["ctx"].as_u64().unwrap_or(0) as usize;
+    let mut maximum = api::number(&request, "max_tokens", 256., 0., context as f64, true)? as usize;
+    let mut prompt = request.get("prompt").cloned().unwrap_or(json!(""));
+    if let Some(array) = prompt.as_array()
+        && array.first().is_some_and(|v| !v.is_number())
+    {
+        if array.len() != 1 {
+            return Err(ApiError::bad(
+                "Only one prompt per request is supported",
+                "prompt",
+            ));
+        }
+        prompt = array[0].clone();
+    }
+    let suffix = request.get("suffix").filter(|v| !v.is_null());
+    if suffix.is_some_and(|s| !s.is_string()) {
+        return Err(ApiError::bad("suffix must be text", "suffix"));
+    }
+    let (mut ids, text) = if let Some(array) = prompt.as_array() {
+        let ids = array
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .filter(|n| *n < session.tokens.vocab as u64)
+                    .map(|n| n as u32)
+                    .ok_or_else(|| ApiError::bad("Invalid prompt token IDs", "prompt"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let text = session.tokens.decode(&ids);
+        (ids, text)
+    } else if let Some(text) = prompt.as_str() {
+        let ids = if suffix.is_some() {
+            fim::prompt(
+                &session.tokens,
+                text,
+                context.saturating_sub(maximum.min(context / 4) + 1),
+                &[],
+                "",
+            )?
+        } else {
+            session
+                .tokens
+                .encode(text)
+                .map_err(|e| ApiError::bad(e.to_string(), "prompt"))?
+        };
+        (ids, text.to_owned())
+    } else {
+        return Err(ApiError::bad("prompt must be text or token IDs", "prompt"));
+    };
+    let cut = if let Some(suffix) = suffix {
+        Some(fim::Cut::new(
+            prompt.as_str().unwrap_or(""),
+            suffix.as_str().unwrap(),
+        ))
+    } else {
+        fim::unsuffix(&session.tokens, &mut ids).map(|(p, s)| fim::Cut::new(&p, &s))
+    };
+    if ids.is_empty() {
+        return Err(ApiError::bad("The prompt is empty", "prompt"));
+    }
+    if maximum > 0 {
+        maximum = api::limits(&request, ids.len(), context, 256)?;
+    }
+    if request["min_tokens"].is_null() {
+        request["min_tokens"] = json!(u32::from(ids.contains(&fim::SUFFIX) && maximum > 0));
+    }
+    let sampling = Sampling::parse(&request, session.tokens.vocab)?;
+    if sampling.min_tokens as usize > maximum {
+        return Err(ApiError::bad(
+            "min_tokens exceeds the output limit",
+            "min_tokens",
+        ));
+    }
+    let stops = api::stop_strings(&request)?;
+    let stop_ids = api::token_stops(
+        &request,
+        session.tokens.vocab,
+        session.tokens.eos.iter().copied().chain(fim::STOPS),
+    )?;
+    let generation = if maximum > 0 {
+        Some(app.backend.submit(
+            &session,
+            Submit {
+                ids: &ids,
+                maximum,
+                sampling: &sampling,
+                stops: &stop_ids,
+                pictures: &[],
+                keep: &fim::keeps(&session.tokens, &ids),
+                think: None,
+            },
+        )?)
+    } else {
+        None
+    };
+    let stream = request["stream"] == true;
+    let include_usage = request["stream_options"]["include_usage"] == true;
+    let output: Output = Box::pin(async_stream::try_stream! {
+        let id = format!("cmpl-{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
+        let created = crate::unix_nanos() / 1_000_000_000;
+        let piece = |text: &str, finish: Value| {
+            json!({"id":id,"object":"text_completion","created":created,"model":session.model,
+            "choices":[{"text":text,"index":0,"logprobs":null,"finish_reason":finish}]})
+        };
+        let mut out = if request["echo"] == true {
+            text
+        } else {
+            String::new()
+        };
+        if !out.is_empty() {
+            yield piece(&out, Value::Null);
+        }
+        let pieces = completion_text(CompletionRun {
+            generation,
+            tokens: session.tokens.clone(),
+            stops,
+            cut,
+            min_tokens: sampling.min_tokens,
+            indent: 0,
+            timeout: 0.,
+        });
+        futures_util::pin_mut!(pieces);
+        while let Some(item) = pieces.next().await {
+            let item = item?;
+            out.push_str(&item.text);
+            if !item.text.is_empty() {
+                yield piece(&item.text, Value::Null);
+            }
+            if let Some(finish) = item.finish {
+                let mut result = piece(
+                    &out,
+                    json!(if finish == "length" { "length" } else { "stop" }),
+                );
+                result["usage"] = json!({"prompt_tokens":ids.len(),"completion_tokens":item.count,"total_tokens":ids.len()+item.count});
+                yield result;
+            }
+        }
+    });
+    respond(output, stream, include_usage, OutputKind::Completion).await
+}
+
+async fn infill(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response> {
+    let mut request = body(request)?;
+    let (session, meta) = app.backend.ready()?;
+    let context = meta["ctx"].as_u64().unwrap_or(0) as usize;
+    let predict = api::number(&request, "n_predict", -1., -1., context as f64, true)? as i64;
+    let mut maximum = match predict {
+        -1 => 256,
+        0 => 1,
+        n => n as usize,
+    };
+    let prefix = request["input_prefix"].as_str().unwrap_or("");
+    let middle = request["prompt"].as_str().unwrap_or("");
+    let ids = fim::prompt(
+        &session.tokens,
+        prefix,
+        context.saturating_sub(maximum.min(context / 4) + 1),
+        request["input_extra"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        middle,
+    )?;
+    let cut = Some(fim::Cut::new(
+        &format!("{prefix}{middle}"),
+        request["input_suffix"].as_str().unwrap_or(""),
+    ));
+    maximum = maximum.min(context.saturating_sub(1 + ids.len()));
+    if maximum == 0 {
+        return Err(ApiError::bad(
+            "The prompt exceeds the maximum context length",
+            "input_prefix",
+        ));
+    }
+    for (key, value) in [
+        ("temperature", json!(0.8)),
+        ("top_k", json!(40)),
+        ("min_tokens", json!(1)),
+    ] {
+        request.as_object_mut().unwrap().entry(key).or_insert(value);
+    }
+    let sampling = Sampling::parse(&request, session.tokens.vocab)?;
+    if sampling.min_tokens as usize > maximum {
+        return Err(ApiError::bad(
+            "min_tokens exceeds the output limit",
+            "min_tokens",
+        ));
+    }
+    let stops = api::stop_strings(&request)?;
+    let stop_ids = api::token_stops(
+        &request,
+        session.tokens.vocab,
+        session.tokens.eos.iter().copied().chain(fim::STOPS),
+    )?;
+    let generation = Some(app.backend.submit(
+        &session,
+        Submit {
+            ids: &ids,
+            maximum,
+            sampling: &sampling,
+            stops: &stop_ids,
+            pictures: &[],
+            keep: &fim::keeps(&session.tokens, &ids),
+            think: None,
+        },
+    )?);
+    let indent = api::number(&request, "n_indent", 0., 0., 1048576., true)? as usize;
+    let timeout = api::number(&request, "t_max_predict_ms", 0., 0., f64::MAX, false)?;
+    let stream = request["stream"] == true;
+    let output: Output = Box::pin(async_stream::try_stream! {
+        let started = Instant::now();
+        let mut out = String::new();
+        let pieces = completion_text(CompletionRun {
+            generation,
+            tokens: session.tokens.clone(),
+            stops,
+            cut,
+            min_tokens: sampling.min_tokens,
+            indent,
+            timeout,
+        });
+        futures_util::pin_mut!(pieces);
+        while let Some(item) = pieces.next().await {
+            let mut item = item?;
+            if predict == 0 {
+                item.text.clear();
+            }
+            out.push_str(&item.text);
+            if !item.text.is_empty() {
+                yield json!({"content":item.text,"stop":false});
+            }
+            if let Some(finish) = item.finish {
+                let now = Instant::now();
+                let first = item.first.unwrap_or(now);
+                let seconds = now.duration_since(first).as_secs_f64();
+                yield json!({"content":out,"stop":true,"stop_type":match finish {"eos"=>"eos","length"=>"limit",_=>"word"},
+                    "model":session.model,"tokens_predicted":item.count,"tokens_evaluated":ids.len(),"truncated":false,
+                    "timings":{"prompt_n":ids.len(),"prompt_ms":first.duration_since(started).as_secs_f64()*1000.,"predicted_n":item.count,
+                    "predicted_ms":seconds*1000.,"predicted_per_second":item.count as f64/seconds.max(1e-6)}});
+            }
+        }
+    });
+    respond(output, stream, false, OutputKind::Infill).await
+}
+
+async fn websocket(
+    State(app): State<Arc<App>>,
+    Query(query): Query<HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    upgrade.max_message_size(1024).on_upgrade(move |socket| {
+        browser(
+            socket,
+            app.backend.clone(),
+            query.get("batch").is_some_and(|v| v == "1"),
+        )
+    })
+}
+async fn browser(socket: WebSocket, backend: Arc<Backend>, batch: bool) {
+    let Subscription {
+        id,
+        replay,
+        mut receiver,
+        bytes,
+    } = backend.subscribe();
+    let (mut sender, mut reader) = socket.split();
+    let send = async {
+        for frame in replay {
+            sender.send(Message::Binary(frame.into())).await?;
+        }
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tokio::select! {
+                message = reader.next() => match message { None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break, _ => {} },
+                _ = heartbeat.tick() => { sender.send(Message::Ping(Vec::new().into())).await?; }
+                frame = receiver.recv() => {
+                    let Some(frame) = frame else { break; };
+                    bytes.fetch_sub(frame.len(), Ordering::Relaxed);
+                    let mut data = (*frame).clone();
+                    if batch {
+                        tokio::time::sleep(Duration::from_secs_f64(1. / 30.)).await;
+                        while let Ok(frame) = receiver.try_recv() { bytes.fetch_sub(frame.len(), Ordering::Relaxed); data.extend_from_slice(&frame); }
+                    }
+                    if !matches!(tokio::time::timeout(Duration::from_secs(1), sender.send(Message::Binary(data.into()))).await, Ok(Ok(()))) { break; }
+                }
+            }
+        }
+        Ok::<_, axum::Error>(())
+    };
+    let _ = send.await;
+    backend.unsubscribe(id);
+    let _ = sender.close().await;
+}
+
+async fn snapshot(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let app_copy = app.clone();
+    let result =
+        tokio::spawn(
+            async move { crate::snapshot::capture(&app_copy.backend, &app_copy.root).await },
+        )
+        .await
+        .map_err(|e| ApiError::unavailable(e.to_string()))??;
+    Ok(Json(result))
+}
+async fn test_query(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let (session, _) = app.backend.ready()?;
+    let number = app.test_number.fetch_add(1, Ordering::Relaxed);
+    let ideas = [
+        "a cat who runs a tiny bakery",
+        "a lighthouse keeper's cat",
+        "a cat who learns to sail",
+        "a cat detective in Paris",
+        "a cat living on a space station",
+        "a cat and a very old tortoise",
+        "a cat who collects buttons",
+        "a cat orchestra",
+        "a cat who is afraid of mice",
+        "a cat mayor of a small town",
+        "a cat who writes letters",
+        "a cat at the opera",
+        "a dog who guards a library",
+        "a fox who repairs clocks",
+        "an owl who teaches night school",
+        "a goat on a mountain railway",
+        "a heron who runs a ferry",
+        "a badger who bakes bread for the whole valley",
+        "two rabbits who open a hotel",
+        "a hedgehog postmaster",
+        "a crow who keeps a museum of lost things",
+        "a bear who tends a lighthouse garden",
+        "a mouse who sails a walnut shell",
+        "an otter who forecasts the weather",
+    ];
+    let system = format!(
+        concat!(
+            "You are a storyteller. Tell long, rambling, cheerful stories with many small digressions, ",
+            "named side characters, food, weather and the sounds of the place. Write plain paragraphs: no lists, no headings, ",
+            "no morals at the end. Let the story wander from one place to the next, and come back to where it started only ",
+            "at the very end, when everyone sits down to supper. Ideas to draw on: {}."
+        ),
+        ideas.join("; ")
+    );
+    let messages = json!([
+        {"role":"system", "content":system},
+        {"role":"user", "content":"Tell me a long story."}
+    ]);
+    let prompt = session
+        .tokens
+        .render(
+            messages,
+            [("enable_thinking".into(), json!(false))]
+                .into_iter()
+                .collect(),
+        )
+        .map_err(|e| ApiError::bad(e.to_string(), ""))?;
+    let mut ids = session
+        .tokens
+        .encode(&prompt)
+        .map_err(|e| ApiError::bad(e.to_string(), ""))?;
+    if number > 0 {
+        let opening = format!(
+            "Once upon a time, there was {}.",
+            ideas[(number + 1) % ideas.len()]
+        );
+        // Keep the base prompt's tokens intact so later clicks reuse its snapshot.
+        ids.extend(
+            session
+                .tokens
+                .encode(&opening)
+                .map_err(|e| ApiError::bad(e.to_string(), ""))?,
+        );
+    }
+    let sampling = Sampling::parse(&json!({"temperature":0.8}), session.tokens.vocab)?;
+    let mut generation = app.backend.submit(
+        &session,
+        Submit {
+            ids: &ids,
+            maximum: 600,
+            sampling: &sampling,
+            stops: &session.tokens.eos.iter().copied().collect::<Vec<_>>(),
+            pictures: &[],
+            keep: &[],
+            think: None,
+        },
+    )?;
+    let id = generation.id;
+    tokio::spawn(async move { while matches!(generation.next().await, Ok(Token::Id(_))) {} });
+    let running = {
+        let state = app.backend.lock();
+        state.waiting.len() + state.seqs.len()
+    };
+    Ok(Json(json!({"id":id,"prompt":ids.len(),"running":running})))
+}
+
+async fn speed_get(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(app.speed.state.lock().unwrap().clone())
+}
+async fn speed_start(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    Ok(Json(app.speed.start(app.backend.clone())?))
+}
+async fn speed_stop(State(app): State<Arc<App>>) -> Json<Value> {
+    app.speed.stop();
+    Json(json!({"ok":true}))
+}
+
+fn asset(name: &str) -> Response {
+    macro_rules! assets { ($($file:literal),*) => { match name { $($file => Some(include_bytes!(concat!("../../ui/", $file)).as_slice()),)* _ => None } }; }
+    let data = assets!(
+        "index.html",
+        "app.js",
+        "brand.js",
+        "kvmap.js",
+        "memory.js",
+        "models.js",
+        "tensors.js",
+        "speed.js",
+        "memory-config.js",
+        "memory-plan.js",
+        "settings.js",
+        "state.js",
+        "streams.js",
+        "strip.js",
+        "terminal.js",
+        "timeline.js",
+        "TerminalFont-9x16.png"
+    );
+    match data {
+        Some(data) => (
+            [(
+                header::CONTENT_TYPE,
+                if name.ends_with(".js") {
+                    "text/javascript; charset=utf-8"
+                } else if name.ends_with(".png") {
+                    "image/png"
+                } else {
+                    "text/html; charset=utf-8"
+                },
+            )],
+            data,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}

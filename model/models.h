@@ -1,0 +1,29 @@
+#pragma once
+// Every supported model. To add one: a header in this folder, its entry here, its sources in tool/model_sources.json.
+#include "qwen-3.8-flash-next.h"
+#include "qwen-3.8-27b.h"
+#include "qwen-3.5-9b.h"
+#include <cstdio>
+#include <string>
+
+inline constexpr const ModelInfo* kModels[] = { &qwen38_flash_next, &qwen38_27b, &qwen35_9b };
+
+// the registered model with this architecture, width and layer count (null: not supported)
+inline const ModelInfo* find_model(Arch arch, int width, int layers) {
+    for (const ModelInfo* m : kModels)
+        if (m->arch == arch && m->shape.width == width && m->shape.layers == layers)
+            return m;
+    return nullptr;
+}
+
+// the list for the front end (flashbang --mode models): [{"id", "name", "stem"}, ...]
+inline std::string models_json() {
+    std::string j = "[";
+    for (const ModelInfo* m : kModels) {
+        if (j.size() > 1)
+            j += ",";
+        j += std::string("{\"id\":\"") + m->id + "\",\"name\":\"" + m->name + "\",\"stem\":\"" + m->stem + "\"}";
+    }
+
+    return j + "]";
+}

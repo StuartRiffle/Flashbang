@@ -1,0 +1,46 @@
+[package]
+name = "flashbang-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+libc = "0.2"
+minijinja = { version = "2", features = ["loader", "json", "preserve_order"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+nvml-wrapper = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+sysinfo = "0.37"
+tokenizers = { version = "=0.23.1", default-features = false, features = ["onig"] }
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem",
+    "Win32_System_Com", "Win32_System_JobObjects", "Win32_System_LibraryLoader",
+    "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_Ole",
+    "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Controls",
+] }
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
+
+[[bin]]
+name = "flashbang-desktop"
+path = "src/main.rs"

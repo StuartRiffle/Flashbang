@@ -1,0 +1,200 @@
+use super::*;
+use serde_json::{Value, json};
+
+#[test]
+fn stop_and_tools_across_every_boundary() {
+    let text = "hello STOP discarded";
+    for split in 0..=text.len() {
+        let mut stop = text::StopText::new(vec!["STOP".into(), "TOP".into()]);
+        let out = stop.push(&text[..split], false) + &stop.push(&text[split..], true);
+        assert_eq!(out, "hello ");
+        assert!(stop.hit);
+    }
+    let tools = json!([{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"},"lines":{"type":"integer"}},"required":["path"]}}}]);
+    let call = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=lines>\n12\n</parameter>\n</function>\n</tool_call>";
+    for split in 0..=call.len() {
+        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+        let (a, _) = parser.push(&call[..split], false).unwrap();
+        let (b, _) = parser.push(&call[split..], true).unwrap();
+        assert!((a + &b).trim().is_empty());
+        assert_eq!(parser.calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                parser.calls[0]["function"]["arguments"].as_str().unwrap()
+            )
+            .unwrap(),
+            json!({"path":"src/main.py","lines":12})
+        );
+    }
+    // a missing required argument goes to the client, which can tell the model to retry
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+    parser.push("<tool_call>\n<function=read_file>\n<parameter=lines>\n12\n</parameter>\n</function>\n</tool_call>", true).unwrap();
+    assert_eq!(parser.calls[0]["function"]["arguments"], json!(r#"{"lines":12}"#));
+    // an unknown tool fails once complete (its whole text then goes to the log), naming it
+    let call = "<tool_call>\n<function=screenshot>\n<parameter=tab>\nesc\n</parameter>\n</function>\n</tool_call>";
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+    for c in call.chars().take(call.len() - 1) {
+        parser.push(&c.to_string(), false).unwrap();
+    }
+    let error = parser.push(">", false).unwrap_err();
+    assert_eq!(error.message, "Model emitted an unknown tool: screenshot");
+    for content in ["a </parameter> </tool_call> b", "日本語 🛠️"] {
+        let call = format!(
+            "<tool_call>{}</tool_call>",
+            json!({"name":"read_file","arguments":{"path":content}})
+        );
+        for split in call.char_indices().map(|(i, _)| i) {
+            let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+            parser.push(&call[..split], false).unwrap();
+            parser.push(&call[split..], true).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(
+                    parser.calls[0]["function"]["arguments"].as_str().unwrap()
+                )
+                .unwrap()["path"],
+                content
+            );
+        }
+    }
+}
+
+#[test]
+fn streamed_tool_arguments_and_indices() {
+    let tools = json!([{"type":"function","function":{"name":"write","parameters":{"properties":{
+        "text":{"type":"string"},"count":{"type":["integer","null"]},
+        "flag":{"anyOf":[{"type":"boolean"},{"type":"null"}]}
+    }}}}]);
+    let args = json!({"text":"日本語 🛠️ \"quote\" \\path\n</parameter> literal\n ","count":12,"flag":true});
+    let xml = format!(
+        "<tool_call>\n<function=write>\n<parameter=text>\n{}\n</parameter>\n<parameter=count>\n12\n</parameter>\n<parameter=flag>\ntrue\n</parameter>\n</function>\n</tool_call>",
+        args["text"].as_str().unwrap()
+    );
+    let json_call = format!("<tool_call>{{\"name\":\"write\",\"arguments\": {args}}}</tool_call>");
+    for source in [&xml, &json_call] {
+        let input = format!("Before {source}\n{source} After");
+        for size in [1, 2, 7, 31, input.len()] {
+            let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+            let mut calls = Vec::<Value>::new();
+            let mut pieces = vec![0; 2];
+            let chars = input.chars().collect::<Vec<_>>();
+            for chunk in chars.chunks(size) {
+                let (_, deltas) = parser
+                    .push(&chunk.iter().collect::<String>(), false)
+                    .unwrap();
+                for mut delta in deltas {
+                    let index = delta["index"].as_u64().unwrap() as usize;
+                    pieces[index] += 1;
+                    if index == calls.len() {
+                        assert!(delta["id"].as_str().unwrap().starts_with("call_"));
+                        assert_eq!(delta["function"]["name"], "write");
+                        delta.as_object_mut().unwrap().remove("index");
+                        calls.push(delta);
+                    } else {
+                        assert!(delta.get("id").is_none());
+                        assert!(delta["function"].get("name").is_none());
+                        let combined = calls[index]["function"]["arguments"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned()
+                            + delta["function"]["arguments"].as_str().unwrap();
+                        calls[index]["function"]["arguments"] = json!(combined);
+                    }
+                }
+            }
+            parser.finish("", false).unwrap();
+            assert_eq!(calls, parser.calls);
+            assert_eq!(parser.content, "Before \n After");
+            for call in calls {
+                assert_eq!(
+                    serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap())
+                        .unwrap(),
+                    args
+                );
+            }
+            if size == 1 {
+                assert!(pieces.iter().all(|n| *n > 10), "{pieces:?}");
+            }
+        }
+    }
+    for source in [&xml, &json_call] {
+        let end = source.find("quote").unwrap();
+        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+        let (_, deltas) = parser.push(&source[..end], false).unwrap();
+        assert!(!deltas.is_empty());
+        assert!(
+            deltas[0]["function"]["arguments"]
+                .as_str()
+                .unwrap()
+                .contains("日本語")
+        );
+        parser.finish("", true).unwrap();
+        assert_eq!(parser.calls.len(), 1);
+        assert!(
+            serde_json::from_str::<Value>(
+                parser.calls[0]["function"]["arguments"].as_str().unwrap()
+            )
+            .is_err()
+        );
+    }
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+    assert!(parser.push("<tool_call>{\"name\":\"write\",\"arguments\":{\"text\":\"first\"},\"arguments\":{\"text\":\"second\"}}</tool_call>", true).is_err());
+}
+
+#[test]
+fn chat_cache_survives_omitted_reasoning() {
+    let packages = std::fs::read_dir(root().join("models"))
+        .map(|d| {
+            d.filter_map(|e| e.ok().map(|e| e.path()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for path in packages
+        .into_iter()
+        .filter(|p| p.to_string_lossy().ends_with(".flashbang.zip"))
+    {
+        let tokens = tokenizer::Tokens::load(&path).unwrap();
+        let user = json!({"role":"user","content":"Remember this. ".repeat(1000)});
+        for thinking in [false, true] {
+            let options = json!({"enable_thinking":thinking})
+                .as_object()
+                .unwrap()
+                .clone();
+            let first = tokens
+                .encode(&tokens.render(json!([user]), options.clone()).unwrap())
+                .unwrap();
+            let next = tokens
+                .encode(
+                    &tokens
+                        .render(
+                            json!([user, {"role":"assistant","content":"Yes."},
+                {"role":"user","content":"Continue."}]),
+                            options,
+                        )
+                        .unwrap(),
+                )
+                .unwrap();
+            let keep = tokens.chat_keeps(&first);
+            assert_eq!(keep.len(), 2);
+            assert_eq!(keep[1] as usize, first.len());
+            let n = keep[0] as usize;
+            assert_eq!(first[..n], next[..n]);
+            if thinking {
+                assert_ne!(first[..], next[..first.len()]);
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_memory_cross_language() {
+    let exe = root().join(if cfg!(windows) {
+        "build/check_ipc.exe"
+    } else {
+        "build/check_ipc"
+    });
+    if !exe.is_file() {
+        eprintln!("Build tool/check_ipc.cpp first");
+        return;
+    }
+    ipc::check_peer(&exe).unwrap();
+}

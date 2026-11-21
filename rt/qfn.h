@@ -1,0 +1,2149 @@
+#pragma once
+// QFN 3.8 on the runtime: pipeline stages (a layer range per GPU: dense path with fbcu GEMMs + rt/ops.cu, routing,
+// the resident experts), CPU or uploaded experts on cache misses, embedding and n-gram reads on the IO lane. A step is
+// a batch of segments (token runs of sequences, each with a state slot) for one wave; each wave has its own
+// workspaces, the slots are shared. Same math as rt/ref.cpp (RUNTIME.md 2.1).
+#define FB_ISA FB_SCALAR
+#define FB_NS fbm
+#include "../src/std.h"
+#include "../src/formats/all.h"
+#include "core.h"
+#include "lanes.h"
+#include "mem.h"
+#include "graphs.h"
+#include "experts.h"
+#include "kvstore.h"
+#include "ops.h"
+#include "cpugemm.h"
+#include "glue.h"
+#include "vision.h"
+#include "../cuda/fbcu.h"
+#include "../model/qwen-3.8-flash-next.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <random>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace qfn {
+
+// the model's shape: model/qwen-3.8-flash-next.h
+
+// the step's limits
+constexpr int TMAX = MT;   // tokens per step
+constexpr int LMAX = MS;   // logit rows per step
+inline int& CTX = context_tokens;
+
+using fbr::Tensor;
+
+// n values of a weight row in format t, dequantized to f32 (the fbop scalar decoders)
+inline void deq(fb::Type t, const uint8_t* row, int n, float* out) {
+    fbm::with_type(t, [&]<class T>() {
+        for (int k = 0; k < n; k += 32) {
+            if constexpr (T::kInt) {
+                int8_t q[32];
+                float s[8], m[8];
+                T::dec_ref(row, k, q, s, m);
+                for (int e = 0; e < 32; e++)
+                    out[k + e] = q[e] * s[e / 4] + (T::kMin ? m[e / 4] : 0.0f);
+            } else {
+                T::decf_ref(row, k, out + k);
+            }
+        }
+    });
+}
+
+// one activation row of n floats, quantized to format t for the CPU GEMM
+inline void quant_act(int t, const float* x, uint8_t* d, int n) {
+    if (t == fb::T_Q8_K || t == fb::T_Q8_0) {
+        g_glue.quant(t, x, d, n);
+        return;
+    }
+
+    fbm::with_type((fb::Type)t, [&]<class T>() {
+        if constexpr (requires { T::quant_ref(x, d, n); })
+            T::quant_ref(x, d, n);
+    });
+}
+
+}   // namespace qfn
+
+// the CPU expert GEMM
+void cpu_gemm(int wt, const uint8_t* W, size_t ldw, const float* X, int M, int K, float* Y, int N) {
+    thread_local vector<uint8_t> scratch;
+    cpug::gemm(wt, W, ldw, X, M, K, Y, N, scratch, qfn::quant_act);
+}
+
+namespace qfn {
+
+inline float sigm(float x) {
+    if (x >= 0)
+        return 1.0f / (1.0f + std::exp(-x));
+
+    float e = std::exp(x);
+    return e / (1.0f + e);
+}
+
+inline float silu(float x) {
+    return x * sigm(x);
+}
+
+// a weight matrix: N rows of K values in format `type`, ld bytes a row; p is its device copy (or the host's)
+struct Wt {
+    const uint8_t* p = nullptr;
+    int type = 0;
+    size_t ld = 0;
+    int K = 0, N = 0;
+};
+
+// a request's sampling parameters (the OpenAI / llama.cpp ones)
+struct Sampling {
+    float temp = 0;   // 0: greedy
+    float top_p = 1;
+    int top_k = 0;   // 0: no limit
+    float min_p = 0;
+    float presence = 0;   // penalties on generated tokens
+    float frequency = 0;
+    float repeat = 1;         // repetition penalty over the last repeat_last_n tokens (1: off)
+    int repeat_last_n = 64;   // -1: the whole sequence
+};
+
+// two steps in flight with chunks of one prompt: the later one's slot-state work waits for the earlier one's (each layer's
+// mixer, NL the MTP pass, NL + 2 the n-gram conv), and its last job (NL + 1) for the conductor to finish the earlier step
+// (its tokens are then in toks)
+struct Chain {
+    std::mutex mu;
+    bool done[NL + 3] = {};
+    Job* wait[NL + 3] = {};
+
+    void signal(int i) {
+        Job* j;
+        {
+            lock_guard lk(mu);
+            done[i] = true;
+            j = wait[i];
+        }
+
+        if (j)
+            release(j);
+    }
+
+    void after(int i, Job* j) {   // at plan time, before the step is submitted
+        lock_guard lk(mu);
+        if (!done[i]) {
+            wait[i] = j;
+            j->wait++;
+        }
+    }
+};
+
+// a sequence: a request's stream (or a test case)
+struct Seq {
+    uint32_t id = 0;
+    uint64_t client = 0;
+    int slot = 0;          // its state slot on every stage
+    int wave = 0;          // the wave its steps run in
+    vector<int> toks;      // every token run so far
+    vector<int> pending;   // prompt tokens not yet run
+    int fly = 0;           // steps in flight with it
+    vector<int> ahead;     // the prompt tokens of those steps, after toks
+    shared_ptr<Chain> chain;   // its latest step's, while a prompt chunk can follow it
+    vector<int> stop;      // stop tokens
+    int max_new = 0;       // tokens to generate at most
+    int gen = 0;           // tokens generated so far
+    int next = -1;         // the last sampled token, which the next step runs (-1: none yet)
+    Sampling smp;
+    std::mt19937 rng;
+    bool cancel = false;                // cancelled by the front end
+    bool fresh = true;                  // the slot's state is reset by the next step
+    int draft = -1;                     // the MTP draft for the token after next (-1: none)
+    int sbuf = 0;                       // the current recurrent-state buffer (of a slot with two)
+    vector<int> pages;                  // its KV pages, in order (rt/ops.h: KP tokens each)
+    bool admitted = false;              // it has had a slot (the front end knows it)
+    shared_ptr<vector<uint8_t>> blob;   // parked: its state, in host memory until it gets a slot again
+    bool mtp_ok = true;                 // the MTP layer saw every position so far (its KV cache is whole): may draft
+    shared_ptr<kvs::Task> kv;           // a snapshot copy of this sequence's state in flight (rt/kvstore.h): it waits
+
+    // its images: each in place of its pad tokens from position p0, a grid of nx x ny embeddings (the task's)
+    struct Image {
+        int p0, nx, ny;
+        shared_ptr<vis::Task> task;
+        uint64_t hash;       // of its pixels
+        bool sent = false;   // its encoding submitted (not for an image a snapshot restores)
+    };
+
+    // tokens as snapshot keys see them: an image's pads become values of its pixels' hash (never a vocabulary id)
+    vector<int> keyed(const vector<int>& t) const {
+        vector<int> k = t;
+        for (auto& im : imgs)
+            for (int i = im.p0; i < std::min(im.p0 + im.nx * im.ny, (int)k.size()); i++) {
+                uint64_t z = im.hash + (uint64_t)(i - im.p0 + 1) * 0x9e3779b97f4a7c15ull;   // splitmix64
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+                k[i] = (int)(0x80000000u | (uint32_t)(z ^ (z >> 31)));
+            }
+        return k;
+    }
+
+    // n tokens end inside an image
+    bool splits(int n) const {
+        for (auto& im : imgs)
+            if (n > im.p0 && n < im.p0 + im.nx * im.ny)
+                return true;
+        return false;
+    }
+
+    vector<Image> imgs;
+    vector<int> keep;         // prompt positions to snapshot at (the front end's cache points), ascending
+    bool cache_ends = true;   // no cache points, or the prompt's end is explicitly requested too
+    int min_new = 0;          // no stop token among this many first tokens
+    // a reasoning budget (the front end's: it opens the model's thinking and chooses the words that end it): once think
+    // tokens are generated without think_end, the next ones are close instead of samples
+    int think = -1;           // the budget while reasoning may run on (-1: spent, ended or none)
+    int think_end = -1;       // the token that ends reasoning
+    vector<int> close;        // reversed: forced from the back once the budget is spent
+    vector<int> partial;      // tokens that end inside a character, ascending: the budget is not spent after one
+    unordered_map<int, int> generated;
+    vector<pair<int, float>> bias;
+
+    const float* adjust(const float* lo, vector<float>& row, const vector<int>& input, int ninput, int k, int extra) const {
+        if (gen + k >= min_new && bias.empty() && !smp.presence && !smp.frequency && smp.repeat == 1)
+            return lo;
+
+        if (lo != row.data())
+            std::copy(lo, lo + NV, row.data());
+        for (auto [t, b] : bias)
+            row[t] += b;
+        if (smp.repeat != 1) {
+            const int n = (int)toks.size() + ninput, first = smp.repeat_last_n < 0 ? 0 : std::max(0, n - smp.repeat_last_n);
+            unordered_set<int> seen;
+            for (int i = first; i < n; i++) {
+                const int t = i < (int)toks.size() ? toks[i] : input[i - toks.size()];
+                if (!seen.insert(t).second)
+                    continue;
+
+                row[t] = row[t] < 0 ? row[t] * smp.repeat : row[t] / smp.repeat;
+            }
+        }
+
+        if (smp.presence || smp.frequency) {
+            for (auto [t, count] : generated)
+                row[t] -= smp.presence + smp.frequency * count;
+            if (k)
+                row[extra] -= (generated.count(extra) ? 0 : smp.presence) + smp.frequency;
+        }
+
+        if (gen + k < min_new)
+            for (int t : stop)
+                row[t] = -INFINITY;
+        return row.data();
+    }
+
+    // an image still to run and not encoded yet: the sequence waits
+    bool vis_wait() const {
+        for (auto& im : imgs)
+            if (im.p0 + im.nx * im.ny > (int)toks.size() && !im.task->state)
+                return true;
+        return false;
+    }
+
+    // the rotary position (t, row, col) of position p: an image's tokens share its t and add their row and column; the
+    // text after it goes on max(nx, ny) later
+    void rope(int p, int* r) const {
+        int shift = 0;
+        for (auto& im : imgs) {
+            const int n = im.nx * im.ny;
+            if (p < im.p0)
+                break;
+
+            if (p < im.p0 + n) {
+                const int t = im.p0 - shift, k = p - im.p0;
+                r[0] = t;
+                r[1] = t + k / im.nx;
+                r[2] = t + k % im.nx;
+                return;
+            }
+
+            shift += n - std::max(im.nx, im.ny);
+        }
+
+        r[0] = r[1] = r[2] = p - shift;
+    }
+
+    // the image embedding of position p, or null (text)
+    const float* erow(int p) const {
+        for (auto& im : imgs)
+            if (p >= im.p0 && p < im.p0 + im.nx * im.ny)
+                return im.task->emb.data() + (size_t)(p - im.p0) * im.task->nout;
+        return nullptr;
+    }
+};
+
+// One sequence's tokens in a step: a decode token or a prompt chunk, with logits for its last nlog rows (hlogits rows
+// lrow0 ..), sampled into out. With a draft the tokens are [next, draft] and both rows get logits: the draft stands
+// when row 0 samples it (acc 2, out2 sampled from row 1), else acc 1.
+struct Seg {
+    Seq* sq;
+    vector<int> tok;
+    int nlog = 0;          // rows with logits (the last ones)
+    int lrow0 = 0;         // its first logit row in the step
+    int out = -1;          // the token sampled from the last row (row 0 with a draft)
+    bool sample = false;   // sample a token: a decode step, or the end of a prompt
+    bool fresh = false;    // the slot's state is reset first
+    bool prompt = false;   // a prompt chunk
+    int draft = -1;        // the draft run as the second token (-1: none)
+    int follow = -1;       // the token after the last row when known at plan time (a prompt chunk that does not end
+                           // its prompt)
+    int p0 = 0;            // the position of tok[0]
+    int prev[2] = { -1, -1 };   // the tokens at p0 - 1 and p0 - 2 (-1: none)
+    int out2 = -1;         // a kept draft: the token sampled from row 1
+    int acc = 1;           // tokens kept: 2 when the draft stands, else 1
+    int mfull = -1;        // its draft row in the MTP pass (-1: none)
+    int mdraft = -1;       // the MTP's draft for the next step (-1: none)
+};
+
+// One wave's view of one pipeline stage: layers l0 .. l1 - 1 on one GPU (the first stage also embeds, the last runs
+// the head and the MTP layer). Workspace and staging are per wave; the sequence state (nslot slots) belongs to wave
+// 0's Model, the other waves' Models share it.
+struct Model {
+    // a layer's dense weights (the resident experts are in ExpertCache)
+    struct Layer {
+        Wt attn_hc[4], ffn_hc[4];   // GR read / inject of the mixer and of the FFN: [norm, down, up, inject]
+
+        // GDN mixer
+        Wt qkv;                 // q | k | v projection
+        Wt gate;                // output gate (z)
+        Wt beta, alpha;         // per v head: write strength, decay
+        Wt conv;                // causal conv over q | k | v (kernel 4)
+        Wt A, dtb;              // decay rate, its dt bias
+        Wt ssm_norm, ssm_out;   // gated RMSNorm, output projection
+
+        // attention mixer
+        Wt q, k, v, o;         // projections (q rows carry the output gate)
+        Wt q_norm, k_norm;     // per-head RMSNorms
+        Wt iq, ik;             // the indexer's projections: q (IHEADS heads), k (one head)
+        Wt iq_norm, ik_norm;   // and their RMSNorms
+
+        // FFN: the router and the shared expert
+        Wt router;
+        Wt sh_gate, sh_up, sh_down;   // shared expert SwiGLU
+        Wt sh_gate_inp;               // shared expert output gate
+
+        // n-gram (Engram) branch, layer ple_layer only
+        Wt ple_key, ple_value;        // key (per branch) and value projections
+        Wt ple_norm_q, ple_norm_k;    // the gate's RMSNorms of the residual and the key
+        Wt ple_norm_conv, ple_conv;   // the conv's input RMSNorm, the conv (kernel 4, dilation 3)
+    };
+
+    // the MTP layer: input projections, one attention and one MoE sublayer, the mixer ahead of the lm head
+    struct MtpWeights {
+        Wt fc_embd, fc_hidden;       // input projections: the next token's embedding, the residual (per branch)
+        Wt norm_embd, norm_hidden;   // their RMSNorms
+        Wt attn_hc[4], ffn_hc[4];    // GR read / inject of its attention and MoE sublayers
+        Wt q, k, v, o;               // attention
+        Wt q_norm, k_norm;
+        Wt router;   // MoE: router, every expert's gate|up and down rows, the shared expert
+        Wt exp_gu, exp_down;
+        Wt sh_gate, sh_up, sh_down, sh_gate_inp;
+        Wt mix[3];   // GR read of the mixer: [norm, down, up]
+    };
+
+    TensorCache& tc;
+    GpuLane* g;            // this stage's GPU
+    CpuLane* cpu;          // the CPU workers' shared queue (routing, sampling)
+    ExpertCache* xc;       // resident expert slabs, the CPU experts' DRAM caches, routing counts
+    int l0 = 0, l1 = NL;   // its layers: l0 .. l1 - 1
+    int nslot = 1;         // sequence slots
+    float* att_tmp = nullptr;
+    float* idx_scores = nullptr;
+    int npage = 32;   // KV pages in the pool
+
+    // hyperparameters
+    float eps = 1e-6f;   // RMSNorm epsilon
+    float rope_base = 1e7f;
+    int ple_layer = 1;           // the layer with the n-gram branch
+    int pad = 0;                 // n-gram hash: the token before a sequence start (EOS)
+    uint64_t mult[3];            // n-gram hash: multipliers of tokens t, t - 1, t - 2
+    uint64_t off[NG], vsz[NG];   // n-gram hash heads: first table row, rows
+
+    // dense weights
+    Layer L[NL];
+    Wt out_hc[3];   // GR read ahead of the head: [norm, down, up]
+    Wt out;         // lm head
+
+    // ---- device workspace (this wave's), rows of up to TMAX + 2 tokens
+    // the residual and the GR (hyper-connection) read / write
+    float* R;         // the residual: NB branches of D a token
+    float* Rh;        // R normed per branch
+    float* a;         // GR read: the down projection (320 a token)
+    float* G;         // GR read: the branch gates (DR a token)
+    float* x;         // the mixer's input
+    float* xf;        // the FFN's input
+    float *s1, *s2;   // GR inject weights of the mixer / the FFN (NB a token)
+    float* y;         // a sublayer's output (D a token), into R by the GR write
+
+    // GDN
+    float* qkvb;      // q | k | v rows
+    float* z;         // output gate
+    float *bb, *aa;   // beta, alpha per v head
+    float* yb;        // the delta rule's output per v head
+
+    // attention
+    float* qg;        // q | gate per head
+    float* q;         // q normed and rotated
+    float *kk, *vv;   // k (normed and rotated in place), v
+    float* att;       // gated attention output
+    float *qi, *ki;   // the indexer's q (IHEADS heads) and raw k a token
+    int* sel;         // the blocks each query keeps (rt/ops.h ITOP a token)
+
+    // FFN: routing, the shared expert, the resident experts
+    float* lg;           // router logits
+    int* ids;            // routed experts, TOPK a token
+    float* wts;          // their weights
+    int* pos;            // each assignment's row in the grouped GEMMs (-1: not resident)
+    int* ng;             // resident expert groups (on the device: the count)
+    int *gslot, *goff;   // per group: its slot, its first row
+    int* rows;           // per grouped row: its token row
+    int* nmiss;          // assignments not resident: the CPU's
+    float *hg, *hu;      // shared expert gate / up rows (SwiGLU into hg)
+    float* ys;           // shared expert output
+    float* gs;           // shared expert gate logit, one a token
+    float* gu;           // resident experts: gate | up rows
+    float* hh;           // SwiGLU rows
+    float* yd;           // down rows
+    float* yg;           // the resident experts' weighted sum
+
+    // n-gram branch
+    float* e;         // n-gram embeddings (NG x ED a token); the MTP pass: the next tokens'
+    float *pv, *pk;   // value (D a token) and key (DR a token) projections
+    float *vt, *u;    // gated values, the conv's normed inputs (DR a token)
+
+    // the head (last stage)
+    float* Rg;   // the residual rows with logits
+    float* logits = nullptr;
+
+    Meta* md;      // the step's metadata
+    CuAct act{};   // fbcu's quantized activations
+
+    // ---- sequence state of nslot slots ([slot][layer][...]) and the KV pages ([layer][page][...]), wave 0's; strides
+    // in elements
+    void* S = nullptr;                   // GDN state, format sfmt
+    float* ctail = nullptr;              // conv tails: the last 3 inputs
+    float* phist = nullptr;              // n-gram conv history: the last 9 inputs
+    void *Kc = nullptr, *Vc = nullptr;   // KV cache pages, format kvt
+    float* Ic = nullptr;                 // the indexer's region of each page (rt/ops.h IPAGE floats a layer)
+    int sfmt = 0;                        // GDN state format: 0 f32, 1 f16, 2 bf16
+    int kvt = KV_F16;                    // KV cache format (ops.h KV_*)
+    int n2 = 0;                          // slots with a second recurrent-state buffer (those that may draft)
+    size_t sS = 0, sC = 0, sP = 0;       // per recurrent-state buffer: GDN state, conv tail, n-gram history
+    size_t sKV = 0;                      // per page: one layer's K (or V) elements
+
+    // ---- pinned host staging (mapped); hyr, the CPU experts' sum, is read by the combine directly
+    float* hR;                  // the residual: the CPU's embedding, or the previous stage's
+    float* he;                  // n-gram embeddings
+    float* hxf;                 // the CPU experts' input rows
+    float* hyr;                 // the CPU experts' sum
+    float* hlogits = nullptr;   // logits (last stage)
+    float* hwts;                // routing of every layer, A2 entries each: weights, experts, rows
+    int *hids, *hpos;
+    Meta* hm;   // the step's metadata
+    Space* expert_space = nullptr;
+    uint8_t *expert_up = nullptr, *expert_out = nullptr;
+    int *expert_map = nullptr, *expert_full = nullptr;
+
+    // ---- the MTP draft layer (last stage): weights, its KV cache (one attention layer, in the same pages), workspace,
+    // staging
+    bool has_mtp = false;
+    MtpWeights mtp;
+    void *Km = nullptr, *Vm = nullptr;   // its KV cache pages
+    size_t sKm = 0;                      // per page: K (or V) elements
+    float* Rm = nullptr;                 // its residual
+    float* hn = nullptr;                 // its hidden input, RMS-normed
+    int* mrow = nullptr;                 // per MTP row: its row of R
+    int* dids = nullptr;                 // the drafts
+    int* dslot_all = nullptr;            // expert -> slot, the identity (every expert resident)
+    Meta* mm = nullptr;                  // its metadata
+    Meta* hmm = nullptr;                 // host staging of mm, mrow, dids and the embeddings
+    int* hmrow = nullptr;
+    int* hdids = nullptr;
+    float* hme = nullptr;
+    int mtp_rows = 0, mtp_drafts = 0;   // MTP rows and draft rows of the current step (set by its CPU job)
+    vector<int> dvoc;                   // the draft head's token subset (empty: the whole vocabulary)
+    Wt dhead;                           // its rows of the lm head
+    int* dvmap = nullptr;               // draft head row -> token
+
+    // CUDA graphs of the GPU jobs for steps of up to graph_max tokens, built on first use per (job, T); kernel
+    // arguments that change per step live in md, so a graph is valid for every later step. Used by the lane thread only.
+    int graph_max = 16;
+    GraphCache graphs;
+
+    // the state's layout (rt/kvstore.h), per layer and slot
+    static constexpr int NLAY = NL;
+    static constexpr int SW = GV * GD * GD;            // GDN state elements
+    static constexpr int CW = 3 * QKV;                 // conv tail floats
+    static constexpr int KVW = AKV * AD;               // K (or V) elements a token
+    static constexpr size_t PB = (size_t)9 * DR * 4;   // n-gram history bytes (one layer)
+    static constexpr int ER = 16;                      // embedding and n-gram rows per work item
+    static constexpr size_t A2 = (TMAX + 2) * TOPK;    // routing entries per layer in hids / hwts / hpos
+    static constexpr int RC = 8;                       // the CPU sum in RC column chunks, so several workers share it
+
+    Model(TensorCache& t, GpuLane* gl, CpuLane* c, ExpertCache* x_, int a_, int b_, int ns)
+        : tc(t), g(gl), cpu(c), xc(x_), l0(a_), l1(b_), nslot(ns) {}
+
+    static int gdn_before(int l) { return l - l / 4; }   // GDN layers below layer l
+    static int att_before(int l) { return l / 4; }       // attention layers below layer l
+    int sbytes() const { return sfmt ? 2 : 4; }          // bytes of a GDN state element
+
+    // ---- setup
+
+    // a dense weight: its device copy (or the host's)
+    Wt w(const string& name) {
+        const Tensor& t = tc.model.get(name);
+        const TEntry* e = tc.find(name);
+        return { e ? e->ptr : t.data, t.type, t.nb1(), (int)t.ne[0], (int)t.ne[1] };
+    }
+
+    // device buffers from a space: dv(floats, label)
+    static auto space_dv(Space* sp) {
+        return [sp](size_t n, const char* label) {
+            float* p = (float*)sp->alloc(n * 4, label);
+            if (!p) {
+                fprintf(stderr, "%s: out of space for %s\n", sp->name.c_str(), label);
+                exit(1);
+            }
+
+            return p;
+        };
+    }
+
+    // workspace from vram; the sequence state (KV cache included) from sspace, or shared with wave 0's Model
+    void init(Space* vram, Space* sspace, Space* pinned, const Model* share) {
+        auto& m = tc.model;
+        eps = (float)m.hpf("qwen4exp.attention.layer_norm_rms_epsilon");
+        rope_base = (float)m.hpf("qwen4exp.rope.freq_base");
+        ple_layer = (int)m.hpi("qwen4exp.ple.layers");
+        pad = (int)m.hpi("qwen4exp.ple.eos_token_id");
+        for (int i = 0; i < 3; i++)
+            mult[i] = (uint64_t)m.hpi("qwen4exp.ple.layer_multipliers", i);
+        for (int i = 0; i < NG; i++) {
+            off[i] = (uint64_t)m.hpi("qwen4exp.ple.head_offsets", i);
+            vsz[i] = (uint64_t)m.hpi("qwen4exp.ple.head_vocab_sizes", i);
+        }
+
+        // the dense weights
+        auto hc = [&](Wt* h, const string& p, bool inj) {   // a GR read: [norm, down, up], and [inject]
+            h[0] = w(p + "norm.weight");
+            h[1] = w(p + "down.weight");
+            h[2] = w(p + "up.weight");
+            if (inj)
+                h[3] = w(p + "inject.weight");
+        };
+
+        for (int l = 0; l < NL; l++) {
+            const string b = "blk." + to_string(l) + ".";
+            Layer& lw = L[l];
+            hc(lw.attn_hc, b + "hc_attn_", true);
+            hc(lw.ffn_hc, b + "hc_ffn_", true);
+            if (l % 4 == 3) {
+                lw.q = w(b + "attn_q.weight");
+                lw.k = w(b + "attn_k.weight");
+                lw.v = w(b + "attn_v.weight");
+                lw.q_norm = w(b + "attn_q_norm.weight");
+                lw.k_norm = w(b + "attn_k_norm.weight");
+                lw.o = w(b + "attn_output.weight");
+                lw.iq = w(b + "indexer.q_proj.weight");
+                lw.ik = w(b + "indexer.k_proj.weight");
+                lw.iq_norm = w(b + "indexer.q_norm.weight");
+                lw.ik_norm = w(b + "indexer.k_norm.weight");
+            } else {
+                lw.qkv = w(b + "attn_qkv.weight");
+                lw.gate = w(b + "attn_gate.weight");
+                lw.beta = w(b + "ssm_beta.weight");
+                lw.alpha = w(b + "ssm_alpha.weight");
+                lw.conv = w(b + "ssm_conv1d.weight");
+                lw.A = w(b + "ssm_a");
+                lw.dtb = w(b + "ssm_dt.bias");
+                lw.ssm_norm = w(b + "ssm_norm.weight");
+                lw.ssm_out = w(b + "ssm_out.weight");
+            }
+
+            lw.router = w(b + "ffn_gate_inp.weight");
+            lw.sh_gate = w(b + "ffn_gate_shexp.weight");
+            lw.sh_up = w(b + "ffn_up_shexp.weight");
+            lw.sh_down = w(b + "ffn_down_shexp.weight");
+            lw.sh_gate_inp = w(b + "ffn_gate_inp_shexp.weight");
+            if (l == ple_layer) {
+                lw.ple_key = w(b + "ple_key.weight");
+                lw.ple_value = w(b + "ple_value.weight");
+                lw.ple_norm_q = w(b + "ple_norm_query.weight");
+                lw.ple_norm_k = w(b + "ple_norm_key.weight");
+                lw.ple_norm_conv = w(b + "ple_norm_conv.weight");
+                lw.ple_conv = w(b + "ple_conv1d.weight");
+            }
+        }
+
+        hc(out_hc, "output_hc_", false);
+        out = w("output.weight");
+
+        // the MTP layer's weights (its own manifest, joined to the model's)
+        has_mtp = l1 == NL && tc.model.find("mtp.fc_embedding.weight") && has_mtp;
+        if (has_mtp) {
+            auto mw = [&](const string& n) { return w("mtp." + n); };
+            auto mhc = [&](Wt* h, const string& p, bool inj) {
+                h[0] = mw(p + "hc_norm.weight");
+                h[1] = mw(p + "input_mix_weight_down.weight");
+                h[2] = mw(p + "input_mix_weight_up.weight");
+                if (inj)
+                    h[3] = mw(p + "block_inject_weight.weight");
+            };
+
+            mtp.fc_embd = mw("fc_embedding.weight");
+            mtp.fc_hidden = mw("fc_hidden.weight");
+            mtp.norm_embd = mw("pre_fc_norm_embedding.weight");
+            mtp.norm_hidden = mw("pre_fc_norm_hidden.weight");
+            mhc(mtp.mix, "hyper_connection_mixer.", false);
+            mhc(mtp.attn_hc, "layers.0.attn_hyper_connection.", true);
+            mhc(mtp.ffn_hc, "layers.0.mlp_hyper_connection.", true);
+            mtp.q = mw("layers.0.self_attn.q_proj.weight");
+            mtp.k = mw("layers.0.self_attn.k_proj.weight");
+            mtp.v = mw("layers.0.self_attn.v_proj.weight");
+            mtp.o = mw("layers.0.self_attn.o_proj.weight");
+            mtp.q_norm = mw("layers.0.self_attn.q_norm.weight");
+            mtp.k_norm = mw("layers.0.self_attn.k_norm.weight");
+            mtp.router = mw("layers.0.mlp.gate.weight");
+            mtp.sh_gate = mw("layers.0.mlp.shared_expert.gate_proj.weight");
+            mtp.sh_up = mw("layers.0.mlp.shared_expert.up_proj.weight");
+            mtp.sh_down = mw("layers.0.mlp.shared_expert.down_proj.weight");
+            mtp.sh_gate_inp = mw("layers.0.mlp.shared_expert_gate.weight");
+            mtp.exp_gu = mw("layers.0.mlp.experts.gate_up_proj");
+            mtp.exp_down = mw("layers.0.mlp.experts.down_proj");
+        }
+
+        // device buffers
+        buffers(space_dv(vram));
+        if (share)
+            share_state(*share);
+        else
+            state_buffers(space_dv(sspace));
+
+        // pinned staging
+        const size_t T2 = TMAX + 2;
+        auto hp = [&](size_t n, const char* label) {   // n floats
+            float* p = (float*)pinned->alloc(n * 4, label);
+            if (!p) {
+                fprintf(stderr, "pinned space full\n");
+                exit(1);
+            }
+
+            return p;
+        };
+
+        hR = hp(T2 * DR, "staging: hR");
+        he = hp(T2 * D, "staging: he");
+        hxf = hp(T2 * D, "staging: hxf");
+        hyr = hp(T2 * D, "staging: hyr");
+        if (l1 == NL)
+            hlogits = hp((LMAX + 2) * (size_t)NV, "staging: hlogits");
+        hwts = hp(A2 * NL, "staging: hwts");
+        hids = (int*)hp(A2 * NL, "staging: hids");
+        hpos = (int*)hp(A2 * NL, "staging: hpos");
+        hm = (Meta*)hp(sizeof(Meta) / 4, "staging: hm");
+
+        // the MTP pass's staging, and its slot map: every expert resident, slot e holds expert e
+        if (has_mtp) {
+            hmm = (Meta*)hp(sizeof(Meta) / 4, "staging: hmm");
+            hmrow = (int*)hp(T2, "staging: hmrow");
+            hdids = (int*)hp(LMAX, "staging: hdids");
+            hme = hp(T2 * D, "staging: hme");
+            vector<int> id(NE);
+            for (int i = 0; i < NE; i++)
+                id[i] = i;
+            CK(cudaMemcpy(dslot_all, id.data(), NE * 4, cudaMemcpyHostToDevice));
+        }
+    }
+
+    // the state's strides
+    void sizes() {
+        const size_t ngdn = gdn_before(l1) - gdn_before(l0);
+        sS = ngdn * GV * GD * GD;
+        sC = ngdn * 3 * QKV;
+        sKV = (size_t)KP * AKV * AD;
+        sP = l0 <= ple_layer && ple_layer < l1 ? (size_t)9 * DR : 0;
+    }
+
+    // the sequence state of nslot slots, n2 of them with two recurrent-state buffers, and npage KV pages; dv(floats,
+    // label) allocates
+    template <class F> void state_buffers(F dv) {
+        sizes();
+        const size_t nb = nslot + n2;                        // recurrent-state buffers
+        const size_t na = att_before(l1) - att_before(l0);   // attention layers
+        S = dv(sS * nb * sbytes() / 4, "GDN recurrent state");
+        ctail = dv(sC * nb, "Convolution tails");
+        Kc = dv(na * npage * sKV * kv_bytes(kvt) / 4, "KV cache: keys");
+        Vc = dv(na * npage * sKV * kv_bytes(kvt) / 4, "KV cache: values");
+        Ic = dv(na * npage * IPAGE, "QSA indexer cache");
+        phist = dv(sP * nb, "N-gram recurrent history");
+        sKm = has_mtp ? (size_t)KP * AKV * AD : 0;
+        if (has_mtp) {
+            Km = dv(npage * sKm * kv_bytes(kvt) / 4, "MTP KV keys");
+            Vm = dv(npage * sKm * kv_bytes(kvt) / 4, "MTP KV values");
+        }
+
+        if (has_mtp && !dvoc.empty()) {   // the draft head, once for all waves: the subset's rows of the lm head, from its file
+            const fbr::Tensor& o = tc.model.get("output.weight");
+            const size_t ld = o.nb1();
+            dhead.p = (const uint8_t*)dv((dvoc.size() * ld + 3) / 4, "MTP draft head");
+            dvmap = (int*)dv(dvoc.size(), "MTP draft head");
+            if (dvmap) {   // not state_bytes' sizing
+                auto sub = TensorCache::gather(o, dvoc);
+                CK(cudaMemcpy((void*)dhead.p, sub.data(), sub.size(), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(dvmap, dvoc.data(), dvoc.size() * 4, cudaMemcpyHostToDevice));
+            }
+            dhead.type = o.type;
+            dhead.ld = ld;
+            dhead.K = (int)o.ne[0];
+            dhead.N = (int)dvoc.size();
+        }
+    }
+
+    // wave 0's sequence state
+    void share_state(const Model& w0) {
+        sizes();
+        nslot = w0.nslot;
+        npage = w0.npage;
+        kvt = w0.kvt;
+        sfmt = w0.sfmt;
+        n2 = w0.n2;
+        S = w0.S;
+        ctail = w0.ctail;
+        Kc = w0.Kc;
+        Vc = w0.Vc;
+        Ic = w0.Ic;
+        phist = w0.phist;
+        Km = w0.Km;
+        Vm = w0.Vm;
+        sKm = w0.sKm;
+        dhead = w0.dhead;
+        dvmap = w0.dvmap;
+    }
+
+    // what state_buffers allocates (with each allocation's alignment), and 1 MiB
+    size_t state_bytes() {
+        size_t n = 0;
+        state_buffers([&](size_t c, const char*) {
+            n += (c * 4 + 255) / 256 * 256;
+            return (float*)nullptr;
+        });
+
+        return n + (1u << 20);
+    }
+
+    // the workspace of this stage; dv(floats, label) returns a device buffer
+    template <class F> void buffers(F dv) {
+        const size_t T2 = TMAX + 2;
+        R = dv(T2 * DR, "workspace: R");
+        Rh = dv(T2 * DR, "workspace: Rh");
+        a = dv(T2 * 320, "workspace: a");
+        G = dv(T2 * DR, "workspace: G");
+        x = dv(T2 * D, "workspace: x");
+        s1 = dv(T2 * NB, "workspace: s1");
+        s2 = dv(T2 * NB, "workspace: s2");
+        y = dv(T2 * D, "workspace: y");
+        qkvb = dv(T2 * QKV, "workspace: qkvb");
+        z = dv(T2 * GV * GD, "workspace: z");
+        bb = dv(T2 * GV, "workspace: bb");
+        aa = dv(T2 * GV, "workspace: aa");
+        yb = dv(T2 * GV * GD, "workspace: yb");
+        qg = dv(T2 * AH * AD * 2, "workspace: qg");
+        kk = dv(T2 * AKV * AD, "workspace: kk");
+        vv = dv(T2 * AKV * AD, "workspace: vv");
+        q = dv(T2 * AH * AD, "workspace: q");
+        att = dv(T2 * AH * AD, "workspace: att");
+        if (CTX > 4096)
+            att_tmp = dv((size_t)T2 * 8 * AH * (AD + 2), "Attention scratch");
+        qi = dv(T2 * IHEADS * IDIM, "workspace: qi");
+        ki = dv(T2 * IDIM, "workspace: ki");
+        sel = (int*)dv(T2 * ITOP, "workspace: sel");
+        if (CTX > 4096)
+            idx_scores = dv(T2 * ((CTX + IBLK - 1) / IBLK), "QSA scores");
+        lg = dv(T2 * NE, "workspace: lg");
+        xf = dv(T2 * D, "workspace: xf");
+        hg = dv(T2 * FF, "workspace: hg");
+        hu = dv(T2 * FF, "workspace: hu");
+        ys = dv(T2 * D, "workspace: ys");
+        gs = dv(T2, "workspace: gs");
+        e = dv(T2 * D, "workspace: e");
+        pv = dv(T2 * D, "workspace: pv");
+        pk = dv(T2 * DR, "workspace: pk");
+        vt = dv(T2 * DR, "workspace: vt");
+        u = dv(T2 * DR, "workspace: u");
+        if (l1 == NL) {
+            logits = dv((LMAX + 2) * (size_t)NV, "Logits");
+            Rg = dv(LMAX * (size_t)DR, "workspace: Rg");
+        }
+
+        act.q = (int8_t*)dv(T2 * QKV / 4, "workspace: act.q");
+        act.s = dv(T2 * QKV / 32, "workspace: act.s");
+        act.m = dv(T2 * QKV / 16, "workspace: act.m");
+        wts = dv(A2, "workspace: wts");
+        gu = dv(A2 * 2 * FF, "Expert gate/up rows");
+        hh = dv(A2 * FF, "Expert hidden rows");
+        yd = dv(A2 * D, "Expert output rows");
+        yg = dv(T2 * D, "workspace: yg");
+        ids = (int*)dv(A2, "workspace: ids");
+        pos = (int*)dv(A2, "workspace: pos");
+        rows = (int*)dv(A2, "workspace: rows");
+        ng = (int*)dv(1, "workspace: ng");
+        gslot = (int*)dv(NE, "workspace: gslot");
+        goff = (int*)dv(NE + 1, "workspace: goff");
+        nmiss = (int*)dv(1, "workspace: nmiss");
+        md = (Meta*)dv(sizeof(Meta) / 4, "workspace: md");
+        if (has_mtp) {
+            Rm = dv(T2 * DR, "MTP workspace: Rm");
+            hn = dv(T2 * DR, "MTP workspace: hn");
+            mrow = (int*)dv(T2, "MTP workspace: mrow");
+            dids = (int*)dv(LMAX, "MTP workspace: dids");
+            dslot_all = (int*)dv(NE, "MTP workspace: dslot_all");
+            mm = (Meta*)dv(sizeof(Meta) / 4, "MTP workspace: mm");
+        }
+    }
+
+    // what buffers allocates (with each allocation's alignment), and 16 MiB
+    size_t vram_bytes() {
+        size_t n = 0;
+        buffers([&](size_t c, const char*) {
+            n += (c * 4 + 255) / 256 * 256;
+            return (float*)nullptr;
+        });
+
+        return n + (16u << 20);
+    }
+
+    // the pinned staging of one stage (last: the last stage, with the logits and the MTP pass's)
+    static size_t pinned_bytes(bool last) {
+        const size_t T2 = TMAX + 2;
+        const size_t head = last ? (LMAX + 2) * (size_t)NV + T2 * (D + 1) + LMAX : 0;
+        return (T2 * (DR + D * 3 + 3 * TOPK * NL) + head) * 4 + 2 * sizeof(Meta) + (4u << 20);
+    }
+
+    // zero a slot's recurrent state, both buffers of a drafting slot (the KV cache needs no reset: attention reads
+    // only positions written before)
+    void reset(int slot, cudaStream_t st) {
+        const size_t b = slot < n2 ? (size_t)slot * 2 : (size_t)n2 + slot;   // its first buffer
+        const size_t n = slot < n2 ? 2 : 1;
+        CK(cudaMemsetAsync((uint8_t*)S + b * sS * sbytes(), 0, n * sS * sbytes(), st));
+        CK(cudaMemsetAsync(ctail + b * sC, 0, n * sC * 4, st));
+        if (sP)
+            CK(cudaMemsetAsync(phist + b * sP, 0, n * sP * 4, st));
+    }
+
+    // ---- CUDA graphs
+
+    void clear_graphs() { graphs.clear(); }
+
+    int attn_context() const { return hm->maxpos <= 4096 ? std::min(CTX, 4096) : CTX; }
+
+    // f on stream st: a prepared graph of (key, T) when T <= graph_max
+    void run(int key, int T, cudaStream_t st, const function<void(cudaStream_t)>& f) {
+        const int group = key >= 65536 ? 65536 : key % 1024;
+        if (hm->maxpos > 4096 && (group == 65536 || (group < NL * 8 && group % 8 == 0 && group / 8 % 4 == 3)))
+            key |= 1 << 20;
+        if (T > graph_max) {
+            f(st);
+            return;
+        }
+
+        graphs.run((uint64_t)key << 16 | T, st, f, group);
+    }
+
+    void prepare_graphs(int T, cudaStream_t st) {
+        graphs.preparing = true;
+        for (int path = 0; path < (CTX > 4096 ? 2 : 1); path++) {
+            hm->maxpos = path ? CTX : std::min(CTX, 4096);
+            for (int l = l0; l < l1; l++) {
+                if (!path || l % 4 == 3)
+                    run(l * 8, T, st, [&](cudaStream_t q) { mixer(l, T, q); });
+                if (path)
+                    continue;
+
+                run(l * 8 + 1, T, st, [&](cudaStream_t q) { route(l, T, q); });
+                run(l * 8 + 3, T, st, [&](cudaStream_t q) { combine(l, T, q); });
+                if (!xc->L[l].ex.empty())
+                    run(l * 8 + 2, T, st, [&](cudaStream_t q) { moe(l, T, q); });
+                if (l == ple_layer)
+                    run(l * 8 + 4, T, st, [&](cudaStream_t q) { engram(l, T, q); });
+                if (xc->uploads(l, l + 1))
+                    run(l * 8 + 5, T, st, [&](cudaStream_t q) {
+                        op_moe_plan(ids, xc->L[l].dslot, T, ng, gslot, goff, rows, pos, nmiss, q);
+                        moe(l, T, q, y);
+                        op_add(yg, y, (size_t)T * D, q);
+                    });
+            }
+
+            if (l1 != NL)
+                continue;
+
+            if (!path && T <= LMAX)
+                run(NL * 8, T, st, [&](cudaStream_t q) { head(T, q); });
+            if (has_mtp) {
+                mtp_rows = T;
+                for (mtp_drafts = std::min({ T, n2, LMAX }); mtp_drafts >= 0; mtp_drafts--)
+                    run(65536 + mtp_drafts, T, st, [&](cudaStream_t q) { mtp_layer(q); });
+            }
+        }
+
+        hm->maxpos = mtp_rows = mtp_drafts = 0;
+        graphs.preparing = false;
+    }
+
+    // ---- GPU pieces (on the lane's compute stream)
+
+    // Y[M][N] = X[M][K] W^T: float weights by op_gemvf, quantized ones by fbcu
+    void gemm(const Wt& wt, const float* X, float* Y, int M, cudaStream_t st) {
+        if (wt.type == fb::T_BF16 && op_gemvb(wt.p, wt.N, Y, nullptr, 0, nullptr, X, M, wt.K, st))
+            return;
+        if (wt.type == fb::T_F32 || wt.type == fb::T_F16 || wt.type == fb::T_BF16) {
+            const int ft = wt.type == fb::T_F32 ? 0 : wt.type == fb::T_F16 ? 1 : 2;
+            op_gemvf(wt.p, ft, X, Y, M, wt.N, wt.K, st);
+            return;
+        }
+
+        const int Mp = (M + 1) & ~1;   // cu_quant wants M * K % 256 == 0 (K = 640 rows)
+        cu_quant(wt.type, X, Mp, wt.K, act);
+
+        // GEMV passes of 8 rows up to 16 rows (32 for narrow outputs) unless the output is wide: the MMA's tiles have too
+        // few blocks for narrow outputs, and wide ones (the head) would be read once per pass
+        // (kbench --graph, T = 16: ssm_out 99 -> 26 us, shared expert 90 -> 37 us)
+        const bool gemv = Mp <= 8 || (Mp <= 16 && wt.N <= 16384) || (Mp <= 32 && wt.N <= 4096);
+        cu_gemm(wt.type, wt.p, wt.ld, act, Y, Mp, wt.N, wt.K, gemv ? CU_GEMV : CU_MMA);
+    }
+
+    // two bf16 weights over the same input in one launch at decode sizes, else one after the other
+    void gemm2(const Wt& w1, float* Y1, const Wt& w2, float* Y2, const float* X, int M, cudaStream_t st) {
+        if (w1.type == fb::T_BF16 && w2.type == fb::T_BF16 && w1.K == w2.K && op_gemvb(w1.p, w1.N, Y1, w2.p, w2.N, Y2, X, M, w1.K, st))
+            return;
+        gemm(w1, X, Y1, M, st);
+        gemm(w2, X, Y2, M, st);
+    }
+
+    // GR read of Rin's T rows with weights h: xo = the branches' gated mix; so (if not null) = the inject weights
+    void gr_read(const Wt* h, const float* Rin, int T, float* xo, float* so, cudaStream_t st) {
+        op_rms(Rin, D, Rh, D, (const float*)h[0].p, NB, T * NB, D, eps, st);
+        if (so)
+            gemm2(h[1], a, h[3], so, Rh, T, st);
+        else
+            gemm(h[1], Rh, a, T, st);
+        op_silu_scale(a, (size_t)T * 320, 1.0f / NB, st);
+        gemm(h[2], a, G, T, st);
+        op_gr_mix(G, Rh, xo, T, st, so);
+    }
+
+    // layer l's mixer between its GR read and write: GDN, or attention every 4th layer
+    void mixer(int l, int T, cudaStream_t st) {
+        Layer& lw = L[l];
+        gr_read(lw.attn_hc, R, T, x, s1, st);
+        if (l % 4 == 3) {
+            const int ai = l / 4 - att_before(l0);   // this stage's attention layer
+            gemm(lw.q, x, qg, T, st);
+            gemm(lw.k, x, kk, T, st);
+            gemm(lw.v, x, vv, T, st);
+            op_rms(qg, 2 * AD, q, AD, (const float*)lw.q_norm.p, 1, T * AH, AD, eps, st);
+            op_rms(kk, AD, kk, AD, (const float*)lw.k_norm.p, 1, T * AKV, AD, eps, st);
+            op_rope(q, T * AH, AD, AH, 64, rope_base, md, st);
+            op_rope(kk, T * AKV, AD, AKV, 64, rope_base, md, st);
+            const size_t ko = (size_t)ai * npage * sKV * kv_bytes(kvt);
+            void* Kl = (uint8_t*)Kc + ko;
+            void* Vl = (uint8_t*)Vc + ko;
+            op_kv_append(kk, vv, Kl, Vl, sKV, kvt, AKV, T, md, st);
+            gemm2(lw.iq, qi, lw.ik, ki, x, T, st);   // the indexer: its keys into the pages, the blocks each query keeps
+            op_rms(qi, IDIM, qi, IDIM, (const float*)lw.iq_norm.p, 1, T * IHEADS, IDIM, eps, st);
+            op_rope(qi, T * IHEADS, IDIM, IHEADS, 64, rope_base, md, st);
+            float* Il = Ic + (size_t)ai * npage * IPAGE;
+            op_idx_append(ki, Il, (const float*)lw.ik_norm.p, eps, rope_base, T, md, st);
+            op_idx_select(qi, Il, sel, T, md, st, idx_scores, attn_context());
+            op_attn(q, Kl, Vl, sKV, kvt, AH, AKV, qg, att, T, attn_context(), md, sel, st);
+            gemm(lw.o, att, y, T, st);
+        } else {
+            const int gi = gdn_before(l) - gdn_before(l0);   // this stage's GDN layer
+            float* tail = ctail + (size_t)gi * 3 * QKV;
+            void* Sl = (uint8_t*)S + (size_t)gi * GV * GD * GD * sbytes();
+            gemm(lw.qkv, x, qkvb, T, st);
+            gemm(lw.gate, x, z, T, st);
+            gemm2(lw.beta, bb, lw.alpha, aa, x, T, st);
+            op_conv_silu(qkvb, tail, sC, (const float*)lw.conv.p, T, QKV, md, st);
+            op_l2heads(qkvb, T, QKV, 32, GD, st);
+            op_gdn(qkvb, bb, aa, (const float*)lw.A.p, (const float*)lw.dtb.p, Sl, sfmt, sS, yb, GV, T, md, st);
+            op_rms(yb, GD, yb, GD, (const float*)lw.ssm_norm.p, 1, T * GV, GD, eps, st);
+            op_sigmul(yb, z, (size_t)T * GV * GD, st);
+            gemm(lw.ssm_out, yb, y, T, st);
+        }
+
+        op_gr_write(R, s1, y, T, st);
+    }
+
+    // layer l's FFN up to the experts: GR read, routing (top-k, the resident experts' plan), the shared expert
+    void route(int l, int T, cudaStream_t st) {
+        Layer& lw = L[l];
+        gr_read(lw.ffn_hc, R, T, xf, s2, st);
+        gemm2(lw.router, lg, lw.sh_gate_inp, gs, xf, T, st);
+        op_route(lg, T, ids, wts, xc->L[l].dslot, ng, gslot, goff, rows, pos, nmiss, st);
+        gemm(lw.sh_gate, xf, hg, T, st);
+        gemm(lw.sh_up, xf, hu, T, st);
+        op_swiglu(hg, hu, (size_t)T * FF, st);
+        gemm(lw.sh_down, hg, ys, T, st);
+    }
+
+    // the resident experts: grouped gate/up, SwiGLU, grouped down, weighted sum
+    void moe(int l, int T, cudaStream_t st, float* sum = nullptr) {
+        const ExpertCache::Layer& xl = xc->L[l];
+        const int A = T * TOPK, gmax = std::min({ A, (int)xl.ex.size(), NE });
+        const auto* slab = xl.slab;
+        cu_quant(xl.tg, xf, T, D, act);
+        cu_gemv_grouped(xl.tg, slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
+        op_swiglu_rows(gu, hh, A, st);
+        cu_quant(xl.td, hh, A, FF, act);
+        cu_gemv_grouped(xl.td, slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
+        op_moe_gather(yd, pos, wts, sum ? sum : yg, T, st);
+    }
+
+    // the layer's FFN sum into the residual (launched after the layer's CPU leg, which is empty unless routing missed)
+    void combine(int l, int T, cudaStream_t st) {
+        op_moe_combine(y, hyr, 0, nmiss, !xc->L[l].ex.empty() ? yg : nullptr, ys, gs, T, st, R, s2);
+    }
+
+    // the n-gram branch of layer l (ple_layer), ahead of its mixer: gated per branch, then a short conv
+    void engram(int l, int T, cudaStream_t st) {
+        Layer& lw = L[l];
+        gemm(lw.ple_value, e, pv, T, st);
+        gemm(lw.ple_key, e, pk, T, st);
+        op_ple_gate(R, pk, pv, (const float*)lw.ple_norm_q.p, (const float*)lw.ple_norm_k.p, (const float*)lw.ple_norm_conv.p, vt, u, T,
+                    eps, st);
+        op_ple_conv(R, vt, u, phist, sP, lw.ple_conv.p, lw.ple_conv.type == fb::T_F32, T, md, st);
+    }
+
+    // The MTP layer over the step's mtp_rows rows (mm: their slots and positions, mrow: their rows of R, e: the
+    // embeddings of the tokens after them), then the draft head on its mtp_drafts rows (mm->lrow). As math: R'_c = W_fh RMSNorm(R; 10240)_c + W_fe RMSNorm(E[next]); one attention and one MoE
+    // sublayer through their GR read / write; GR read of the mixer; the main model's lm head; the argmax is the draft
+    void mtp_layer(cudaStream_t st) {
+        const int T = mtp_rows, nf = mtp_drafts;
+
+        // its input: the hidden state (per branch) and the next token's embedding (on every branch)
+        op_gather_idx(R, DR, mrow, T, Rm, st);
+        op_rms(Rm, DR, hn, DR, (const float*)mtp.norm_hidden.p, 1, T, DR, eps, st);
+        gemm(mtp.fc_hidden, hn, Rm, T * NB, st);
+        op_rms(e, D, xf, D, (const float*)mtp.norm_embd.p, 1, T, D, eps, st);
+        gemm(mtp.fc_embd, xf, y, T, st);
+        op_add_streams(Rm, y, T, st);
+
+        // attention, over the MTP layer's own KV cache
+        gr_read(mtp.attn_hc, Rm, T, x, s1, st);
+        gemm(mtp.q, x, qg, T, st);
+        gemm(mtp.k, x, kk, T, st);
+        gemm(mtp.v, x, vv, T, st);
+        op_rms(qg, 2 * AD, q, AD, (const float*)mtp.q_norm.p, 1, T * AH, AD, eps, st);
+        op_rms(kk, AD, kk, AD, (const float*)mtp.k_norm.p, 1, T * AKV, AD, eps, st);
+        op_rope(q, T * AH, AD, AH, 64, rope_base, mm, st);
+        op_rope(kk, T * AKV, AD, AKV, 64, rope_base, mm, st);
+        op_kv_append(kk, vv, Km, Vm, sKm, kvt, AKV, T, mm, st);
+        if (!nf)
+            return;   // a prompt-only step just fills the MTP cache
+        op_attn(q, Km, Vm, sKm, kvt, AH, AKV, qg, att, T, attn_context(), mm, nullptr, st, att_tmp);   // dense: its own indexer is not used
+        gemm(mtp.o, att, y, T, st);
+        op_gr_write(Rm, s1, y, T, st);
+
+        // MoE: every expert resident
+        gr_read(mtp.ffn_hc, Rm, T, xf, s2, st);
+        gemm(mtp.router, xf, lg, T, st);
+        op_route(lg, T, ids, wts, dslot_all, ng, gslot, goff, rows, pos, nmiss, st);
+        const int A = T * TOPK, gmax = std::min(A, NE);
+        const Wt &egu = mtp.exp_gu, &edn = mtp.exp_down;
+        cu_quant(egu.type, xf, T, D, act);
+        cu_gemv_grouped(egu.type, egu.p, egu.ld, egu.ld * 2 * FF, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
+        op_swiglu_rows(gu, hh, A, st);
+        cu_quant(edn.type, hh, A, FF, act);
+        cu_gemv_grouped(edn.type, edn.p, edn.ld, edn.ld * D, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
+        op_moe_gather(yd, pos, wts, yg, T, st);
+        gemm(mtp.sh_gate, xf, hg, T, st);
+        gemm(mtp.sh_up, xf, hu, T, st);
+        op_swiglu(hg, hu, (size_t)T * FF, st);
+        gemm(mtp.sh_down, hg, ys, T, st);
+        gemm(mtp.sh_gate_inp, xf, gs, T, st);
+        op_moe_combine(y, hyr, 0, nmiss, yg, ys, gs, T, st, Rm, s2);
+
+        // the draft rows through the mixer and the lm head (or the draft head's subset of it)
+        op_gather_rows(Rm, DR, nf, Rg, mm, st);
+        gr_read(mtp.mix, Rg, nf, x, nullptr, st);
+        if (dvoc.empty()) {
+            gemm(out, x, logits, nf, st);
+            op_argmax_rows(logits, nf, NV, nullptr, dids, st);
+        } else {
+            gemm(dhead, x, logits, nf, st);
+            op_argmax_rows(logits, nf, dhead.N, dvmap, dids, st);
+        }
+    }
+
+    // the lm head over the step's logit rows (md->lrow)
+    void head(int nlog, cudaStream_t st) {
+        op_gather_rows(R, DR, nlog, Rg, md, st);
+        gr_read(out_hc, Rg, nlog, x, nullptr, st);
+        gemm(out, x, logits, nlog, st);
+    }
+
+    void cache_buffers() {
+        if (!expert_space)
+            return;
+
+        const size_t n = xc->uploads(l0, l1) ? 2 * ExpertCache::CH + 4096 : 0;
+        if (expert_space->cap == n)
+            return;
+
+        expert_up = expert_out = nullptr;
+        expert_map = expert_full = nullptr;
+        if (!expert_space->reserve(n)) {
+            fprintf(stderr, "cannot reserve expert transfer buffers\n");
+            exit(1);
+        }
+
+        if (!n)
+            return;
+
+        expert_up = expert_space->alloc(ExpertCache::CH, "upload", 4096);
+        expert_out = expert_space->alloc(ExpertCache::CH, "eviction", 4096);
+        expert_map = (int*)expert_space->alloc(NE * 4, "batch map");
+        expert_full = (int*)expert_space->alloc(NE * 4, "cache map");
+    }
+
+    // ---- CPU pieces
+
+    // the step's token rows t0 .. t1 - 1 into hR, the embedding in every branch
+    void embed(const int* tok, const float* const* img, int t0, int t1) {
+        const Tensor& t = tc.model.get("token_embd.weight");
+        for (int i = t0; i < t1; i++) {
+            float* r = hR + (size_t)i * DR;
+            if (img[i])
+                memcpy(r, img[i], D * 4);   // an image's embedding in place of its pad token
+            else
+                deq(t.type, t.row(tok[i]), D, r);
+            for (int c = 1; c < NB; c++)
+                memcpy(r + c * D, r, D * 4);
+        }
+    }
+
+    // Head h's n-gram rows of a segment's tokens t0 .. t1 - 1 into he rows row0 + t, through the n-gram row cache; the
+    // misses read from the file together. Token t hashes with the one (2-gram heads) or two (3-gram heads) before it;
+    // an EOS, or the sequence start, cuts the window.
+    void ngram_rows(const Seg& sg, int row0, int t0, int t1, int h) {
+        const Tensor& tab = tc.model.get("per_layer_token_embd.weight");
+        const int p0 = sg.p0;
+        const size_t rb = tab.nb1();
+        auto at = [&](int p) { return p < 0 ? pad : p < p0 ? sg.prev[p0 - 1 - p] : sg.tok[p - p0]; };   // the token at position p
+
+        thread_local vector<uint8_t> buf;     // the rows
+        thread_local vector<uint64_t> idx;    // their table rows
+        thread_local vector<fio::Req> miss;   // reads of the rows the cache does not hold
+        buf.resize((size_t)(t1 - t0) * rb);
+        idx.resize(t1 - t0);
+        miss.clear();
+        for (int t = t0; t < t1; t++) {
+            const int p = p0 + t;
+            const uint64_t c0 = (uint64_t)at(p);
+            const uint64_t c1 = (uint64_t)at(p - 1);
+            const uint64_t c2 = c1 == (uint64_t)pad ? pad : (uint64_t)at(p - 2);
+            const uint64_t mix2 = (c0 * mult[0]) ^ (c1 * mult[1]);
+            const uint64_t mix3 = mix2 ^ (c2 * mult[2]);
+            const uint64_t i = off[h] + (h >= 8 ? mix3 : mix2) % vsz[h];
+            uint8_t* r = &buf[(size_t)(t - t0) * rb];
+            idx[t - t0] = i;
+            if (!tc.ngram.get(i, r))
+                miss.push_back({ tab.f.get(), tab.offset + (size_t)i * rb, rb, r });
+        }
+
+        if (!miss.empty() && !fio::read_batch(miss.data(), (int)miss.size())) {
+            fprintf(stderr, "cannot read %s\n", tab.path.c_str());
+            exit(1);
+        }
+
+        for (auto& r : miss)
+            tc.ngram.put(idx[((uint8_t*)r.dst - buf.data()) / rb], (const uint8_t*)r.dst);
+        for (int t = t0; t < t1; t++)
+            deq(tab.type, &buf[(size_t)(t - t0) * rb], ED, he + (size_t)(row0 + t) * D + h * ED);
+    }
+
+    // the CPU experts' rows of a layer: recycled, as fresh pages cost about a millisecond of faults per prefill layer
+    struct Scratch {
+        static inline std::mutex mu;
+        static inline vector<pair<size_t, unique_ptr<float[]>>> pool;   // free buffers, at most 8
+        size_t n = 0;
+        unique_ptr<float[]> p;
+
+        float* get(size_t k) {
+            lock_guard lk(mu);
+            int b = -1;
+            for (int i = 0; i < (int)pool.size(); i++)
+                if (pool[i].first >= k && (b < 0 || pool[i].first < pool[b].first))
+                    b = i;
+            if (b >= 0) {
+                n = pool[b].first;
+                p = std::move(pool[b].second);
+                pool.erase(pool.begin() + b);
+            } else {
+                n = k;
+                p.reset(new float[k]);
+            }
+            return p.get();
+        }
+
+        void release() {
+            if (!p)
+                return;
+            lock_guard lk(mu);
+            pool.push_back({ n, std::move(p) });
+            if (pool.size() > 8)
+                pool.erase(std::min_element(pool.begin(), pool.end(), [](auto& a, auto& b) { return a.first < b.first; }));
+        }
+
+        ~Scratch() { release(); }
+    };
+
+    // one layer of one step: the assignments the CPU computes, and their work
+    struct Moe {
+        vector<vector<pair<int, float>>> rows;   // per expert: its (token row, weight) (sized by routing, not on the conductor)
+        vector<int> used;                   // the experts with rows, largest first within each CPU domain
+        vector<int> u0;                     // domain d's start at used[u0[d]]
+        vector<int> ord;                    // indices of used by expert number: the sum's order
+        vector<float*> xe, h, out;          // per used expert: its token rows, SwiGLU, down output (in buf)
+        Scratch buf;
+        int C = 1;                          // row chunks per expert (work items per expert and phase)
+        vector<fio::BlobLru::Blob> w;       // held until the CPU experts finish
+        vector<vector<int>> reads;
+        std::once_flag once;   // routing and split down jobs, before the first domain starts
+        vector<Job*> down;
+        atomic<int> columns[RC]{};
+    };
+
+    // loaded by the IO job before any CPU expert runs
+    const uint8_t* bundle(Moe& mo, int l, int ui) {
+        if (xc->full)
+            return xc->preloaded(l, mo.used[ui]);
+
+        return mo.w[ui]->data();
+    }
+
+    // Routing came from the GPU (op_topk / op_moe_plan): count it, keep the assignments that are not resident, deal the
+    // experts they use to the CPU domains, and gather each one's input rows; optionally reserve large misses for upload
+    void routing(Moe& mo, int l, int T, int workers, vector<int>* uploads = nullptr, int min_rows = 1) {
+        const int* rid = hids + l * A2;
+        const int* rpos = hpos + l * A2;
+        const float* rwts = hwts + l * A2;
+        mo.rows.resize(NE);
+        int hit = 0;
+        for (int i = 0; i < T * TOPK; i++) {
+            xc->cnt[l * NE + rid[i]].fetch_add(1, std::memory_order_relaxed);
+            if (rpos[i] < 0)
+                mo.rows[rid[i]].push_back({ i / TOPK, rwts[i] });
+            else {
+                hit++;
+                if (xc->upload)
+                    xc->L[l].age[xc->L[l].slot[rid[i]]] = ++xc->L[l].clock;
+            }
+        }
+
+        xc->n_hit += hit;
+        xc->n_all += T * TOPK;
+        xc->recent(l, rid, T * TOPK, T);
+        if (static FILE* f = getenv("FB_ROUTES") ? fopen(getenv("FB_ROUTES"), "wb") : nullptr) {
+            // FB_ROUTES=<file>: per layer of a step u16 l, T, then each routing's expert (+ 32768: resident); first every
+            // layer's residency as 65535, l, n, its experts
+            static std::mutex mu;
+            lock_guard lk(mu);
+            static bool head = [&] {
+                for (int k = 0; k < NL; k++) {
+                    vector<uint16_t> r{ 65535, (uint16_t)k, (uint16_t)xc->resident_of(k) };
+                    for (int e : xc->L[k].ex)
+                        if (e >= 0)
+                            r.push_back((uint16_t)e);
+                    fwrite(r.data(), 2, r.size(), f);
+                }
+                return true;
+            }();
+            vector<uint16_t> r{ (uint16_t)l, (uint16_t)T };
+            for (int i = 0; i < T * TOPK; i++)
+                r.push_back((uint16_t)(rid[i] | (rpos[i] >= 0 ? 32768 : 0)));
+            fwrite(r.data(), 2, r.size(), f);
+            fflush(f);
+            (void)head;
+        }
+
+        if (uploads) {
+            for (int e = 0; e < NE; e++)
+                if ((int)mo.rows[e].size() >= min_rows)
+                    uploads->push_back(e);
+            std::stable_sort(uploads->begin(), uploads->end(), [&](int a, int b) { return mo.rows[a].size() < mo.rows[b].size(); });
+            for (int e : *uploads)
+                mo.rows[e].clear();
+        }
+
+        // largest experts first within each domain; the sum stays in expert-number order
+        const int nd = (int)xc->dram.size();
+        for (int d = 0; d < nd; d++) {
+            mo.u0.push_back((int)mo.used.size());
+            for (int i = d; i < NE; i += nd)
+                if (!mo.rows[i].empty())
+                    mo.used.push_back(i);
+        }
+
+        mo.u0.push_back((int)mo.used.size());
+        for (int d = 0; d < nd; d++)
+            std::stable_sort(mo.used.begin() + mo.u0[d], mo.used.begin() + mo.u0[d + 1],
+                             [&](int a, int b) { return mo.rows[a].size() > mo.rows[b].size(); });
+        const int n = (int)mo.used.size();
+        for (int k = 0; k < n; k++)
+            mo.ord.push_back(k);
+        std::sort(mo.ord.begin(), mo.ord.end(), [&](int i, int j) { return mo.used[i] < mo.used[j]; });
+
+        // chunks of 64-row multiples while every worker (of all the domains) still gets one
+        for (int c : { 2, 5, 10 })
+            if (n * c <= workers)
+                mo.C = c;
+
+        mo.xe.resize(n);
+        mo.h.resize(n);
+        mo.out.resize(n);
+        mo.w.resize(n);
+        mo.reads.resize(nd);
+        size_t R = 0;
+        for (int e : mo.used)
+            R += mo.rows[e].size();
+        float* f = R ? mo.buf.get(R * (2 * D + FF)) : nullptr;
+        for (int ui = 0; ui < n; ui++) {
+            const auto& r = mo.rows[mo.used[ui]];
+            mo.xe[ui] = f;
+            mo.h[ui] = f += r.size() * D;
+            mo.out[ui] = f += r.size() * FF;
+            f += r.size() * D;
+            for (size_t i = 0; i < r.size(); i++)
+                memcpy(mo.xe[ui] + i * D, hxf + (size_t)r[i].first * D, D * 4);
+        }
+    }
+
+    // item = (used expert, chunk of gate / up rows): its columns of SwiGLU(x Wg^T, x Wu^T)
+    void expert_gu(int l, Moe& mo, int item) {
+        const ExpertCache::Layer& xl = xc->L[l];
+        const int ui = item / mo.C;
+        const int n = FF / mo.C, r0 = item % mo.C * n;   // its rows r0 .. r0 + n - 1
+        const int M = (int)mo.rows[mo.used[ui]].size();
+        const uint8_t* b = bundle(mo, l, ui);
+        vector<float> gate((size_t)M * n), up((size_t)M * n);
+        cpu_gemm(xl.tg, b + r0 * xl.ldg, xl.ldg, mo.xe[ui], M, D, gate.data(), n);
+        cpu_gemm(xl.tg, b + (FF + r0) * xl.ldg, xl.ldg, mo.xe[ui], M, D, up.data(), n);
+        for (int i = 0; i < M; i++)
+            g_glue.silu_mul(gate.data() + (size_t)i * n, up.data() + (size_t)i * n, mo.h[ui] + (size_t)i * FF + r0, n);
+    }
+
+    // item = (used expert, chunk of down rows): its columns of the down projection
+    void expert_down(int l, Moe& mo, int item) {
+        const ExpertCache::Layer& xl = xc->L[l];
+        const int ui = item / mo.C;
+        const int n = D / mo.C, r0 = item % mo.C * n;
+        const int M = (int)mo.rows[mo.used[ui]].size();
+        const uint8_t* b = bundle(mo, l, ui);
+        vector<float> o((size_t)M * n);
+        cpu_gemm(xl.td, b + 2 * FF * xl.ldg + r0 * xl.ldd, xl.ldd, mo.h[ui], M, FF, o.data(), n);
+        for (int i = 0; i < M; i++)
+            memcpy(mo.out[ui] + (size_t)i * D + r0, o.data() + (size_t)i * n, n * 4);
+    }
+
+    // column chunk `item` of the CPU experts' weighted sum into hyr, the experts in order of number
+    void reduce(Moe& mo, int T, int item) {
+        const int c0 = item * (D / RC), n = D / RC;
+        auto row = [&](int t) { return hyr + (size_t)t * D + c0; };   // token t's sum
+        for (int t = 0; t < T; t++)
+            memset(row(t), 0, n * 4);
+
+        for (int k : mo.ord) {
+            auto& r = mo.rows[mo.used[k]];
+            for (size_t i = 0; i < r.size(); i++)
+                g_glue.axpy(row(r[i].first), mo.out[k] + i * D + c0, r[i].second, n);
+        }
+    }
+
+    // The last down chunk touching a sum column computes it, in the same expert order as the batched sum.
+    void reduce_ready(Moe& mo, int T, int item) {
+        const int c0 = (item % mo.C) * (D / mo.C), c1 = c0 + D / mo.C;
+        for (int c = c0 / (D / RC); c <= (c1 - 1) / (D / RC); c++)
+            if (mo.columns[c].fetch_sub(1) == 1)
+                reduce(mo, T, c);
+    }
+
+    // a token from a row of logits: greedy at temperature 0, else top-k / min-p / top-p sampling
+    static int sample(const float* lo, const Sampling& sp, std::mt19937& rng) {
+        if (sp.temp <= 0)
+            return g_glue.argmax(lo, NV);
+
+        int k = sp.top_k > 0 ? std::min(sp.top_k, NV) : NV;
+        auto better = [&](int i, int j) { return lo[i] > lo[j] || (lo[i] == lo[j] && i < j); };
+        thread_local vector<int> idx(NV);
+        if (k <= 256) {
+            k = g_glue.topk(lo, NV, k, idx.data());   // one pass keeping the k best, best first
+        } else {
+            const int c = g_glue.above(lo, NV, -INFINITY, idx.data(), NV);
+            k = std::min(k, c);
+            if (k == c)
+                std::sort(idx.begin(), idx.begin() + c, better);
+            else
+                std::partial_sort(idx.begin(), idx.begin() + k, idx.begin() + c, better);
+        }
+
+        vector<double> p(k);
+        double sum = 0;
+        for (int i = 0; i < k; i++)
+            sum += p[i] = std::exp((lo[idx[i]] - lo[idx[0]]) / sp.temp);
+        while (k > 1 && p[k - 1] < sp.min_p)
+            sum -= p[--k];
+        double acc = 0;
+        int n = 0;   // the fewest candidates with top_p of the probability
+        while (n < k) {
+            acc += p[n++] / sum;
+            if (acc >= sp.top_p)
+                break;
+        }
+
+        std::discrete_distribution<int> dist(p.begin(), p.begin() + n);
+        return idx[dist(rng)];
+    }
+};
+
+// one wave: the stages in layer order; the residual crosses a stage boundary through the next stage's pinned hR
+struct Pipe {
+    vector<Model*> stages;
+    int wave = 0;
+    int residual = 0;   // residual_format at stage boundaries: 0 f32, 1 f16, 2 bf16 (read at plan time)
+
+    // the stage of layer l
+    Model& at(int l) {
+        for (Model* m : stages)
+            if (l < m->l1)
+                return *m;
+        return *stages.back();
+    }
+
+    Model& last() { return *stages.back(); }
+
+    Job* cpu_experts(Step* s, Model* m, const shared_ptr<Model::Moe>& mo, int l, int T, Job* ready, function<void()> route = {}) {
+        auto* xc = m->xc;
+        Job* sum = add_job(s, m->cpu, K_COMBINE, l);
+        sum->prep = [mo](Job& j) {
+            mo->w.clear();
+            j.items = mo->used.empty() || mo->C > 1 ? 0 : Model::RC;
+        };
+
+        sum->cpu = [m, mo, T](Job&, int i) { m->reduce(*mo, T, i); };
+        for (int d = 0; d < (int)xc->lane.size(); d++) {
+            Job* rd = add_job(s, xc->io, K_LOAD, l);
+            rd->prep = [=](Job& j) {
+                std::call_once(mo->once, [&] {
+                    if (route)
+                        route();
+                    if (!mo->used.empty()) {   // a batch of misses reached the CPU: a mark with its experts
+                        const uint64_t t = now_ns();
+                        xc->n_miss += mo->used.size();
+                        if (g_tel.xrow >= 0)
+                            g_tel.emit({ t, t, s->id, (uint32_t)mo->used.size(), (uint16_t)g_tel.xrow, K_EXPERTS, (uint8_t)s->wave,
+                                         (int16_t)l, 0 });
+                    }
+
+                    if (mo->C == 1 || mo->used.empty())
+                        return;
+
+                    // Only routing extends this layer's graph; no expert can start before it returns.
+                    mo->down.resize(mo->used.size());
+                    for (int c = 0; c < Model::RC; c++) {
+                        const int first = c * (D / Model::RC) / (D / mo->C);
+                        const int last = ((c + 1) * (D / Model::RC) - 1) / (D / mo->C);
+                        mo->columns[c] = (int)mo->used.size() * (last - first + 1);
+                    }
+
+                    for (int dom = 0; dom < (int)xc->lane.size(); dom++) {
+                        for (int ui = mo->u0[dom]; ui < mo->u0[dom + 1]; ui++) {
+                            Job* down = mo->down[ui] = add_job(s, xc->lane[dom], K_EXPERTS, l);
+                            down->items = down->wait = mo->C;
+                            down->cpu = [=](Job&, int i) {
+                                m->expert_down(l, *mo, ui * mo->C + i);
+                                m->reduce_ready(*mo, T, i);
+                            };
+
+                            edge(down, sum);
+                        }
+                    }
+
+                    s->left += (int)mo->down.size();
+                });
+
+                if (xc->full) {
+                    xc->full_hits += mo->u0[d + 1] - mo->u0[d];
+                    j.items = 0;
+                    return;
+                }
+
+                auto& cache = *xc->dram[d];
+                for (int ui = mo->u0[d]; ui < mo->u0[d + 1]; ui++) {
+                    mo->w[ui] = cache.find((uint64_t)l * NE + mo->used[ui]);
+                    if (mo->w[ui])
+                        cache.hits++;
+                    else
+                        mo->reads[d].push_back(ui);
+                }
+
+                j.items = (int)mo->reads[d].size();
+            };
+
+            rd->cpu = [xc, mo, l, d, prompt = s->prefill > 0](Job&, int i) {
+                const int ui = mo->reads[d][i];
+                mo->w[ui] = xc->bundle(l, mo->used[ui], true, prompt);
+            };
+
+            edge(ready, rd);
+            Job* gu = add_job(s, xc->lane[d], K_EXPERTS, l);
+            gu->prep = [mo, d](Job& j) { j.items = (mo->u0[d + 1] - mo->u0[d]) * mo->C; };
+            gu->cpu = [m, mo, l, d](Job&, int i) {
+                const int item = mo->u0[d] * mo->C + i;
+                m->expert_gu(l, *mo, item);
+                if (mo->C == 1)
+                    m->expert_down(l, *mo, item);
+                else
+                    release(mo->down[item / mo->C]);
+            };
+
+            edge(rd, gu);
+            edge(gu, sum);
+        }
+
+        Job* done = add_job(s, m->cpu, K_COMBINE, l);   // the rows back to the pool once summed
+        done->prep = [mo](Job& j) {
+            j.items = 0;
+            mo->buf.release();
+        };
+
+        edge(sum, done);
+        return sum;
+    }
+
+    Job* upload_experts(Step* s, Model* m, int l, int T, Job* rt, int min_rows) {
+        Lane* gpu = rt->lane;
+        auto* xc = m->xc;
+        auto& xl = xc->L[l];
+        auto miss = make_shared<vector<int>>();
+        auto mo = min_rows > 1 ? make_shared<Model::Moe>() : nullptr;
+        int nw = 0;
+        for (CpuLane* c : xc->lane)
+            nw += c->workers;
+        Job* copy = add_job(s, gpu, K_COPY, l, 2);
+        copy->gpu = [m, mo, l, T](Job&, void* st) {
+            CK(cudaMemcpyAsync(m->hids + l * Model::A2, m->ids, T * TOPK * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+            CK(cudaMemcpyAsync(m->hpos + l * Model::A2, m->pos, T * TOPK * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+            if (mo) {
+                CK(cudaMemcpyAsync(m->hwts + l * Model::A2, m->wts, T * TOPK * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                CK(cudaMemcpyAsync(m->hxf, m->xf, (size_t)T * D * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+            }
+        };
+
+        copy->aux = (uint32_t)((size_t)T * (2 * TOPK * 4 + (mo ? TOPK * 4 + D * 4 : 0)));
+        edge(rt, copy);
+        Job* count = add_job(s, m->cpu, K_ROUTE, l);
+        auto route = [m, xc, miss, mo, nw, l, T, min_rows](Job&, int) {
+            if (mo) {
+                m->routing(*mo, l, T, nw, miss.get(), min_rows);
+                std::copy(xc->L[l].slot.begin(), xc->L[l].slot.end(), m->expert_full);
+                return;
+            }
+
+            int uses[NE] = {}, hit = 0;
+            for (int i = 0; i < T * TOPK; i++) {
+                const int e = m->hids[l * Model::A2 + i];
+                xc->cnt[l * NE + e]++;
+                if (m->hpos[l * Model::A2 + i] < 0)
+                    uses[e]++;
+                else {
+                    hit++;
+                    xc->L[l].age[xc->L[l].slot[e]] = ++xc->L[l].clock;
+                }
+            }
+
+            for (int e = 0; e < NE; e++)
+                if (uses[e])
+                    miss->push_back(e);
+            std::stable_sort(miss->begin(), miss->end(), [&](int a, int b) { return uses[a] < uses[b]; });
+            xc->n_hit += hit;
+            xc->n_all += T * TOPK;
+            std::copy(xc->L[l].slot.begin(), xc->L[l].slot.end(), m->expert_full);
+        };
+
+        edge(copy, count);
+        Job* resident = add_job(s, gpu, K_EXPERTS, l);
+        resident->gpu = [m, l, T](Job&, void* st) { m->run(l * 8 + 2, T, (cudaStream_t)st, [=](cudaStream_t sq) { m->moe(l, T, sq); }); };
+        edge(rt, resident);
+
+        // CPU experts need only the routing copy; slot reuse must also wait for resident GPU work.
+        Job* reuse = add_job(s, m->cpu, K_ROUTE, l);
+        reuse->items = 0;
+        edge(resident, reuse);
+        edge(count, reuse);
+
+        Job* cb = add_job(s, gpu, K_COMBINE, l);
+        cb->gpu = [m, miss, mo, l, T](Job&, void* st) {
+            auto q = (cudaStream_t)st;
+            if (!miss->empty()) {
+                CK(cudaMemcpyAsync(m->xc->L[l].dslot, m->expert_full, NE * 4, cudaMemcpyHostToDevice, q));
+                CK(cudaMemsetAsync(m->nmiss, 0, sizeof(int), q));
+            }
+
+            if (mo)
+                CK(cudaMemsetAsync(m->nmiss, mo->used.empty() ? 0 : 1, sizeof(int), q));   // combine tests only zero/nonzero
+            m->run(l * 8 + 3, T, q, [=](cudaStream_t sq) { m->combine(l, T, sq); });
+        };
+
+        if (T <= 4) {   // queue short GPU jobs early; keep the measured bulk schedule
+            edge(resident, cb);
+            edge(count, cb);
+        } else
+            edge(reuse, cb);
+        if (mo) {
+            Job* sum = cpu_experts(s, m, mo, l, T, count);
+            edge(sum, cb);
+        }
+
+        const int batch = (int)std::min(xl.ex.size(), ExpertCache::CH / xl.bytes);
+        const size_t bytes = 2 * FF * xl.ldg + D * xl.ldd;
+        count->prep = [route, miss](Job& j) {
+            route(j, 0);
+            j.items = miss->empty() ? 0 : 1;
+        };
+
+        count->cpu = [=](Job&, int) {
+            // This layer's routing is the step's only graph builder; count holds completion until its children exist.
+            const size_t before = s->jobs.size();
+            Job* prev = reuse;
+            Job* kept = reuse;
+            for (int first = 0; first < (int)miss->size(); first += batch) {
+                auto swaps = make_shared<ExpertCache::Swaps>();
+                Job* choose = add_job(s, m->cpu, K_ROUTE, l);
+                choose->cpu = [xc, m, miss, swaps, l, first, batch](Job&, int) {
+                    xc->choose(l, *miss, first, batch, *swaps, m->expert_map, m->expert_full);
+                };
+
+                edge(prev, choose);
+                if (kept != prev)
+                    edge(kept, choose);
+                Job* rd = add_job(s, xc->io, K_LOAD, l);
+                rd->prep = [swaps](Job& j) { j.items = (int)swaps->size(); };
+                rd->cpu = [xc, m, swaps, l](Job&, int i) { xc->fetch(l, (*swaps)[i], m->expert_up + i * xc->L[l].bytes); };
+                edge(choose, rd);
+                Job* out = add_job(s, gpu, K_COPY, l, 2);
+                out->gpu = [xc, m, swaps, l, bytes](Job& j, void* st) {
+                    auto& y = xc->L[l];
+                    for (size_t i = 0; i < swaps->size(); i++) {
+                        if (!(*swaps)[i].keep)
+                            continue;
+
+                        CK(cudaMemcpyAsync(m->expert_out + i * y.bytes, y.slab + (*swaps)[i].slot * y.bytes, bytes, cudaMemcpyDeviceToHost,
+                                           (cudaStream_t)st));
+                        j.aux += (uint32_t)bytes;
+                    }
+
+                    xc->demoted += j.aux;
+                };
+
+                edge(choose, out);
+                kept = add_job(s, xc->io, K_LOAD, l);
+                kept->prep = [swaps](Job& j) { j.items = (int)swaps->size(); };
+                kept->cpu = [xc, m, swaps, l](Job&, int i) { xc->retain(l, (*swaps)[i], m->expert_out + i * xc->L[l].bytes); };
+                edge(out, kept);
+                edge(rd, kept);
+                Job* up = add_job(s, gpu, K_COPY, l, 1);
+                up->gpu = [xc, m, swaps, l, bytes](Job& j, void* st) {
+                    auto& y = xc->L[l];
+                    if (swaps->empty())
+                        return;
+
+                    for (size_t i = 0; i < swaps->size(); i++)
+                        CK(cudaMemcpyAsync(y.slab + (*swaps)[i].slot * y.bytes, m->expert_up + i * y.bytes, bytes, cudaMemcpyHostToDevice,
+                                           (cudaStream_t)st));
+                    CK(cudaMemcpyAsync(y.dslot, m->expert_map, NE * 4, cudaMemcpyHostToDevice, (cudaStream_t)st));
+                    j.aux = (uint32_t)(swaps->size() * bytes);
+                    xc->uploaded += j.aux;
+                };
+
+                edge(rd, up);
+                edge(out, up);
+                prev = add_job(s, gpu, K_EXPERTS, l);
+                prev->gpu = [m, swaps, l, T](Job&, void* st) {
+                    if (swaps->empty())
+                        return;
+
+                    m->run(l * 8 + 5, T, (cudaStream_t)st, [=](cudaStream_t q) {
+                        op_moe_plan(m->ids, m->xc->L[l].dslot, T, m->ng, m->gslot, m->goff, m->rows, m->pos, m->nmiss, q);
+                        m->moe(l, T, q, m->y);
+                        op_add(m->yg, m->y, (size_t)T * D, q);
+                    });
+                };
+
+                edge(up, prev);
+            }
+
+            if (prev != reuse)
+                edge(prev, cb);
+            if (kept != reuse)
+                edge(kept, cb);
+            s->left += (int)(s->jobs.size() - before);
+        };
+
+        Job* unlock = add_job(s, m->cpu, K_ROUTE, l);
+        unlock->prep = [xc, l](Job& j) {
+            j.items = 0;
+            xc->gate[l].unlock();
+        };
+
+        edge(cb, unlock);
+        return cb;
+    }
+
+    // One step of this wave: each segment's tokens at its sequence's next positions. The jobs per layer: the mixer,
+    // routing, experts (GPU with a CPU leg or uploads for cache misses), then combine.
+    // Graph keys: layer * 8 + job (0 mixer, 1 route, 2 experts, 3 combine, 4 n-gram, 5 uploads; head NL * 8).
+    Step* plan(shared_ptr<vector<Seg>> segs, uint32_t id, bool mtp = true, shared_ptr<Chain> after = {}, shared_ptr<Chain> sig = {}) {
+        heap::Scope scope(heap::Scheduler);
+        auto* s = new Step;
+        s->id = id;
+        s->wave = wave;
+        s->t0 = now_ns();
+
+        // the metadata: segments, each token's position and slot, the logit rows (a copy for every stage)
+        vector<Seg>& sg = *segs;
+        Meta& M = *stages[0]->hm;
+        meta_init(M);
+        int T = 0, nsample = 0, longest_prompt = 0;
+        bool fresh = false;
+        auto tok = make_shared<vector<int>>();            // every token of the step
+        auto img = make_shared<vector<const float*>>();   // and its image embedding (null: text)
+        M.nseg = (int)sg.size();
+        M.nlog = 0;
+        M.n2 = stages[0]->n2;
+        for (int i = 0; i < M.nseg; i++) {
+            Seg& g = sg[i];
+            const int n = (int)g.tok.size(), p0 = (int)(g.sq->toks.size() + g.sq->ahead.size());
+            M.maxpos = std::max(M.maxpos, p0 + n);
+            M.s0[i] = T;
+            M.sn[i] = n;
+            M.sslot[i] = g.sq->slot;
+            M.sbuf[i] = g.sq->sbuf;
+            M.ckpt[i] = g.draft >= 0 ? 0 : -1;   // with a draft: the state after the first token too
+            g.p0 = p0;
+            for (int k = 0; k < 2; k++) {
+                const int p = p0 - 1 - k, nt = (int)g.sq->toks.size();
+                g.prev[k] = p < 0 ? -1 : p < nt ? g.sq->toks[p] : g.sq->ahead[p - nt];
+            }
+            for (int k = 0; k < n; k++) {
+                M.pos[T + k] = p0 + k;
+                M.slot[T + k] = g.sq->slot;
+                M.tseg[T + k] = i;
+                g.sq->rope(p0 + k, M.rp[T + k]);
+                img->push_back(g.sq->erow(p0 + k));
+            }
+
+            M.poff[i] = M.npages;
+            std::copy(g.sq->pages.begin(), g.sq->pages.end(), M.page + M.npages);
+            M.npages += (int)g.sq->pages.size();
+            g.lrow0 = M.nlog;
+            for (int k = n - g.nlog; k < n; k++)
+                M.lrow[M.nlog++] = T + k;
+            tok->insert(tok->end(), g.tok.begin(), g.tok.end());
+            T += n;
+            nsample += g.sample;
+            fresh |= g.fresh;
+            if (g.prompt) {
+                s->prefill += n;
+                longest_prompt = std::max(longest_prompt, n);
+            }
+        }
+
+        M.T = T;
+        for (size_t k = 1; k < stages.size(); k++)
+            memcpy(stages[k]->hm, &M, meta_bytes(M));
+        s->tokens = T;
+        s->result = nsample;
+        const int nlog = M.nlog;
+
+        // a chained step: the waits and signals (rt/qfn.h Chain)
+        Job* gate = nullptr;   // after the earlier step is finished
+        auto chained = [&](Job* j, int i) {
+            if (after)
+                after->after(i, j);
+            if (sig) {
+                Job* t = add_job(s, stages[0]->cpu, K_ROUTE, i < NL ? i : -1);
+                t->prep = [sig, i](Job& t) {
+                    t.items = 0;
+                    sig->signal(i);
+                };
+
+                edge(j, t);
+            }
+        };
+
+        if (after) {
+            gate = add_job(s, stages[0]->cpu, K_ROUTE, -1);
+            gate->prep = [](Job& j) { j.items = 0; };
+            after->after(NL + 1, gate);
+        }
+
+        // without an MTP pass the later step's waits for none
+        auto no_mtp = [&] {
+            if (sig)
+                sig->signal(NL);
+            return s;
+        };
+
+        // job builders: a copy or GPU work on a stage's GPU, CPU work (one item, or `items`) on the shared queue
+        auto copy = [&](Model& m, Kind k, int l, int dir, void* dst, const void* src, size_t n) {
+            Job* j = add_job(s, m.g, k, l, dir);
+            j->gpu = [dst, src, n](Job&, void* st) { CK(cudaMemcpyAsync(dst, src, n, cudaMemcpyDefault, (cudaStream_t)st)); };
+            j->aux = (uint32_t)n;
+            return j;
+        };
+
+        auto gpu = [&](Model& m, Kind k, int l, function<void(cudaStream_t)> fn) {
+            Job* j = add_job(s, m.g, k, l, 0);
+            j->gpu = [fn](Job&, void* st) { fn((cudaStream_t)st); };
+            return j;
+        };
+
+        auto cpu1 = [&](Kind k, int l, function<void()> fn) {
+            Job* j = add_job(s, stages[0]->cpu, k, l);
+            j->cpu = [fn](Job&, int) { fn(); };
+            return j;
+        };
+
+        auto cpun = [&](Kind k, int l, int items, function<void(int)> fn) {
+            Job* j = add_job(s, stages[0]->cpu, k, l);
+            j->items = items;
+            j->cpu = [fn](Job&, int i) { fn(i); };
+            return j;
+        };
+
+        // per stage: the step's metadata and (for new sequences) their state reset, ahead of its first compute job
+        vector<vector<Job*>> pre(stages.size());
+        for (size_t k = 0; k < stages.size(); k++) {
+            Model* m = stages[k];
+            pre[k].push_back(copy(*m, K_COPY, -1, 1, m->md, m->hm, meta_bytes(*m->hm)));
+            if (fresh) {
+                pre[k].push_back(gpu(*m, K_LOAD, -1, [m, segs](cudaStream_t q) {
+                    for (auto& g : *segs)
+                        if (g.fresh)
+                            m->reset(g.sq->slot, q);
+                }));
+            }
+        }
+
+        auto enter = [&](Model* m, Job* j) {   // j is the stage's first compute job
+            const size_t k = std::find(stages.begin(), stages.end(), m) - stages.begin();
+            for (Job* p : pre[k])
+                edge(p, j);
+            pre[k].clear();
+        };
+
+        // token reads and embedding on IO workers, up to stage 0
+        Model* m0 = stages[0];
+        const int nr = (T + Model::ER - 1) / Model::ER;
+        Job* emb = cpun(K_EMBED, -1, nr,
+                        [m0, tok, img, T](int i) { m0->embed(tok->data(), img->data(), i * Model::ER, std::min(T, (i + 1) * Model::ER)); });
+        emb->lane = m0->xc->io;
+        Job* prev = copy(*m0, K_COPY, -1, 1, m0->R, m0->hR, (size_t)T * DR * 4);
+        edge(emb, prev);
+
+        // the n-gram rows on IO workers, up to their layer's stage: head i % NG of the rows i / NG * ER .. of the step, over
+        // its segments (row cache misses read in parallel)
+        Model* pm = &at(m0->ple_layer);
+        Job* ngram = cpun(K_NGRAM, pm->ple_layer, nr * NG, [pm, segs](int i) {
+            const int r0 = i / NG * Model::ER, r1 = r0 + Model::ER;
+            int r = 0;
+            for (auto& g : *segs) {
+                const int n = (int)g.tok.size();
+                if (r < r1 && r + n > r0)
+                    pm->ngram_rows(g, r, std::max(r0 - r, 0), std::min(r1 - r, n), i % NG);
+                r += n;
+            }
+        });
+
+        Job* ngram_up = copy(*pm, K_COPY, pm->ple_layer, 1, pm->e, pm->he, (size_t)T * D * 4);
+        ngram->lane = pm->xc->io;
+        edge(ngram, ngram_up);
+
+        Job* last_routing = nullptr;   // the previous layer's routing copy
+        for (int l = 0; l < NL; l++) {
+            Model* m = &at(l);
+
+            // stage boundary: the residual through this stage's pinned hR; a 16-bit format is packed into the sending
+            // stage's Rh scratch and unpacked from the receiving stage's
+            if (l == m->l0 && l > 0) {
+                Model* src = &at(l - 1);
+                const int rf = residual;
+                const size_t rb = (size_t)T * DR * (rf ? 2 : 4);
+                if (rf) {
+                    Job* pack = gpu(*src, K_COPY, l,
+                                    [src, T, rf](cudaStream_t q) { op_to_half(src->R, (uint16_t*)src->Rh, (size_t)T * DR, rf == 2, q); });
+                    edge(prev, pack);
+                    prev = pack;
+                }
+
+                Job* down = copy(*src, K_COPY, l, 2, m->hR, rf ? (const void*)src->Rh : src->R, rb);
+                edge(prev, down);
+
+                Job* up = copy(*m, K_COPY, l, 1, rf ? (void*)m->Rh : m->R, m->hR, rb);
+                edge(down, up);
+                prev = up;
+                if (rf) {
+                    Job* unpack = gpu(*m, K_COPY, l, [m, T, rf](cudaStream_t q) {
+                        op_from_half((const uint16_t*)m->Rh, m->R, (size_t)T * DR, rf == 2, q);
+                    });
+                    enter(m, unpack);
+                    edge(up, unpack);
+                    prev = unpack;
+                }
+                if (src->l0 == 0) {   // the step has left stage 0: tell the conductor
+                    Job* p0 = cpu1(K_PLAN, l, [s] {
+                        s->past0 = true;
+                        g_inbox.wake();
+                    });
+
+                    edge(down, p0);
+                }
+            }
+
+            // the n-gram branch, ahead of its layer's mixer
+            if (l == m->ple_layer) {
+                Job* pj = gpu(*m, K_ENGRAM, l,
+                              [m, l, T](cudaStream_t q) { m->run(l * 8 + 4, T, q, [=](cudaStream_t sq) { m->engram(l, T, sq); }); });
+                enter(m, pj);
+                edge(prev, pj);
+                edge(ngram_up, pj);
+                chained(pj, NL + 2);
+                prev = pj;
+            }
+
+            // the mixer, then the routing and the shared expert
+            Job* mix = gpu(*m, l % 4 == 3 ? K_QSA : K_GDN, l,
+                           [m, l, T](cudaStream_t q) { m->run(l * 8, T, q, [=](cudaStream_t sq) { m->mixer(l, T, sq); }); });
+            enter(m, mix);
+            edge(prev, mix);
+            chained(mix, l);
+            const bool movable = m->xc->uploads(l, l + 1);
+            const bool upload = movable && (!m->xc->hybrid || longest_prompt >= m->xc->min_prefill);
+            const int min_rows = m->xc->prefill_rows && longest_prompt >= m->xc->min_prefill ? m->xc->prefill_rows : m->xc->min_rows;
+            Job* rt =
+                gpu(*m, K_ROUTE, l, [m, l, T](cudaStream_t q) { m->run(l * 8 + 1, T, q, [=](cudaStream_t sq) { m->route(l, T, sq); }); });
+            edge(mix, rt);
+            if (movable) {
+                Job* lock = add_job(s, &m->xc->gate[l], K_ROUTE, l);
+                edge(prev, lock);
+                edge(lock, rt);
+            }
+
+            if (last_routing && last_routing->lane == rt->lane)
+                edge(last_routing, rt);   // copied before it is overwritten
+            if (upload) {
+                prev = upload_experts(s, m, l, T, rt, min_rows);
+                last_routing = nullptr;
+                continue;
+            }
+
+            // the CPU leg, unless every expert is resident (nothing can miss)
+            Job* cpu_sum = nullptr;
+            if ((int)m->xc->L[l].ex.size() == NE) {
+                m->xc->n_hit += T * TOPK;
+                m->xc->n_all += T * TOPK;
+            } else {
+                // the routing and the experts' input rows to the CPU
+                Job* to_cpu = add_job(s, m->g, K_COPY, l, 2);
+                to_cpu->gpu = [m, l, T](Job&, void* st) {
+                    const size_t A = (size_t)T * TOPK, o = l * Model::A2;
+                    CK(cudaMemcpyAsync(m->hids + o, m->ids, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                    CK(cudaMemcpyAsync(m->hwts + o, m->wts, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                    CK(cudaMemcpyAsync(m->hpos + o, m->pos, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                    CK(cudaMemcpyAsync(m->hxf, m->xf, (size_t)T * D * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                };
+
+                to_cpu->aux = (uint32_t)((size_t)T * (3 * TOPK * 4 + D * 4));
+                edge(rt, to_cpu);
+                last_routing = to_cpu;
+
+                // CPU experts by domain, split across workers only when there are few; their sum goes to mapped hyr
+                auto mo = make_shared<Model::Moe>();
+                int nw = 0;
+                for (CpuLane* c : m->xc->lane)
+                    nw += c->workers;
+                cpu_sum = cpu_experts(s, m, mo, l, T, to_cpu, [=] { m->routing(*mo, l, T, nw); });
+            }
+
+            // the resident experts, then the combine
+            Job* gx = nullptr;
+            if (!m->xc->L[l].ex.empty()) {
+                gx = gpu(*m, K_EXPERTS, l,
+                         [m, l, T](cudaStream_t q) { m->run(l * 8 + 2, T, q, [=](cudaStream_t sq) { m->moe(l, T, sq); }); });
+                edge(rt, gx);
+            }
+
+            Job* cb = gpu(*m, K_COMBINE, l,
+                          [m, l, T](cudaStream_t q) { m->run(l * 8 + 3, T, q, [=](cudaStream_t sq) { m->combine(l, T, sq); }); });
+            edge(gx ? gx : rt, cb);
+            if (cpu_sum)
+                edge(cpu_sum, cb);   // a completion edge: with no misses it completes as soon as the routing lands
+            if (movable) {
+                Job* unlock = add_job(s, m->cpu, K_ROUTE, l);
+                unlock->prep = [m, l](Job& j) {
+                    j.items = 0;
+                    m->xc->gate[l].unlock();
+                };
+
+                edge(cb, unlock);
+            }
+
+            prev = cb;
+        }
+
+        // the head and its logits to the CPU (only prompt chunks that do not end their prompt: none)
+        Model* h = &last();
+        if (nlog) {
+            Job* hd =
+                gpu(*h, K_HEAD, -1, [h, nlog](cudaStream_t q) { h->run(NL * 8, nlog, q, [=](cudaStream_t sq) { h->head(nlog, sq); }); });
+            edge(prev, hd);
+            Job* logits_d2h = copy(*h, K_COPY, -1, 2, h->hlogits, h->logits, (size_t)nlog * NV * 4);
+            edge(hd, logits_d2h);
+            if (!nsample)
+                return no_mtp();
+
+            prev = logits_d2h;
+        }
+
+        // sampling: one work item per sampled segment
+        auto idx = make_shared<vector<int>>();
+        for (int i = 0; i < (int)sg.size(); i++)
+            if (sg[i].sample)
+                idx->push_back(i);
+        Job* smp = add_job(s, stages[0]->cpu, K_HEAD, -1);
+        smp->items = nsample;
+        smp->cpu = [h, segs, idx](Job&, int i) {
+            Seg& g = (*segs)[(*idx)[i]];
+            thread_local vector<float> row(NV);
+            auto at = [&](int k) { return (const float*)h->hlogits + (size_t)(g.lrow0 + k) * NV; };   // logits row lrow0 + k
+            auto ban = [&](const float* lo, int k) {
+                return g.sq->adjust(lo, row, g.tok, g.draft >= 0 ? k + 1 : (int)g.tok.size(), k, g.out);
+            };
+
+            if (g.draft >= 0) {   // speculative: sampling row 0 as usual and keeping the draft only if it comes out is exact
+                g.out = Model::sample(ban(at(0), 0), g.sq->smp, g.sq->rng);
+                g.acc = g.out == g.draft ? 2 : 1;
+                if (g.acc == 2)
+                    g.out2 = Model::sample(ban(at(1), 1), g.sq->smp, g.sq->rng);
+            } else {
+                g.out = Model::sample(ban(at(g.nlog - 1), 0), g.sq->smp, g.sq->rng);
+            }
+        };
+
+        edge(prev, smp);
+        if (gate)
+            edge(gate, smp);
+        if (!h->has_mtp || !mtp)
+            return no_mtp();
+
+        // The MTP pass: its rows are every row of the step whose next token is known now (a rejected draft's row is
+        // not), each with that token's embedding; a draft from the last row of each sampled segment
+        const int Tm0 = T;
+        Job* mtp_in = add_job(s, h->xc->io, K_MTP, -1);
+        mtp_in->cpu = [h, segs](Job&, int) {
+            const fbr::Tensor& te = h->tc.model.get("token_embd.weight");
+            Meta& Mm = *h->hmm;
+            meta_init(Mm);
+            int n = 0, nf = 0, r = 0, i = 0;   // rows, draft rows, the segment's first row of the step, the segment
+            auto row = [&](const Seg& g, int k, int next) {
+                h->hmrow[n] = r + k;
+                Mm.pos[n] = g.p0 + k;
+                Mm.slot[n] = g.sq->slot;
+                Mm.tseg[n] = i;
+                g.sq->rope(g.p0 + k, Mm.rp[n]);
+                deq(te.type, te.row(next), D, h->hme + (size_t)n * D);
+                n++;
+            };
+
+            for (Seg& g : *segs) {
+                const int len = (int)g.tok.size();
+                Mm.s0[i] = n;
+                Mm.poff[i] = Mm.npages;
+                std::copy(g.sq->pages.begin(), g.sq->pages.end(), Mm.page + Mm.npages);
+                Mm.npages += (int)g.sq->pages.size();
+                if (g.draft >= 0) {
+                    row(g, 0, g.out);
+                    if (g.acc == 2)
+                        row(g, 1, g.out2);
+                } else {
+                    for (int k = 0; k < len; k++) {
+                        const int next = k + 1 < len ? g.tok[k + 1] : g.sample ? g.out : g.follow;
+                        if (next >= 0)
+                            row(g, k, next);
+                    }
+                }
+
+                if (g.sample) {
+                    g.mfull = nf;
+                    Mm.lrow[nf++] = n - 1;
+                }
+
+                Mm.sn[i] = n - Mm.s0[i];
+                r += len;
+                i++;
+            }
+
+            Mm.T = n;
+            Mm.nlog = nf;
+            Mm.nseg = i;
+            Mm.n2 = 0;
+            h->mtp_rows = n;
+            h->mtp_drafts = nf;
+        };
+
+        edge(smp, mtp_in);
+        Job* mtp_up = add_job(s, h->g, K_COPY, -1, 1);   // meta, rows and embeddings (sizes bound by the step's rows)
+        mtp_up->gpu = [h, Tm0](Job&, void* q) {
+            CK(cudaMemcpyAsync(h->mm, h->hmm, meta_bytes(*h->hmm), cudaMemcpyHostToDevice, (cudaStream_t)q));
+            CK(cudaMemcpyAsync(h->mrow, h->hmrow, (size_t)Tm0 * 4, cudaMemcpyHostToDevice, (cudaStream_t)q));
+            CK(cudaMemcpyAsync(h->e, h->hme, (size_t)Tm0 * D * 4, cudaMemcpyHostToDevice, (cudaStream_t)q));
+        };
+
+        mtp_up->aux = (uint32_t)(meta_bytes(M) + (size_t)Tm0 * (D + 1) * 4);
+        edge(mtp_in, mtp_up);
+        Job* mtp_run = gpu(*h, K_MTP, -1, [h](cudaStream_t q) {
+            if (h->mtp_rows)
+                h->run(65536 + h->mtp_drafts, h->mtp_rows, q, [h](cudaStream_t st) { h->mtp_layer(st); });
+        });
+
+        edge(mtp_up, mtp_run);
+        chained(mtp_run, NL);
+        Job* drafts = add_job(s, h->g, K_COPY, -1, 2);
+        drafts->gpu = [h](Job&, void* q) {
+            if (h->mtp_drafts)
+                CK(cudaMemcpyAsync(h->hdids, h->dids, (size_t)h->mtp_drafts * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+        };
+
+        edge(mtp_run, drafts);
+        Job* to_segs = add_job(s, stages[0]->cpu, K_MTP, -1);   // the drafts to their segments
+        to_segs->cpu = [h, segs](Job&, int) {
+            for (Seg& g : *segs)
+                if (g.mfull >= 0)
+                    g.mdraft = h->hdids[g.mfull];
+        };
+
+        edge(drafts, to_segs);
+        return s;
+    }
+};
+
+}   // namespace qfn

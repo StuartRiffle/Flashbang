@@ -1,0 +1,214 @@
+import argparse, hashlib, json, shutil, struct, subprocess, sys, tempfile, urllib.request, zipfile
+from pathlib import Path
+from export_gguf import digest_range, inspect_file
+import histograms
+
+HERE = Path(__file__).resolve().parent
+SOURCES = json.loads((HERE / "model_sources.json").read_text())
+CHUNK = 8 << 20
+
+
+def matches(path, source):
+    return (path.is_file() and path.stat().st_size == source["size"] and
+            digest_range(path, 0, source["size"]) == source["sha256"])
+
+
+def download(source, dest, byte_range=None):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if matches(dest, source):
+        return dest
+    print("download", source["url"], flush=True)
+    partial = dest.with_name(dest.name + ".part")
+    if byte_range is None and shutil.which("aria2c"):
+        subprocess.run(["aria2c", "-x", "16", "-s", "16", "-c", "--auto-file-renaming=false",
+                        "--allow-overwrite=true", "--summary-interval=30", "--console-log-level=warn",
+                        "--checksum=sha-256=" + source["sha256"], "-d", str(dest.parent), "-o", partial.name,
+                        source["url"]], check=True)
+    else:
+        headers = {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"} if byte_range else {}
+        with urllib.request.urlopen(urllib.request.Request(source["url"], headers=headers), timeout=120) as r:
+            if byte_range and (r.status != 206 or not r.headers.get("Content-Range", "").startswith(
+                    f"bytes {byte_range[0]}-{byte_range[1]}/")):
+                raise ValueError("server did not honor the MTP byte range")
+            with partial.open("wb") as f:
+                left = source["size"]
+                while left:
+                    b = r.read(min(left, CHUNK))
+                    if not b:
+                        raise ValueError(f"short download: {dest}")
+                    f.write(b)
+                    left -= len(b)
+                if r.read(1):
+                    raise ValueError(f"oversized download: {dest}")
+    if not matches(partial, source):
+        raise ValueError(f"SHA-256 mismatch: {partial}")
+    partial.replace(dest)
+    return dest
+
+
+def find_local(source, folders):
+    for folder in folders:
+        for path in folder.rglob(source["name"]):
+            print("check local", path, flush=True)
+            if matches(path, source):
+                return path
+    return None
+
+
+def mtp_gguf(dest, recipe):
+    if matches(dest, recipe):
+        return dest
+    src = dest.parent / "mtp-source"
+    mtp = SOURCES["qfn_mtp"]
+    for t in mtp["tensors"]:
+        download(dict(url=mtp["repo"] + t["shard"], size=t["bytes"], sha256=t["sha256"]),
+                 src / t["file"], (t["start"], t["end"]))
+    (src / "mtp-manifest.json").write_text(json.dumps(mtp["tensors"]))
+    subprocess.run([sys.executable, str(HERE / "mtp_pack.py"), "--src", str(src), "--out", str(dest)], check=True)
+    if not matches(dest, recipe):
+        raise ValueError("packed MTP differs from the known-good IQ4_NL GGUF")
+    return dest
+
+
+def entry(z, name, size):
+    info = zipfile.ZipInfo(name)
+    info.compress_type = zipfile.ZIP_STORED
+    info.file_size = size
+    # ZipFile adds 20 bytes for the ZIP64 local size fields. Pad tensor starts to a direct-I/O sector.
+    pad = -(z.fp.tell() + 30 + len(name.encode("utf-8")) + 20 + 4) % 4096
+    info.extra = struct.pack("<HH", 0xFB01, pad) + bytes(pad)
+    return z.open(info, "w", force_zip64=True)
+
+
+def add_group(z, paths, group, hashes):
+    lines = ["root ."]
+    names = set()
+    template = None
+    for index, path in enumerate(paths):
+        source, tensors, stamp = inspect_file(path)
+        meta = source["metadata"]
+        if group == "text" and meta.get("split.count", {}).get("value", 1) != len(paths):
+            raise ValueError("incomplete GGUF shard set")
+        if index == 0:
+            template = meta.get("tokenizer.chat_template", {}).get("value")
+            for k, m in meta.items():
+                v = m.get("value")
+                vals = v if isinstance(v, list) else [v]
+                if vals and all(isinstance(x, (int, float)) for x in vals):
+                    lines.append(f"hp {k} " + " ".join(str(int(x) if isinstance(x, bool) else x) for x in vals))
+        print("pack", path, len(tensors), "tensors", flush=True)
+        for t in tensors:
+            name = group + "/" + t["file"]
+            if t["name"] in names:
+                raise ValueError(f"duplicate tensor: {t['name']}")
+            names.add(t["name"])
+            with entry(z, name, t["size_bytes"]) as out:
+                hashes[name] = digest_range(path, t["source_offset"], t["size_bytes"], out)
+            lines.append(f"t {t['name']} {t['extension']} {' '.join(map(str, t['shape']))} {name}")
+        if stamp != (path.stat().st_size, path.stat().st_mtime_ns):
+            raise ValueError(f"GGUF changed while packing: {path}")
+    if group == "text" and not any("nextn.eh_proj.weight" in n for n in names) and "per_layer_token_embd.weight" not in names:
+        raise ValueError("dense GGUF is missing its MTP layer")
+    manifest = "manifest.txt" if group == "text" else group + ".manifest.txt"
+    z.writestr(manifest, "\n".join(lines) + "\n")
+    return template
+
+
+def verify(path):
+    with zipfile.ZipFile(path) as z:
+        if len(z.namelist()) != len(set(z.namelist())) or any(i.compress_type != zipfile.ZIP_STORED for i in z.infolist()):
+            raise ValueError("archive must have unique, uncompressed entries")
+        for name in ("manifest.txt", "vision.manifest.txt", "tokenizer.json", "generation_config.json", "chat_template.jinja", "draft_vocab.bin",
+                     "LICENSE"):
+            z.getinfo(name)
+        hashes = json.loads(z.read("sha256sums.json"))
+        with path.open("rb") as raw:
+            for name, want in hashes.items():
+                info = z.getinfo(name)
+                raw.seek(info.header_offset + 26)
+                nl, xl = struct.unpack("<HH", raw.read(4))
+                if (info.header_offset + 30 + nl + xl) % 4096:
+                    raise ValueError(f"unaligned tensor: {name}")
+                h = hashlib.sha256()
+                with z.open(info) as f:
+                    for b in iter(lambda: f.read(CHUNK), b""):
+                        h.update(b)
+                if h.hexdigest() != want:
+                    raise ValueError(f"archive checksum mismatch: {name}")
+        for info in z.infolist():
+            if info.filename not in hashes:
+                z.read(info)  # ZIP CRC checks the small assets and manifests too.
+    print("verified", path, flush=True)
+
+
+def build(key, args):
+    recipe = SOURCES["models"][key]
+    out = args.out / (recipe["name"] + ".flashbang.zip")
+    if out.exists():
+        raise FileExistsError(f"already exists: {out}")
+    work = args.out / ".downloads" / key
+    work.mkdir(parents=True, exist_ok=True)
+    groups = {}
+    for group in ("text", "mtp", "vision"):
+        if group not in recipe:
+            continue
+        sources = recipe[group] if group != "mtp" else [recipe[group]]
+        groups[group] = []
+        for source in sources:
+            path = find_local(source, args.gguf_dir)
+            if path is None:
+                dest = work / source["name"]
+                path = mtp_gguf(dest, source) if group == "mtp" else download(source, dest)
+            groups[group].append(path)
+    assets = {s["name"]: download(s, args.out / ".downloads" / "assets" / s["name"]) for s in SOURCES["assets"]}
+    assets["LICENSE"] = download(recipe["license"], args.out / ".downloads" / "assets" / recipe["model"] / "LICENSE")   # the model's
+    need = sum(p.stat().st_size for ps in groups.values() for p in ps) + (128 << 20)
+    if shutil.disk_usage(args.out).free < need:
+        raise OSError(f"need about {need / 1e9:.1f} GB free for the archive")
+    with tempfile.NamedTemporaryFile(dir=args.out, prefix=out.name + ".", suffix=".partial.zip", delete=False) as f:
+        temp = Path(f.name)
+    try:
+        hashes = {}
+        with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
+            for group, paths in groups.items():
+                template = add_group(z, paths, group, hashes)
+                if group == "text" and recipe.get("gguf_template"):
+                    if not template:
+                        raise ValueError("GGUF has no chat template")
+                    z.writestr("chat_template.jinja", template)
+            for name, path in assets.items():
+                if name != "chat_template.jinja" or not recipe.get("gguf_template"):
+                    z.writestr(name, path.read_bytes())
+            provenance = dict(model=recipe, assets=SOURCES["assets"])
+            if recipe["model"] == "qfn":
+                provenance["qfn_mtp"] = SOURCES["qfn_mtp"]
+            z.writestr("sources.json", json.dumps(provenance, indent=2) + "\n")
+            z.writestr("sha256sums.json", json.dumps(hashes, indent=2) + "\n")
+        histograms.add(temp)
+        verify(temp)
+        temp.rename(out)
+    finally:
+        temp.unlink(missing_ok=True)
+    if not args.keep_gguf:
+        # Only our private download directory; borrowed GGUFs are never deleted.
+        for path in work.rglob("*"):
+            if path.is_file() and path.resolve().is_relative_to(work.resolve()):
+                path.unlink()
+    print(f"ready {out} ({out.stat().st_size / 1e9:.2f} GB)", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Build one stored ZIP per model, including MTP, vision and frontend assets.")
+    models = sorted({r["model"] for r in SOURCES["models"].values()})
+    ap.add_argument("model", choices=[*SOURCES["models"], *models, "all"], help="a recipe (<model>-q2 / -q3 / -q4), a model (its quants) or all")
+    ap.add_argument("--out", type=Path, default=HERE.parent / "models")
+    ap.add_argument("--gguf-dir", type=Path, action="append", default=[], help="reuse matching local GGUFs (searched recursively, never deleted)")
+    ap.add_argument("--keep-gguf", action="store_true", help="keep downloaded GGUFs and MTP intermediates after successful verification")
+    args = ap.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    for key in [k for k, r in SOURCES["models"].items() if args.model in (k, r["model"], "all")]:
+        build(key, args)
+
+
+if __name__ == "__main__":
+    main()

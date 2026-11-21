@@ -1,0 +1,30 @@
+#!/bin/sh
+# Linux build of flashbang (runtime) and fbref: nvcc for fbcu + rt/ops.cu, g++ for the host and the fbop ISA TUs.
+# The host TU is baseline x86-64 (runs on SSE4.2-only CPUs); the fbop kernels pick the best ISA at run time.
+set -e
+ALL=$1
+cd "$(dirname "$0")"
+mkdir -p ../build/rt
+CUDA=${CUDA:-/usr/local/cuda}
+NV="$CUDA/bin/nvcc -c -O3 -std=c++17 -lineinfo -gencode arch=compute_86,code=[sm_86,compute_86] ${ARCH:-}"
+[ -f ../build/rt/fbcu_rt.o ] && [ "$ALL" != all ] || $NV --default-stream per-thread -o ../build/rt/fbcu_rt.o ../cuda/fbcu.cu &
+$NV -o ../build/rt/ops.o ops.cu &
+CF="-c -O3 -g -std=c++20 -DNDEBUG"
+A2="-mavx2 -mfma -mf16c -mbmi -mbmi2 -mlzcnt -mpopcnt"
+A5="$A2 -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512cd"
+for t in "scalar" "sse42 -msse4.2 -mpopcnt" "avx2 $A2" "avxvnni $A2 -mavxvnni" \
+         "avx512 $A5" "avx512vnni $A5 -mavx512vnni -mavx512bf16" \
+         "amx $A5 -mavx512vnni -mavx512bf16 -mamx-tile -mamx-int8 -mamx-bf16"; do
+    set -- $t; f=$1; shift
+    [ -f ../build/rt/$f.o ] && [ "$ALL" != all ] && [ -z "$(find ../src -newer ../build/rt/$f.o -print -quit)" ] || ${CXX:-g++} $CF "$@" ../src/isa/$f.cpp -o ../build/rt/$f.o &
+done
+${CXX:-g++} $CF -I$CUDA/include main.cpp -o ../build/rt/main.o &
+${CXX:-g++} $CF glue.cpp -o ../build/rt/glue_base.o &
+${CXX:-g++} $CF $A2 glue.cpp -o ../build/rt/glue_avx2.o &
+wait
+${CXX:-g++} -o flashbang ../build/rt/main.o ../build/rt/scalar.o ../build/rt/sse42.o ../build/rt/avx2.o \
+    ../build/rt/avxvnni.o ../build/rt/avx512.o ../build/rt/avx512vnni.o ../build/rt/amx.o \
+    ../build/rt/glue_base.o ../build/rt/glue_avx2.o \
+    ../build/rt/fbcu_rt.o ../build/rt/ops.o -L$CUDA/lib64 -lcudart -lpthread -ldl
+${CXX:-g++} -O3 -std=c++20 -DNDEBUG -mavx2 -mfma -mf16c -o fbref ref.cpp -lpthread || echo "fbref skipped (needs AVX2 to run anyway)"
+echo built flashbang

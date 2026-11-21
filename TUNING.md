@@ -1,0 +1,217 @@
+# Tuning Flashbang
+
+How to measure Flashbang, what each tool shows, and how to change a kernel safely. RUNTIME.md explains the design.
+Commands are Windows-style; on Linux use `rt/flashbang` and `rt/build.sh`.
+
+## The loop
+
+1. **Measure the thing you want faster**: whole runs (`--mode bench`, `tool/load.py`), where the time goes
+   (`--trace` + `tool/trace.py`, the UI, `tool/nsys.py`), one kernel (`--mode kbench`, `tool/ncu.py`, `tool/sass.py`).
+2. **Explain it from the data before changing anything.**
+3. **Change one thing**, rebuild (`rt\build.bat`; `rt\build.bat all` after changing `cuda/fbcu.cu` or `src/`
+   when the ISA objects should be rebuilt unconditionally).
+4. **Check correctness**: goldens, an output-hash A/B, `tool\checks.bat`.
+5. **Measure again** with the same command, settings and prompts.
+
+## 1. Correctness
+
+```
+rt\flashbang.exe --mode test --golden <goldens>              teacher-forced, one step per case
+rt\flashbang.exe --mode test --golden <goldens> --incr 1     prefill, then one decode step per golden token
+rt\flashbang.exe --mode test --golden <goldens> --batch 5    all cases at once over the waves (the batched path)
+rt\flashbang.exe --mode test --golden <long goldens> --incr 1        past 2051 tokens: QSA's sparse selection
+rt\flashbang.exe --mode vision --image <file>      an image's embeddings to <file>.f32 (int32 width, height, RGB)
+tool\checks.bat                                    unit checks (C++, CUDA, JS); cd fe && cargo test --release
+```
+
+- **Goldens** (`--golden`, a line per case: prompt length, golden length, ids) come from a reference implementation
+  over the same weights: `python tool/oracle.py <package> <out.json> --server http://127.0.0.1:<port>` asks a
+  llama-server running the same GGUF for greedy continuations of its prompts and writes `<out>.txt` for `--golden`;
+  `--long <text file>` makes the long cases instead. Run all three modes; with attention or indexer changes also
+  long goldens.
+- **Reading misses**: each miss prints its logit gap. Gaps below about 0.3 are near-ties: int8 activation
+  rounding amplifies 1-ulp differences, and which experts run on the CPU changes the rounding. A bug misses early,
+  often, with large gaps.
+- **Bit-identical A/B** (refactors, scheduling changes): fix everything that changes rounding or residency, then
+  compare `total agreement` lines and `bench: output hash` between the old and new engine:
+
+  ```
+  copy models\expert-stats.bin stats-a.bin      (a fresh copy for every run: runs update it)
+  --stats stats-a.bin --promote 0 --preload wait --expert-mib 12000,12000 --split <fixed>
+  --mode test | --incr 1 | --batch 5 | --mode bench --streams 1|4 --gen 64
+  ```
+
+  Use an empty `--config` file so neither run picks up UI settings. Release the previous engine's VRAM first.
+  Snapshot restores split a prefill at another token, and bf16 state with MTP keeps the draft step's state in f32:
+  both can flip near-ties, so keep snapshots out of A/B runs (bench does not save them) or use `--state-format f32`.
+- **Accuracy experiments**: formats are settings, e.g. `--mode test --kv-format e4m3` or `--state-format f16`.
+- **API**: with a live front end, `python tool/check_chat.py` (OpenAI SDK: sampling, stops, usage, reasoning, a
+  streamed tool loop). `python tool/check_session.py --model qfn --out <new folder> --expect-reuse` starts a front
+  end of its own (port 11435, a copy of the config, its own stats and KV folder) for a growing tool session that
+  checks snapshot reuse from DRAM and from disk. The API tools need `pip install openai aiohttp tokenizers jinja2`.
+
+## 2. Throughput
+
+```
+python tool\load.py --n 16 --dump prompts.txt                     the load test's prompts, tokenized, for bench
+rt\flashbang.exe --mode bench --streams 16 --gen 128 --prompts prompts.txt
+python tool\load.py --n 16                                        the same through the HTTP API (front end running)
+```
+
+- **bench** serves `streams` sequences without a front end: a 16-token warm-up pass, then the measured pass. It
+  prints aggregate tok/s, time to first token, per-stream decode rate, output hash, MTP acceptance, DRAM cache hit
+  rates, process CPU, GPU lane naps and graph/event counts. `--prompt-len N` uses runs of golden tokens instead.
+  `--late <file> [--late-at 10]` adds one prompt (the file's first line of ids) that many seconds into the measured
+  pass and reports its time to first token and the streams' decode rate and token gaps before and during its prefill.
+- **Close the dashboard** while measuring: it costs CPU and GPU, and the numbers drift.
+- **Same prompts, warm caches**: expert residency follows the routing statistics, so different prompts hit the GPU
+  cache differently. With `direct_io` there is no OS cache: a short cold run measures disk reads. Use
+  `--preload wait` (warm) or `--preload off` (cold) for comparisons, not the default `background`.
+- **Several stream counts** (1, 4, 16, 64): single-stream latency and loaded throughput respond to different things.
+
+### 2.1 What moves throughput
+
+- **Expert residency** (QFN): the share of routings resident on the GPU decides most of the throughput when experts
+  do not all fit. It trades against slots, context (KV pages) and workspaces: everything else in VRAM comes out of
+  the expert cache. Watch `expert_hit` in the stats and the startup residency line.
+- **CPU experts**: give `expert_dram_mib` room for every CPU expert, or misses read from the file on the critical
+  path (about 0.7 ms a bundle from NVMe; `xreads` in the stats counts them). Larger quants (bigger experts) need
+  proportionally more: QFN Q3 on two 24 GB GPUs leaves about 23 GiB of its 47 GiB of experts on the CPU side, more
+  than the default 16 GiB cache holds, and both prefill and decode slow down steadily as the cache shrinks below
+  that. `cpu_domains` partitions the cache by NUMA node or L3.
+- **Expert policy**: `cpu` (default) is best for decode. `upload` moves long prefills to the GPU at the cost of
+  transfers and changing residency; `hybrid` uploads only for steps with long prompt segments;
+  `expert_host_copies` avoids eviction copies at a RAM cost. Measure decode and prefill separately when changing it.
+- **Layer split**: by default proportional to a startup GEMV benchmark (the slower stage sets the pace under load).
+  `split` overrides it; `trace.py steps` shows each GPU's busy time per step. The automatic split does not account
+  for KV memory at very long contexts. It is a per-model setting (RUNTIME.md 10): the best split follows the
+  model's layers and, for QFN, its expert cache. Sweep it at 1 and 16 streams, and pin it per model for repeatable
+  runs (the automatic one can move by a layer or two between starts).
+- **Waves**: two per GPU when CPU legs leave gaps, one otherwise. More waves add weight reads; a count that is not a
+  multiple of the GPUs convoys. `stage0_waves` bounds how many enter the first GPU at once. Sweep both on new
+  hardware.
+- **MTP**: drafts pay while the GPUs have slack (light load) and cost VRAM (the layer, the draft head, second state
+  buffers). `mtp_streams` sets the cutoff; `--mtp 0` for throughput-only serving. A dense model's automatic cutoff
+  is 6 or 64, by its 8-row / 4-row GEMV time ratio against 1.15; near that ratio neither is clearly right, so measure
+  4, 8 and 16 streams and pin `mtp_streams` in the model's section.
+- **Prefill**: a chunk touches nearly every expert of a layer, so single-stream prefill is bound by the CPU experts
+  under the cpu policy. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to hurt.
+- **Prefill beside decoding streams**: decoding work goes first in the CPU pool and prompts get waves of their own
+  (RUNTIME.md 4, 5), so a long prompt does not set every stream's pace. What is left is the memory system: while a
+  prompt's CPU expert items run on other cores, decode's run several times slower. `prefill_workers` trades prompt
+  speed for decode speed; the last workers share the last L3, so a CCD's worth of them keeps the prompt on one CCD.
+  Prompt routings also pull the residency their way, and decode's hit rate takes a while to recover afterwards.
+- **GPU lane polling**: `poll_spin_us` / `poll_max_us`. Napping sooner saves CPU but costs throughput (waking a
+  thread takes tens of µs on Windows). A lane sees few completions while a stage runs (only jobs something waits on
+  have events), so the spin should outlast a stage: a short one costs a dense model several percent at one stream,
+  and the default 5000 costs about a core.
+- **Display GPU**: `reserve_mib` leaves headroom for the display and CUDA graph/driver allocations (see 3.3).
+
+## 3. Where the time goes
+
+### 3.1 Telemetry
+
+Every job is a span on its lane (GPU streams, CPU and IO workers, the conductor, the waves), on one clock.
+
+- **The UI** (Dashboard): the load strip (share of all compute by job family per 0.5 s), the timeline (every span;
+  space or double-click pauses; QFN's expert misses and promotions as marks), the KV page table, the status panel
+  (tok/s, expert misses and promotions a second, NVML metrics). Snapshot writes the
+  last second to `snap\snap-<time>.csv`.
+- **A whole run**: `--trace run.csv` with any mode writes every span plus `#step`, `#seq`, `#stats` and `#mem`
+  records.
+
+```
+python tool\trace.py summary run.csv           lane busy %, job kinds (count, total, p50/p90/p99), longest spans
+python tool\trace.py steps run.csv --n 40      per step: wave, tokens, each GPU's span and busy time
+python tool\trace.py layers run.csv --decode   per layer: mean job time per kind, the GPU's wait for the CPU leg
+python tool\trace.py kinds run.csv             duration percentiles per kind and lane group
+python tool\trace.py perfetto run.csv out.json for https://ui.perfetto.dev
+```
+
+`--from S --to S` limits any of these; the same commands read UI snapshots. GPU spans are intervals between events,
+including launch gaps; they are not kernel execution time (Nsight separates those). An event record costs about 8 us
+on Windows, so a job records an end event only when something needs it (another stream, the host, a dependent that
+still waits for something else); the others end where the next job was submitted. While the lane runs ahead of the
+GPU such a span shows short and the next one includes it (a mixer in `route`); `FB_GPU_EVENTS=all` gives exact spans.
+
+### 3.2 Nsight Systems
+
+```
+python tool\nsys.py --streams 16 --gen 64 --prompts prompts.txt
+python tool\nsys_cpu.py prof\nsys-bench.sqlite        CPU samples by thread group (the lanes are named threads)
+```
+
+The wrapper runs bench under `nsys profile` with CUDA, NVTX (one range per job), CPU sampling and (on Linux) OS
+runtime tracing, with `--cuda-graph-trace=node` (kernels inside graphs) and frequent CUPTI flushes (the lanes poll
+events constantly). The Nsight tools must suit the driver; `NSYS=` / `NCU=` select an installation. On Windows, CPU
+samples need an administrator prompt.
+
+### 3.3 VRAM paging (Windows)
+
+Symptom: single jobs taking tens of milliseconds while the GPU shows full utilization. Cause: on the display GPU,
+other programs push the process past its VRAM and WDDM pages allocations to system memory. Check:
+`powershell -ExecutionPolicy Bypass -File tool\gpumem.ps1` (shared usage beyond the pinned buffers means it
+happened). Fix: more `reserve_mib`.
+
+## 4. One kernel at a time
+
+### 4.1 kbench
+
+```
+rt\flashbang.exe --mode kbench --op list                     the ops
+rt\flashbang.exe --mode kbench --op attn,gdn --T 1,8,256     median and min of 20 reps (--reps), weight GB/s
+```
+
+Real weights (layer 0's GDN, layer 3's attention, the lm head) with random activations; ops that modify state get
+it restored. `--pos` sets the attention context (2048), `--json out.jsonl` appends results. On Windows a kernel launch
+costs about 10 µs; decode-sized steps run as CUDA graphs in the engine, so use `--graph 1` for T <= 16. Add an op to
+the table in `rt/kbench.h` to benchmark it (QFN only).
+
+### 4.2 sass.py and ncu.py
+
+```
+python tool\sass.py --list                     every kernel: registers, shared, local (spill) bytes
+python tool\sass.py k_attn [--count]           its SASS, or its instruction mix
+python tool\ncu.py attn --T 256                SOL, occupancy, memory tables, warp stalls for one kbench op
+```
+
+`sass.py` reads `build\ops.obj` and `build\fbcu_rt.obj`. `ncu.py` profiles only the kernels inside kbench's NVTX
+range for that op; GPU counters need administrator rights or the driver's "allow all users" counter setting.
+
+### 4.3 CPU kernels
+
+- The CPU experts run fbop's int8 kernels (`src/`) through `rt/cpugemm.h`. `FB_CPU_ISA=avx2|avx512|avx512-vnni`
+  caps the selection for comparisons; `FB_CPU_DISPATCH=rows` uses AVX2 for small calls on VNNI CPUs.
+- `src\fbop.exe` (`src\build.bat`) verifies and times every kernel per format and ISA; QFN's expert shapes are gate/up
+  `-n 640 -k 2560` and down `-n 2560 -k 640` at 1-16 rows. `fbop --profile 2 ...` writes a sampling profile with
+  annotated disassembly to `prof\<kernel>.txt`.
+- Linux: `FB_PROF=/tmp/prof.txt ./flashbang --mode bench ...` samples every engine thread in the timed phase.
+- Workers run on one hyperthread per core, everything else on the rest (the startup line lists both).
+- On Linux with `numa_balancing`, page migrations can cost several percent in the caches; the engine sets a local
+  memory policy for them (`fio::mem_local`).
+
+## 5. Changing a kernel
+
+Edit `rt/ops.cu` or `cuda/fbcu.cu`, stop the engine (the build cannot link while it runs), rebuild, then:
+kbench for the op, goldens in three modes, and a fixed-residency output-hash A/B against the previous executable
+(keep a copy). Kernels used inside CUDA graphs must launch through `cu_launch` (`cuda/launch.h`) so graph capture
+sees them.
+
+## 6. Metrics
+
+Stats, every 250 ms (UI status panel, `#stats` in traces):
+
+| field | meaning |
+|---|---|
+| `steps_s`, `step_ms` | steps per second, mean step latency |
+| `tok_s` | tokens processed per second |
+| `gen_s` | output tokens delivered per second, including accepted MTP drafts |
+| `prefill_s` | prompt tokens per second |
+| `hop_gpu_cpu_us`, `hop_cpu_gpu_us` | dependency hops between GPU lanes and the CPU pool |
+| `expert_hit` | % of routings resident on the GPU |
+| `promoted` | expert promotions so far |
+| `active`, `queued`, `slots` | sequences running, waiting, and the slot count |
+| `drafts_s`, `mtp_accept` | MTP drafts per second and % kept |
+
+The startup log reports the GEMV benchmark and the split it implies, expert residency and hit share, load and
+upload rates, KV pages and graph preparation.

@@ -1,0 +1,29 @@
+#pragma once
+// A supported model: its identity, its packages' names and its shape. One header per model in this folder, listed in
+// models.h. The engine recognizes a loaded package by its architecture, width and layer count (find_model).
+
+// The engine code that runs a model
+enum class Arch {
+    QFN,     // rt/qfn.h: GDN / attention hybrid with routed experts, n-gram embeddings and hyper-connections
+    DENSE,   // rt/dense.h: GDN / attention hybrid with a SwiGLU FFN (llama.cpp's qwen35)
+};
+
+// Both architectures: 3 of 4 layers GDN, every 4th gated attention; GDN 16 k heads of 128, attention heads of 256.
+struct Shape {
+    int width;           // residual width (one branch of QFN's residual)
+    int layers;          // main layers, without the MTP layer
+    int ffn;             // FFN width (QFN: of one expert)
+    int gdn_v_heads;     // GDN value heads
+    int attn_heads;      // attention query heads
+    int attn_kv_heads;   // attention key / value heads
+    int vocab;           // vocabulary (rows of the embedding and of the lm head)
+};
+
+struct ModelInfo {
+    const char* id;        // short name: the front end's --model and tray menu, tool/model_zip.py's tier
+    const char* name;      // display name
+    const char* stem;      // its packages' names: <stem>-<quant>.flashbang.zip (Q2, Q3, Q4)
+    Arch arch;
+    Shape shape;
+    int image_pad;   // the tokenizer's <|image_pad|>: an image's tokens in a prompt
+};

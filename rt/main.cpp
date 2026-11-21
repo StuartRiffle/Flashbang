@@ -1,0 +1,3294 @@
+// Flashbang engine: startup, the conductor loop, and the test / bench modes (RUNTIME.md).
+//   flashbang [--mode serve|test|bench|kbench|vision|histograms|models] [--config <file>] [--<setting> <value> ...]
+//   settings: rt/config.h (the file, the UI's Settings page, or --<setting> on the command line)
+//   test:   [--golden <golden.txt>] [--incr 1] [--batch N]
+//           argmax agreement with reference goldens: teacher-forced in one step per case, or with --incr 1 / --batch N
+//           prefill then decode steps, N cases at once over the waves
+//   bench:  [--streams 8] [--gen 128] [--prompts <file: a line of token ids per prompt> | --prompt-len N]
+//           streams sequences, gen tokens each, no front end, then a throughput summary
+//           [--late <file: a line of token ids> [--late-at 10]]: that prompt arrives late-at seconds into the measured
+//           pass; decode rates and token gaps before and during its prefill
+//   kbench: [--op all|list|<op,...>] [--T 1,8,256] [--reps 20] [--pos 2048] [--json <file>] [--graph 0|1]
+//           GPU ops one at a time on the model's weights
+//   vision: --image <file: int32 width, height, then RGB bytes> -> <file>.f32, the encoder's embeddings
+//   histograms: every tensor's sorted values, a JSON line each (tool/histograms.py)
+//   models: the supported models as JSON (the front end's list); the only argument
+//   any mode: [--trace <file.csv>]: every telemetry span of the run, for tool/trace.py
+// serve: the model as layer stages over the GPUs (and QFN's non-resident experts on the CPU), requests from the front
+//        end over shared memory (--ipc). Up to `slots` sequences at once, split over `waves` steps in flight; a step
+//        batches its wave's decode tokens and prompt chunks; images go through the vision encoder (rt/vision.h)
+#define FB_HEAP_OVERRIDE
+#include "heap.h"
+#include "kbench.h"
+#ifndef _WIN32
+#include "../src/profiler.h"   // FB_PROF=<file>: bench samples every thread in its timed phase
+#endif
+#include "dense.h"
+#include "config.h"
+#include "net.h"
+#include "inspect.h"
+#include "../model/models.h"
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/resource.h>
+#endif
+
+Glue g_glue = glue_base();
+
+// this process's CPU time, user + kernel, all threads
+static double cpu_seconds() {
+#ifdef _WIN32
+    FILETIME a, b, k, u;
+    GetProcessTimes(GetCurrentProcess(), &a, &b, &k, &u);
+    const double kt = (double)((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime);
+    const double ut = (double)((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime);
+    return (kt + ut) * 1e-7;
+#else
+    rusage r;
+    getrusage(RUSAGE_SELF, &r);
+    return r.ru_utime.tv_sec + r.ru_stime.tv_sec + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) * 1e-6;
+#endif
+}
+
+// the hello frame's JSON: the telemetry rows, the job kinds, the clock, the mode, and `extra` (",key:value ...")
+static string hello_json(const string& mode, const string& extra) {
+    string j = "{\"rows\":[";
+    {
+        lock_guard l(g_tel.mu);
+        for (size_t i = 0; i < g_tel.rows.size(); i++)
+            j += (i ? "," : "") + string("{\"name\":\"") + g_tel.rows[i].first + "\",\"group\":\"" + g_tel.rows[i].second + "\"}";
+    }
+
+    j += "],\"kinds\":[";
+    for (int k = 0; k < K_COUNT; k++)
+        j += (k ? ",\"" : "\"") + string(kKindNames[k]) + "\"";
+    char tail[160];
+    snprintf(tail, sizeof(tail), "],\"now\":%llu,\"mode\":\"%s\"", (unsigned long long)now_ns(), mode.c_str());
+    return j + tail + extra + "}";
+}
+
+// telemetry frames, stats and step accounting; polled by the conductor
+struct Pump {
+    Net& net;
+    CpuPool* pool = nullptr;   // the CPU workers: a hop is between a GPU lane and any of its queues
+    ExpertCache* xc = nullptr;
+    function<string()> cache_stats;
+    function<string()> graph_stats;   // per GPU: its graph cache blocked (VRAM), kernel launches without a graph
+
+    // telemetry rows, and what the stats report
+    int crow = 0;   // the conductor's row
+    int wrow = 0;   // wave 0's row (the other waves' follow)
+    int waves = 1, workers = 0;
+    int active = 0, queued = 0, slots = 0;   // sequences, set by the conductor
+
+    vector<Ev> evs;                                               // telemetry drained for a frame
+    string buf;                                                   // the frame
+    uint64_t t_tel = now_ns(), t_stat = t_tel, t_print = t_tel;   // the last telemetry frame, stats record, stats print
+
+    // counts since the last stats record
+    uint64_t n_steps = 0, n_tok = 0;          // steps, their tokens
+    uint64_t n_gen = 0, n_pre = 0;            // output tokens delivered (including accepted drafts), prompt tokens
+    uint64_t n_gc = 0, n_cg = 0;              // hops GPU -> CPU, CPU -> GPU
+    uint64_t n_draft = 0, n_accept = 0;       // MTP drafts, those kept
+    double sum_step = 0;                      // step ms
+    double sum_gc = 0, sum_cg = 0;            // hop us
+    uint64_t all_draft = 0, all_accept = 0;   // MTP drafts over the whole run
+    uint64_t was_miss = 0, was_promo = 0;     // the expert cache's misses and promotions at the last stats record
+
+    FILE* trace = nullptr;   // --trace: every span of the run, plus the JSON records, as CSV
+    uint64_t trace_t0 = 0;
+
+    explicit Pump(Net& n) : net(n) {}
+
+    // percent of the routings since the last call that found their expert resident
+    double xhit() {
+        if (!xc)
+            return 0;
+
+        const uint64_t h = xc->n_hit.exchange(0), a = xc->n_all.exchange(0);
+        return a ? 100.0 * h / a : 0.0;
+    }
+
+    void trace_open(const string& path) {
+        if (!(trace = fopen(path.c_str(), "w"))) {
+            fprintf(stderr, "cannot write %s\n", path.c_str());
+            return;
+        }
+
+        trace_t0 = now_ns();
+        fprintf(trace,
+                "# Flashbang trace: every telemetry span of the run (tool/trace.py summarizes it)\n"
+                "# t0_ns: %llu (the \"t\" of the records is in ns of the same clock)\n# lanes:",
+                (unsigned long long)trace_t0);
+        {
+            lock_guard l(g_tel.mu);
+            for (auto& r : g_tel.rows)
+                fprintf(trace, " %s", lane(r.first).c_str());
+        }
+
+        fprintf(trace, "\n# records: '#step {...}' a step's segments [slot, request, tokens, first position, prompt chunk], "
+                       "'#seq {...}' a sequence admitted / done, '#stats {...}' every 250 ms, '#mem [...]' memory spaces\n"
+                       "# events: t_us from the start of the run, dur_us, lane, kind, layer (blank: none), step id, n = bytes "
+                       "(copy), tokens (step), work item (CPU / IO lanes)\nt_us,dur_us,lane,kind,layer,step,n\n");
+    }
+
+    // a lane's name for the trace: lower case, dots for spaces
+    static string lane(string s) {
+        for (auto& c : s)
+            c = c == ' ' ? '.' : (char)tolower(c);
+        return s;
+    }
+
+    // a JSON record to the front end and the trace
+    void note(uint16_t type, const string& js) {
+        net.send(type, js.data(), js.size());
+        if (trace)
+            fprintf(trace, "#%s %s\n", type == F_STEP ? "step" : type == F_SEQ ? "seq" : type == F_MEM ? "mem" : "stats", js.c_str());
+    }
+
+    // every 5 ms the telemetry spans (to the front end and the trace), every 250 ms a stats record
+    void tick() {
+        const uint64_t t = now_ns();
+        if (t - t_tel > 5000000) {
+            t_tel = t;
+            g_tel.drain(evs);
+            if (!evs.empty()) {
+                if (net.connected && net.events) {
+                    buf.resize(8 + evs.size() * sizeof(Ev));
+                    memcpy(&buf[0], &t, 8);
+                    memcpy(&buf[8], evs.data(), evs.size() * sizeof(Ev));
+                    net.send(F_EVENTS, buf.data(), buf.size());
+                }
+
+                if (trace) {
+                    lock_guard l(g_tel.mu);
+                    for (const Ev& e : evs) {
+                        if (e.flags & 2 || e.row >= g_tel.rows.size())
+                            continue;
+
+                        fprintf(trace, "%lld,%llu,%s,%s,", ((long long)e.t0 - (long long)trace_t0) / 1000,
+                                (unsigned long long)(e.t1 - e.t0) / 1000, lane(g_tel.rows[e.row].first).c_str(), kKindNames[e.kind]);
+                        if (e.layer >= 0)
+                            fprintf(trace, "%d", e.layer);
+                        fprintf(trace, ",%u,", e.step);
+                        if (e.aux)
+                            fprintf(trace, "%u", e.aux);
+                        fputc('\n', trace);
+                    }
+                }
+            }
+        }
+
+        if (t - t_stat > 250000000) {
+            const double dt = (t - t_stat) / 1e9;
+            char js[640];
+            snprintf(
+                js, sizeof(js),
+                "{\"t\":%llu,\"steps_s\":%.2f,\"tok_s\":%.1f,\"gen_s\":%.1f,\"prefill_s\":%.1f,\"step_ms\":%.2f,\"hop_gpu_cpu_us\":%.1f,"
+                "\"hop_cpu_gpu_us\":%.1f,\"waves\":%d,\"workers\":%d,\"expert_hit\":%.1f,\"promoted\":%llu,"
+                "\"active\":%d,\"queued\":%d,\"slots\":%d,\"drafts_s\":%.1f,\"mtp_accept\":%.1f,\"miss_s\":%.1f,\"promo_s\":%.2f,"
+                "\"xreads\":%llu}",
+                (unsigned long long)t, n_steps / dt, n_tok / dt, n_gen / dt, n_pre / dt, n_steps ? sum_step / n_steps : 0.0,
+                n_gc ? sum_gc / n_gc : 0.0, n_cg ? sum_cg / n_cg : 0.0, waves, workers, xhit(), xc ? (unsigned long long)xc->n_promo : 0ull,
+                active, queued, slots, n_draft / dt, n_draft ? 100.0 * n_accept / n_draft : 0.0, xc ? (xc->n_miss - was_miss) / dt : 0.0,
+                xc ? (xc->n_promo - was_promo) / dt : 0.0, xc ? (unsigned long long)xc->dram_misses() : 0ull);
+            if (xc)
+                was_miss = xc->n_miss, was_promo = xc->n_promo;
+            string record = js;
+            if (graph_stats) {
+                record.pop_back();
+                record += ",\"graphs\":" + graph_stats() + "}";
+            }
+            if (cache_stats && net.events) {
+                record.pop_back();
+                record += ",\"caches\":" + cache_stats() + "}";
+            }
+
+            net.send(F_STATS, record.data(), record.size());
+            if (trace && n_steps) {
+                fprintf(trace, "#stats %s\n", js);
+                fflush(trace);
+            }
+
+            if (t - t_print > 2000000000ull && n_steps) {
+                printf("%s\n", js);
+                t_print = t;
+            }
+
+            t_stat = t;
+            n_steps = n_tok = n_gen = n_pre = n_gc = n_cg = n_draft = n_accept = 0;
+            sum_step = sum_gc = sum_cg = 0;
+        }
+    }
+
+    // the steps finished within ms (or since the last call)
+    deque<Step*> wait(int ms) {
+        deque<Step*> done;
+        {
+            unique_lock l(g_inbox.mu);
+            g_inbox.cv.wait_for(l, std::chrono::milliseconds(ms), [&] { return !g_inbox.done.empty() || g_inbox.poke; });
+            g_inbox.poke = false;
+            done.swap(g_inbox.done);
+        }
+
+        tick();
+        return done;
+    }
+
+    // blocking: the one step in flight
+    Step* wait_for(Step* s) {
+        for (;;)
+            for (Step* d : wait(2))
+                if (d == s)
+                    return s;
+    }
+
+    // a finished step's spans, hop latencies (producer end -> consumer start over completion edges), event recycling;
+    // returns its end
+    uint64_t account(Step* s) {
+        uint64_t te = 0;
+        for (auto& j : s->jobs) {
+            te = std::max(te, j->t_end);
+            for (Job* d : j->deps) {
+                if (j->lane == d->lane)
+                    continue;
+
+                const double us = ((double)j->t_start - (double)d->t_end) / 1e3;
+                auto in = [&](Lane* l) {
+                    auto* c = dynamic_cast<CpuLane*>(l);
+                    return c && c->pool == pool;
+                };
+
+                if (in(j->lane)) {
+                    sum_gc += us;
+                    n_gc++;
+                } else if (in(d->lane)) {
+                    sum_cg += us;
+                    n_cg++;
+                }
+            }
+        }
+
+        if (s->wave >= 0) {
+            g_tel.emit({ s->t0, te, s->id, (uint32_t)s->tokens, (uint16_t)(wrow + s->wave), K_STEP, (uint8_t)s->wave, -1, 1 });
+            n_steps++;
+            n_tok += s->tokens;
+            n_pre += s->prefill;
+            sum_step += (te - s->t0) / 1e6;
+        }
+
+        for (auto& j : s->jobs)
+            if (j->lane->device >= 0)
+                ((GpuLane*)j->lane)->retire(j.get());
+        return te;
+    }
+
+    // a promotion plan done: per GPU a mark when its slot map was patched, with that GPU's swaps
+    void promoted(Step* s) {
+        if (g_tel.xrow < 0)
+            return;
+
+        for (auto& j : s->jobs) {
+            if (j->kind != K_LOAD || j->lane->device < 0)
+                continue;
+
+            uint32_t n = 0;
+            for (auto& u : s->jobs)
+                n += u->kind == K_COPY && u->lane == j->lane && u->stream == 1;
+            g_tel.emit({ j->t_end, j->t_end, s->id, n, (uint16_t)(g_tel.xrow + 1), K_LOAD, 0, -1, 0 });
+        }
+    }
+
+    // a step's span opens in its wave's row
+    void open_span(Step* s) {
+        g_tel.emit({ s->t0, s->t0, s->id, (uint32_t)s->tokens, (uint16_t)(wrow + s->wave), K_STEP, (uint8_t)s->wave, -1, 2 });
+    }
+};
+
+// the dense weights from their files to the GPUs, through the pinned ring
+static void load_weights(TensorCache& tc, Spaces& spaces, Lane* io, vector<GpuLane*>& gpu, vector<uint8_t*>& ring, Pump& pump,
+                         uint32_t id) {
+    size_t total = 0;
+    for (auto& e : tc.ents)
+        total += e.bytes;
+    printf("loading %zu dense tensors, %.2f GiB\n", tc.ents.size(), total / 1073741824.0);
+    Step* s = tc.plan_load(io, gpu, ring, id);
+    submit(s);
+    pump.wait_for(s);
+    const double sec = (pump.account(s) - s->t0) / 1e9;
+    delete s;
+    const int bad = tc.verify();
+    printf("loaded %.2f GiB in %.2f s (%.2f GB/s), verify %s\n", total / 1073741824.0, sec, total / sec / 1e9, bad ? "FAILED" : "ok");
+    string m = spaces.json();
+    pump.note(F_MEM, m);
+}
+
+// a request from the front end (F_SUBMIT)
+struct Request {
+    uint32_t id, max_new, top_k, seed;
+    float temp, top_p;
+    vector<int> stop, tok;   // stop tokens, the prompt
+
+    // its images: each in place of its pad tokens from p0, nx x ny tokens of 2 x 2 patches, w x h RGB pixels
+    struct Image {
+        int p0, nx, ny, w, h;
+        vector<uint8_t> rgb;
+        uint64_t hash = 0;
+    };
+
+    vector<Image> imgs;
+    vector<int> keep;   // cache points: prompt positions to snapshot at
+    int min_new = 0;    // no stop token among this many first tokens
+    qfn::Sampling sampling;
+    vector<pair<int, float>> bias;
+    int think = -1, think_end = -1;   // a reasoning budget (qfn::Seq)
+    vector<int> close, partial;
+    uint64_t client = 0;
+};
+
+// the registered model a loaded manifest holds (model/models.h): its architecture by its tensors, then its width and layers
+static const ModelInfo* identify(const fbr::Model& m) {
+    const fbr::Tensor* embd = m.find("token_embd.weight");
+    if (!embd)
+        return nullptr;
+
+    const int width = (int)embd->ne[0];
+    if (m.find("blk.0.ffn_down.weight")) {
+        const int layers =
+            (int)(m.hpi("qwen35.block_count") - (m.hp.count("qwen35.nextn_predict_layers") ? m.hpi("qwen35.nextn_predict_layers") : 0));
+        return find_model(Arch::DENSE, width, layers);
+    }
+
+    if (m.find("blk.0.ffn_gate_exps.weight"))
+        return find_model(Arch::QFN, width, (int)m.hpi("qwen4exp.block_count"));
+
+    return nullptr;
+}
+
+// a golden case: a line of golden.txt, "<prompt tokens> <golden tokens> <their ids ...>"
+struct Golden {
+    int np, ng;
+    vector<int> ids;
+};
+
+static vector<Golden> read_goldens(const string& path) {
+    vector<Golden> r;
+    std::ifstream in(path);
+    for (string line; std::getline(in, line);) {
+        std::istringstream ss(line);
+        Golden g;
+        if (!(ss >> g.np >> g.ng))
+            continue;
+
+        g.ids.resize(g.np + g.ng);
+        for (auto& v : g.ids)
+            ss >> v;
+        r.push_back(std::move(g));
+    }
+
+    return r;
+}
+
+// The startup GEMV benchmark on each GPU, over the qkv weights of up to 12 GDN layers (~130 MB, more than any L2): ms
+// per weight matrix at 4 rows (the GEMV or the MMA, as the engine picks) and with the GEMV at 8 rows
+static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, vector<double>& gemv8_ms) {
+    // of one format: the first layer's (a Q4_K_M file mixes q4_K and q6_K layers), or with fewer than 12 layers of it
+    // the most common (a mixed-precision file varies it more)
+    map<int, vector<const fbr::Tensor*>> by;
+    for (int l = 0;; l++) {
+        if (l % 4 == 3)
+            continue;
+
+        const fbr::Tensor* q = tc.model.find("blk." + to_string(l) + ".attn_qkv.weight");
+        if (!q)
+            break;
+
+        by[q->type].push_back(q);
+    }
+
+    vector<const fbr::Tensor*> ts = by[tc.model.get("blk.0.attn_qkv.weight").type];
+    if (ts.size() < 12)
+        ts = std::max_element(by.begin(), by.end(), [](auto& x, auto& y) { return x.second.size() < y.second.size(); })->second;
+    ts.resize(std::min<size_t>(ts.size(), 12));
+
+    const fbr::Tensor& t = *ts[0];
+    const int K = (int)t.ne[0], N = (int)t.ne[1], M = 8;
+    for (int d = 0; d < ndev; d++) {
+        CK(cudaSetDevice(d));
+        cu_init();
+        vector<uint8_t*> w(ts.size());
+        float *x, *c;
+        CuAct a{};
+        for (size_t i = 0; i < ts.size(); i++) {
+            vector<uint8_t> h(ts[i]->size);
+            ts[i]->read(0, h.size(), h.data());
+            CK(cudaMalloc((void**)&w[i], ts[i]->size + 256));
+            CK(cudaMemcpy(w[i], h.data(), ts[i]->size, cudaMemcpyHostToDevice));
+        }
+
+        CK(cudaMalloc((void**)&x, M * K * 4));
+        CK(cudaMalloc((void**)&c, M * N * 4));
+        CK(cudaMalloc((void**)&a.q, M * K));
+        CK(cudaMalloc((void**)&a.s, M * K / 8));
+        CK(cudaMalloc((void**)&a.m, M * K / 4));
+        CK(cudaMemset(x, 0, M * K * 4));
+        cu_quant(t.type, x, M, K, a);
+
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0));
+        CK(cudaEventCreate(&e1));
+        auto best = [&](int m, CuPath how) {   // the best of 3 (the display GPU has other work)
+            for (size_t i = 0; i < ts.size(); i++)
+                cu_gemm(t.type, w[i], t.nb1(), a, c, m, N, K, how);
+            double b = 1e9;
+            for (int trial = 0; trial < 3; trial++) {
+                CK(cudaEventRecord(e0, cudaStreamPerThread));
+                for (int r = 0; r < 5; r++)
+                    for (size_t i = 0; i < ts.size(); i++)
+                        cu_gemm(t.type, w[i], t.nb1(), a, c, m, N, K, how);
+                CK(cudaEventRecord(e1, cudaStreamPerThread));
+                CK(cudaEventSynchronize(e1));
+                float ms;
+                CK(cudaEventElapsedTime(&ms, e0, e1));
+                b = std::min(b, ms / (5.0 * ts.size()));
+            }
+
+            return b;
+        };
+
+        gemv_ms[d] = best(4, CU_AUTO);
+        gemv8_ms[d] = best(8, CU_GEMV);
+
+        CK(cudaEventDestroy(e0));
+        CK(cudaEventDestroy(e1));
+        for (uint8_t* p : w)
+            CK(cudaFree(p));
+        for (void* p : { (void*)x, (void*)c, (void*)a.q, (void*)a.s, (void*)a.m })
+            CK(cudaFree(p));
+    }
+}
+
+int main(int argc, char** argv) {
+    heap::Scope heap_scope(heap::Runtime);
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 3 && string(argv[1]) == "--mode" && string(argv[2]) == "models") {   // the front end's model list
+        printf("%s\n", models_json().c_str());
+        return 0;
+    }
+
+    for (int i = 0; i < 65536; i++)
+        fb::g_f16[i] = fbm::f16_soft((uint16_t)i);
+    cpug::g_reg.init();
+    if (fb::detect_cpu().feats & fb::F_AVX2)
+        g_glue = glue_avx2();
+
+    // ---- the command line: the mode's own options, and the settings (the file, then --<setting> <value>)
+    string mode = "serve";
+    string golden;       // test, bench: the golden cases
+    string trace_path;   // --trace
+    string image;        // vision: an image (int32 w, h, then RGB bytes)
+    bool incr = false;   // test: prefill, then a decode step per golden token
+    int batch = 1;       // test: cases at once
+    KbenchArgs ka;
+    int streams = 8;          // bench: sequences
+    int bench_tokens = 128;   // bench: tokens generated each
+    int prompt_len = 0;       // bench: prompts of golden tokens this long (0: the golden prompts)
+    string prompts_path;      // bench: prompts, a line of token ids each
+    string late_path;         // bench: a prompt that arrives during the measured pass
+    double late_at = 10;      // bench: its arrival, seconds into the measured pass
+    auto list = [](const string& v) {
+        vector<int> r;
+        std::stringstream ss(v);
+        for (string x; std::getline(ss, x, ',');)
+            r.push_back(atoi(x.c_str()));
+        return r;
+    };
+
+    Config cfg;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        const string a = argv[i];
+        if (a == "--config")
+            cfg.path = argv[i + 1];
+    }
+
+    if (cfg.path.empty()) {   // next to rt/: <repository>/flashbang.yaml
+        string e = exe_path();
+        for (int k = 0; k < 2; k++) {
+            const size_t q = e.find_last_of("/\\");
+            e = q == string::npos ? "." : e.substr(0, q);
+        }
+
+        cfg.path = e + "/flashbang.yaml";
+    }
+
+    const bool had_file = std::ifstream(cfg.path).good();
+    cfg.load();
+    for (int i = 1; i + 1 < argc; i += 2) {
+        string a = argv[i], v = argv[i + 1];
+        if (a.rfind("--", 0) == 0 && cfg.find(a.substr(2)))
+            cfg.set(a.substr(2), v, "cli");
+        else if (a == "--mode")
+            mode = v;
+        else if (a == "--golden")
+            golden = v;
+        else if (a == "--incr")
+            incr = v == "1";
+        else if (a == "--batch")
+            batch = atoi(v.c_str());
+        else if (a == "--trace")
+            trace_path = v;
+        else if (a == "--image")
+            image = v;
+        else if (a == "--op")
+            ka.ops = v;
+        else if (a == "--T")
+            ka.T = list(v);
+        else if (a == "--reps")
+            ka.reps = atoi(v.c_str());
+        else if (a == "--pos")
+            ka.pos = atoi(v.c_str());
+        else if (a == "--json")
+            ka.json = v;
+        else if (a == "--graph")
+            ka.graph = atoi(v.c_str());
+        else if (a == "--streams")
+            streams = atoi(v.c_str());
+        else if (a == "--gen")
+            bench_tokens = atoi(v.c_str());
+        else if (a == "--prompt-len")
+            prompt_len = atoi(v.c_str());
+        else if (a == "--prompts")
+            prompts_path = v;
+        else if (a == "--late")
+            late_path = v;
+        else if (a == "--late-at")
+            late_at = atof(v.c_str());
+        else if (a != "--config")
+            fprintf(stderr, "unknown option %s\n", a.c_str());
+    }
+
+    if (golden.empty() && (mode == "test" || (mode == "bench" && prompts_path.empty()))) {
+        fprintf(stderr, "--mode %s needs --golden <file> (bench: or --prompts <file>)\n", mode.c_str());
+        return 1;
+    }
+
+    // the model's section of the file, by its package's name, <stem>-<quant>.flashbang.zip (identify() checks the model
+    // once it is open)
+    const string package = cfg.s("model").substr(cfg.s("model").find_last_of("/\\") + 1);
+    for (const ModelInfo* m : kModels)
+        if (package.rfind(string(m->stem) + "-", 0) == 0 && package.ends_with(".flashbang.zip"))
+            cfg.use_model(m->id);
+    if (!had_file)
+        cfg.save();
+    string own;   // the section's settings in force
+    for (auto& [k, v] : cfg.per[cfg.model])
+        if (cfg.find(k)->src == "model")
+            own += (own.empty() ? "" : ", ") + k + " " + v;
+    printf("settings: %s%s%s\n", cfg.path.c_str(), had_file ? "" : " (written with the defaults)",
+           own.empty() ? "" : ("; " + cfg.model + ": " + own).c_str());
+
+    context_tokens = cfg.i("context");
+    yarn_factor = strtof(cfg.s("yarn_factor").c_str(), nullptr);
+    yarn_original = cfg.i("yarn_original");
+    if (context_tokens < 1 || context_tokens > KP * KPS || !std::isfinite(yarn_factor) || yarn_factor < 1 || yarn_original < 1) {
+        fprintf(stderr, "invalid context or YaRN settings\n");
+        return 1;
+    }
+
+    printf("context: %d tokens, YaRN factor %.3g (native %d)\n", context_tokens, yarn_factor, yarn_original);
+
+    int waves = cfg.i("waves");
+    int workers = cfg.i("workers");
+    int slots = cfg.i("slots");
+    int graph_max = cfg.i("graphs");
+    int prefill_budget = cfg.i("prefill_budget");
+    int prefill_workers = cfg.i("prefill_workers"), pool_cap = 0;   // the CPU workers for prompt work, and those in force
+    int gpus = cfg.i("gpus");
+
+    // head_gpu: CUDA's devices reordered before CUDA starts, that GPU last (gperm[d]: device d's GPU number)
+    vector<int> gperm;
+    if (const int hg = cfg.i("head_gpu"); hg >= 0 && hg < gpus - 1) {
+        vector<string> ids;
+        const char* vis = getenv("CUDA_VISIBLE_DEVICES");
+        std::stringstream ss(vis ? vis : "");
+        for (string x; std::getline(ss, x, ',');)
+            ids.push_back(x);
+        if (ids.empty())
+            for (int i = 0; i < gpus; i++)
+                ids.push_back(to_string(i));
+        const int n = std::min(gpus, (int)ids.size());
+        if (hg < n) {
+            for (int i = 0; i < n; i++)
+                if (i != hg)
+                    gperm.push_back(i);
+            gperm.push_back(hg);
+            string order;
+            for (int i = 0; i < (int)ids.size(); i++)
+                order += (i ? "," : "") + ids[i < n ? gperm[i] : i];
+#ifdef _WIN32
+            _putenv_s("CUDA_VISIBLE_DEVICES", order.c_str());
+#else
+            setenv("CUDA_VISIBLE_DEVICES", order.c_str(), 1);
+#endif
+            printf("head_gpu %d: CUDA_VISIBLE_DEVICES=%s, GPU%d's stage last\n", hg, order.c_str(), hg);
+        }
+    }
+    auto by_gpu = [&](vector<int> v) {   // a per-GPU list (by GPU number) in device order
+        if (gperm.empty() || v.empty())
+            return v;
+        vector<int> r;
+        for (int g : gperm)
+            r.push_back(v[std::min(g, (int)v.size() - 1)]);
+        return r;
+    };
+
+    // ---- CPU workers: pinned modes use the last hyperthread of each selected core
+    CpuList wcpus = cfg.s("worker_affinity") == "core" ? core_cpus() : CpuList{};
+    const int cores = wcpus.empty() ? std::max(1, (int)thread::hardware_concurrency()) : (int)wcpus.size();
+    if (workers <= 0)
+        workers = workers < 0 ? std::max(1, cores / 2) : cores;
+    if (!wcpus.empty() && workers < (int)wcpus.size()) {
+        CpuList selected;
+        for (int i = 0; i < workers; i++)
+            selected.push_back(wcpus[i * wcpus.size() / workers]);
+        wcpus = std::move(selected);
+    }
+
+    if (!wcpus.empty()) {   // the other engine threads on the CPUs the workers leave (without SMT only CPU 0: then anywhere)
+        auto f = free_cpus(wcpus);
+        if (f.size() >= 4)
+            g_free_cpus = f;
+    }
+
+    // CPU domains (cpu_domains): those workers grouped by NUMA node or L3 cache; each layer's CPU experts are dealt over
+    // them by expert number. Not pinned: one domain
+    vector<CpuList> dcpus;   // per domain: its workers' CPUs
+    for (auto& dm : wcpus.empty() ? vector<CpuList>{} : cpu_domains(cfg.s("cpu_domains"))) {
+        CpuList v;
+        for (auto c : wcpus)
+            if (std::find(dm.begin(), dm.end(), c) != dm.end())
+                v.push_back(c);
+        if (!v.empty())
+            dcpus.push_back(v);
+    }
+
+    if (dcpus.empty())
+        dcpus.push_back(wcpus);
+    vector<int> dworkers;
+    size_t assigned = 0;
+    int previous = 0;
+    for (auto& v : dcpus) {
+        assigned += v.size();
+        const int end = wcpus.empty() ? workers : (int)(workers * assigned / wcpus.size());
+        dworkers.push_back(end - previous);
+        previous = end;
+    }
+
+    // ---- memory and formats
+    string manifest = cfg.s("model"), stats = cfg.s("stats");
+    const bool direct = cfg.b("direct_io");
+    vector<int> reserve_mib, expert_mib, vram_limit;   // per GPU (the last value for the rest)
+    auto mem_settings = [&] {
+        reserve_mib = by_gpu(cfg.list("reserve_mib"));
+        expert_mib = by_gpu(cfg.list("expert_mib"));
+        vram_limit = by_gpu(cfg.list("vram_limit_mib"));
+        if (reserve_mib.empty())
+            reserve_mib = { 0 };
+    };
+
+    mem_settings();
+    int kvt = cfg.choice("kv_format");   // the choices are in KV_* order
+    int sfmt = cfg.choice("state_format");
+
+    int ndev = 0;
+    CK(cudaGetDeviceCount(&ndev));
+    ndev = std::min(ndev, gpus);
+    if (ndev == 0) {
+        fprintf(stderr, "no CUDA device\n");
+        return 1;
+    }
+
+    if (mode == "kbench") {   // fast startup: a small expert cache, one wave, two slots (for this run only)
+        if (expert_mib.empty())
+            expert_mib = { 2048 };
+        waves = 1;
+        if (slots <= 0)
+            slots = 2;
+    }
+
+    if (waves <= 0)
+        waves = 2 * ndev;   // two per pipeline stage (one GPU: more waves only cost experts)
+
+    // ---- the model: a dense one (llama.cpp's qwen35, rt/dense.h) or QFN 3.8 (rt/qfn.h, experts and all)
+    TensorCache tc;
+#ifndef _WIN32
+    {   // a file per tensor, kept open
+        rlimit r;
+        getrlimit(RLIMIT_NOFILE, &r);
+        r.rlim_cur = r.rlim_max;
+        setrlimit(RLIMIT_NOFILE, &r);
+    }
+#endif
+    if (!tc.model.load(manifest, false, direct)) {
+        fprintf(stderr, "cannot open %s\n", manifest.c_str());
+        return 1;
+    }
+
+    if (mode == "histograms") {   // every tensor's distribution, a JSON line each (tool/histograms.py draws them)
+        vector<const fbr::Tensor*> ts;
+        for (auto& [name, t] : tc.model.t)
+            ts.push_back(&t);
+        std::sort(ts.begin(), ts.end(), [](auto a, auto b) { return a->size > b->size; });   // the biggest first
+        std::atomic<size_t> next = 0;
+        mutex mu;
+        vector<thread> pool;
+        for (int i = 0; i < cores; i++)
+            pool.emplace_back([&] {
+                for (size_t k; (k = next++) < ts.size();) {
+                    const string line = inspect::sample(tc.model, ts[k]->name) + "\n";
+                    lock_guard lock(mu);
+                    fwrite(line.data(), 1, line.size(), stdout);
+                }
+            });
+        for (auto& p : pool)
+            p.join();
+        return 0;
+    }
+
+    tc.model.load_host("token_embd.weight");   // the CPU embeds: the whole table in host memory
+
+    const ModelInfo* info = identify(tc.model);
+    if (!info) {
+        fprintf(stderr, "%s: not a supported model (model/models.h)\n", manifest.c_str());
+        return 1;
+    }
+
+    if (cfg.model != info->id)
+        printf("settings: %s is not named as %s's packages (%s-<quant>.flashbang.zip), so its section of the file does not apply%s\n",
+               package.c_str(), info->id, info->stem, cfg.model.empty() ? "" : (" (" + cfg.model + "'s does)").c_str());
+    const bool dense = info->arch == Arch::DENSE;
+    if (dense)
+        dn::shape(info->shape);
+    printf("model: %s, %d layers of %d\n", info->name, info->shape.layers, info->shape.width);
+    if (dense && mode == "kbench") {
+        fprintf(stderr, "%s: QFN only\n", mode.c_str());
+        return 1;
+    }
+
+    if (dense && cfg.i("waves") <= 0)
+        waves = ndev;   // one per GPU: bigger batches per weight read (no CPU experts to hide)
+
+    // the MTP draft layer: its tensors join the model's (on the last GPU, beside the head)
+    bool has_mtp = false;
+    vector<int> dvoc;   // its draft head's token subset
+    if (cfg.b("mtp") && mode != "kbench") {
+        if (dense) {   // the model's own nextn layer
+            const string nx = "blk." + to_string(dn::NL);
+            has_mtp = tc.model.find(nx + ".nextn.eh_proj.weight") != nullptr;
+            printf("MTP: %s\n", has_mtp ? ("the model's nextn layer (" + nx + ")").c_str() : "no nextn layer, drafts off");
+        } else {
+            const string mp = fbr::model_part(manifest, "mtp");
+            has_mtp = tc.model.load(mp, false, direct);
+            printf("MTP: %s\n", has_mtp ? mp.c_str() : ("no manifest at " + mp + ", drafts off").c_str());
+        }
+
+        if (has_mtp) {
+            vector<uint8_t> vocab;
+            tc.model.asset("draft_vocab.bin", vocab);
+            const string vp = tc.model.root + (tc.model.zip ? "#" : "/") + "draft_vocab.bin";
+            if (!vocab.empty() && vocab.size() % 4 == 0) {
+                dvoc.resize(vocab.size() / 4);
+                memcpy(dvoc.data(), vocab.data(), vocab.size());
+                while (dvoc.size() % 256)   // whole MMA tiles (and an even row stride for its stores)
+                    dvoc.push_back(dvoc.back());
+                printf("MTP draft head: %zu tokens from %s\n", dvoc.size(), vp.c_str());
+            }
+        }
+    }
+
+    // The vision encoder in the archive (or beside a loose manifest); its projection must match the model's width.
+    vis::Encoder venc;
+    size_t vis_bytes = 0;   // its weights and workspace (0: no vision)
+    if ((mode == "serve" || mode == "vision") && cfg.b("vision")) {
+        const string vp = fbr::model_part(manifest, "vision");
+        auto sms = [](int d) {
+            int v = 0;
+            cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d);
+            return v;
+        };
+
+        venc.dev = cfg.i("vision_gpu");
+        for (int d = 0; d < (int)gperm.size(); d++)
+            if (gperm[d] == cfg.i("vision_gpu"))
+                venc.dev = d;
+        if (venc.dev < 0 || venc.dev >= ndev) {   // the GPU with the most SMs
+            venc.dev = 0;
+            for (int d = 1; d < ndev; d++)
+                if (sms(d) > sms(venc.dev))
+                    venc.dev = d;
+        }
+
+        venc.max_tok = std::max(8, cfg.i("vision_max_tokens"));
+        if (venc.load(vp, direct))
+            vis_bytes = venc.bytes();
+        if (vis_bytes && venc.nout != (dense ? dn::D : qfn::D)) {
+            printf("vision: %s projects to %d, the model is %d wide\n", vp.c_str(), venc.nout, dense ? dn::D : qfn::D);
+            vis_bytes = 0;
+        }
+
+        printf("vision: %s\n", vis_bytes ? (vp + ", up to " + to_string(venc.max_tok) + " tokens an image, " + to_string(vis_bytes >> 20) +
+                                            " MiB on GPU" + to_string(venc.dev))
+                                               .c_str()
+                                         : ("no manifest at " + vp + ", images off").c_str());
+    }
+
+    if (mode == "vision") {   // an image's embeddings, into <image>.f32 (to check the encoder against a reference)
+        if (!vis_bytes)
+            return 1;
+
+        vis::Task t;
+        std::ifstream f(image, std::ios::binary);
+        f.read((char*)&t.w, 4).read((char*)&t.h, 4);
+        t.rgb.resize((size_t)t.w * t.h * 3);
+        f.read((char*)t.rgb.data(), t.rgb.size());
+        Spaces sp;
+        venc.place(sp.add("vision", venc.dev, vis_bytes));
+        cudaStream_t st;
+        CK(cudaStreamCreate(&st));
+        for (int r = 0; r < 3; r++) {
+            const uint64_t t0 = now_ns();
+            venc.encode(t, st);
+            printf("%d x %d: %zu tokens in %.1f ms\n", t.w, t.h, t.emb.size() / venc.nout, (now_ns() - t0) / 1e6);
+        }
+
+        std::ofstream(image + ".f32", std::ios::binary).write((const char*)t.emb.data(), t.emb.size() * 4);
+        CK(cudaStreamDestroy(st));
+        return 0;
+    }
+
+    int n2 = 0;   // slots with a second state buffer: the ones that may draft (set once the slot count is known)
+    int mtp_auto_n = 8;   // mtp_streams 0 (auto): 8, a dense model's from a GEMV benchmark below
+    auto mtp_streams = [&] { return cfg.i("mtp_streams") > 0 ? cfg.i("mtp_streams") : mtp_auto_n; };
+    auto set_n2 = [&] { n2 = has_mtp ? std::min(slots, mtp_streams()) : 0; };
+
+    // At least one full context, including when sizing the slots and expert cache.
+    auto pages_per = [&](int ns) { return std::max(cfg.i("kv_pages") > 0 ? cfg.i("kv_pages") : 12 * ns, (context_tokens + KP - 1) / KP); };
+    auto pages_for = [&](int ns) { return pages_per(ns); };
+
+    // ---- layer split and expert residency: the free VRAM of each GPU, less its reserve, dense weights and stage
+    // buffers, holds experts. Default split: layers in proportion to each GPU's speed on a decode-sized GEMV over real
+    // weights.
+    ExpertCache xc;
+    xc.full = cfg.b("expert_preload_all");
+    xc.upload = cfg.s("expert_policy") == "upload" || cfg.s("expert_policy") == "hybrid";
+    xc.hybrid = cfg.s("expert_policy") == "hybrid";
+    xc.keep_host = xc.upload && cfg.b("expert_host_copies");
+    xc.min_rows = std::max(1, cfg.i("expert_upload_rows"));
+    xc.min_prefill = std::max(1, cfg.i("expert_upload_min"));
+    xc.prefill_rows = std::max(0, cfg.i("expert_prefill_rows"));
+    vector<size_t> cap(ndev, 0);           // per GPU: its expert cache
+    vector<size_t> freeb(ndev);            // per GPU: its free VRAM
+    vector<size_t> dl(qfn::NL + 1, 0);     // QFN: dense bytes per layer, [NL]: the head
+    function<vector<size_t>()> caps;       // QFN: each GPU's expert cache under the current settings
+    function<vector<int>()> gpu_of;        // QFN: each layer's GPU
+    function<void()> grow_slots = [] {};   // QFN, auto slots: more when every expert fits
+    auto per_gpu = [&](const vector<int>& v, int d, int none) { return d < (int)v.size() ? v[d] : v.empty() ? none : v.back(); };
+
+    // sequence state (about 60 MB a slot over all layers with a bf16 GDN state, and 12 KV pages of 3 MB in f16) in
+    // about 1/8 of the smallest GPU's free VRAM (or its limit), at most 32: 8 a wave at 4 waves, one GEMV pass (16 slots
+    // made 4-token steps; 32 measured 22% more tokens/s under load, 48 less: two passes, fewer resident experts)
+    auto auto_slots = [&] {
+        const size_t per = (size_t)qfn::NGDN * (3 * qfn::QKV * 4 + (size_t)qfn::GV * qfn::GD * qfn::GD * (sfmt ? 2 : 4)) / ndev +
+                           (size_t)qfn::NATT * 12 * KP * qfn::AKV * qfn::AD * 2 * kv_bytes(kvt) / ndev;
+        size_t f = SIZE_MAX;
+        for (int d = 0; d < ndev; d++) {
+            const int lim = per_gpu(vram_limit, d, 0);
+            f = std::min(f, lim > 0 ? std::min(freeb[d], (size_t)lim << 20) : freeb[d]);
+        }
+
+        return (int)std::clamp<size_t>(f / 8 / per, 2, 32);
+    };
+
+    // layer ranges, GPU d: bnd[d] to bnd[d + 1] - 1. From the split setting (each GPU's first layer after GPU0's), else
+    // in proportion to the GPUs' speed, the head counting as hl layers on the last
+    vector<double> gemv_ms(ndev, 1.0), gemv8_ms(ndev, 1.0);   // per GPU: the startup GEMV benchmark
+    const vector<int> sp = cfg.list("split");
+    const bool auto_split = (int)sp.size() != ndev - 1 || std::any_of(sp.begin(), sp.end(), [](int v) { return v <= 0; });
+    vector<int> bnd;
+    auto set_bounds = [&](int nl, double hl) {
+        bnd.assign(1, 0);
+        if (!auto_split) {
+            bnd.insert(bnd.end(), sp.begin(), sp.end());
+        } else {
+            double tot = 0, acc = 0;
+            for (double t : gemv_ms)
+                tot += 1 / t;
+            for (int d = 0; d + 1 < ndev; d++) {
+                acc += 1 / gemv_ms[d] / tot;
+                bnd.push_back(std::clamp((int)std::lround((nl + hl) * acc), bnd.back() + 2, nl - 2 * (ndev - 1 - d)));
+            }
+        }
+
+        bnd.push_back(nl);
+    };
+
+    auto stage_of = [&](int l) {   // the GPU of layer l
+        int d = 0;
+        while (d + 1 < ndev && l >= bnd[d + 1])
+            d++;
+        return d;
+    };
+
+    auto ranges = [&] {   // "0-27 on GPU0, 28-47 on GPU1"
+        string r;
+        for (int d = 0; d < ndev; d++)
+            r += (d ? ", " : "") + to_string(bnd[d]) + "-" + to_string(bnd[d + 1] - 1) + " on GPU" + to_string(d);
+        return r;
+    };
+
+    auto gemv_str = [&] {   // "GPU0 27.9 us, GPU1 36.7 us"
+        string r;
+        char b[64];
+        for (int d = 0; d < ndev; d++) {
+            snprintf(b, sizeof b, "%sGPU%d %.1f us", d ? ", " : "", d, gemv_ms[d] * 1e3);
+            r += b;
+        }
+
+        return r;
+    };
+
+    const bool mtp_auto = dense && cfg.i("mtp_streams") <= 0;
+    if ((ndev > 1 && auto_split) || mtp_auto)
+        bench_gemv(tc, ndev, gemv_ms, gemv8_ms);
+    if (mtp_auto) {
+        // a dense model's drafts pay at every load unless a GPU's 8-row GEMV is compute bound (a power-capped GPU: there
+        // drafts pay only up to about 6 streams)
+        double r = 0;
+        for (int d = 0; d < ndev; d++)
+            r = std::max(r, gemv8_ms[d] / gemv_ms[d]);
+        mtp_auto_n = r > 1.15 ? 6 : 64;
+        printf("8-row / 4-row GEMV: %.2f at most, drafts up to %d streams\n", r, mtp_auto_n);
+    }
+
+    if (dense) {
+        for (int d = 0; d < ndev; d++) {
+            size_t tot;
+            CK(cudaSetDevice(d));
+            CK(cudaFree(0));
+            CK(cudaMemGetInfo(&freeb[d], &tot));
+        }
+
+        auto layer_of = [](const string& n) { return n.rfind("blk.", 0) == 0 ? atoi(n.c_str() + 4) : -1; };
+
+        // the head counts as its bytes in layers; with drafts at every load the MTP layer and the draft head too
+        double hl = 0;
+        if (ndev > 1 && auto_split) {
+            size_t lb = 0;
+            for (auto& [name, t] : tc.model.t)
+                if (TensorCache::dense(name) && layer_of(name) >= 0 && layer_of(name) < dn::NL)
+                    lb += t.size;
+            const double hb = (double)tc.model.get("output.weight").size;
+            double xb = hb;
+            if (has_mtp && mtp_streams() >= 64) {   // drafting at every load: the last GPU also runs the MTP layer
+                for (auto& [name, t] : tc.model.t)
+                    if (layer_of(name) == dn::NL)
+                        xb += t.size;
+                xb += hb * (dvoc.empty() ? dn::NV : (int)dvoc.size()) / dn::NV;
+            }
+
+            hl = xb * dn::NL / lb;
+            printf("decode GEMV (attn_qkv of 12 layers, 4 rows): %s; the head as %.1f layers\n", gemv_str().c_str(), hl);
+        }
+
+        set_bounds(dn::NL, hl);
+
+        // auto slots: what fits on each GPU beside its weights, its waves' workspaces, the drafting slots' second state
+        // and 1 GB
+        if (slots <= 0) {
+            slots = 64;
+            for (int d = 0; d < ndev; d++) {
+                const int a = bnd[d], b = bnd[d + 1];
+                auto sb = [&](int ns, int n2_) {   // the state of ns slots, n2_ of them drafting
+                    dn::Model m(tc, nullptr, nullptr, a, b, ns);
+                    m.npage = pages_per(ns);
+                    m.kvt = kvt;
+                    m.sfmt = sfmt;
+                    m.n2 = n2_;
+                    m.has_mtp = has_mtp && d == ndev - 1;
+                    m.dvoc = dvoc;
+                    return m.state_bytes();
+                };
+
+                dn::Model wm(tc, nullptr, nullptr, a, b, 1);
+                wm.has_mtp = has_mtp && d == ndev - 1;
+                size_t wts = 0;
+                for (auto& [name, t] : tc.model.t) {
+                    const int l = layer_of(name);
+                    if (TensorCache::dense(name) && (l >= 0 ? stage_of(l) : ndev - 1) == d)
+                        wts += t.size;
+                }
+
+                const int lim = per_gpu(vram_limit, d, 0);
+                const size_t f = lim > 0 ? std::min(freeb[d], (size_t)lim << 20) : freeb[d];
+                const size_t fixed = wts + waves * wm.vram_bytes() + ((size_t)per_gpu(reserve_mib, d, 0) << 20) + (1ull << 30) +
+                                     (d == venc.dev ? vis_bytes : 0);
+                while (slots > 2 && fixed + sb(slots, has_mtp ? std::min(slots, mtp_streams()) : 0) > f)
+                    slots--;
+            }
+
+            slots = std::max(slots, 2);
+        }
+
+        set_n2();
+        printf("layers %s; %d slots\n", ranges().c_str(), slots);
+    }
+
+    if (!dense) {
+        xc.init(tc.model);
+        {   // the n-gram rows: the whole table when the cache holds it and it is preloaded, else an LRU of rows
+            const fbr::Tensor& tab = tc.model.get("per_layer_token_embd.weight");
+            const size_t ncap = (size_t)std::max(0, cfg.i("ngram_dram_mib")) << 20;
+            if (cfg.s("preload") != "off" && ncap >= tab.size)
+                tc.ngram.init_flat(tab.nb1(), tab.size);
+            else
+                tc.ngram.init(tab.nb1(), ncap);
+        }
+
+        if (stats.empty())
+            stats = manifest.substr(0, manifest.find_last_of("/\\") + 1) + "expert-stats.bin";
+        xc.load(stats);
+        for (int d = 0; d < ndev; d++) {
+            size_t tot;
+            CK(cudaSetDevice(d));
+            CK(cudaFree(0));
+            CK(cudaMemGetInfo(&freeb[d], &tot));
+        }
+
+        const bool more_slots = slots <= 0;
+        if (slots <= 0)
+            slots = auto_slots();
+        set_n2();
+        for (auto& [name, t] : tc.model.t)
+            if (TensorCache::dense(name))
+                dl[name.rfind("blk.", 0) == 0 ? atoi(name.c_str() + 4) : qfn::NL] += (t.size + 255) / 256 * 256 + 64;
+
+        // the expert cache per GPU: what is free less the reserve, the dense weights, workspaces and state; within the
+        // GPU's VRAM limit and expert cap
+        caps = [&] {
+            vector<size_t> c(ndev);
+            for (int d = 0; d < ndev; d++) {
+                const int a = bnd[d], b = bnd[d + 1];
+                qfn::Model qm(tc, nullptr, nullptr, &xc, a, b, slots);
+                qm.npage = pages_for(slots);
+                qm.kvt = kvt;
+                qm.sfmt = sfmt;
+                qm.n2 = n2;
+                qm.has_mtp = has_mtp && b == qfn::NL;
+                qm.dvoc = dvoc;
+                size_t used = waves * qm.vram_bytes() + qm.state_bytes() + (d == ndev - 1 ? dl[qfn::NL] : 0) + (size_t)qfn::NL * 4096 +
+                              (d == venc.dev ? vis_bytes : 0);
+                for (int l = a; l < b; l++)
+                    used += dl[l];
+                const size_t rsv = (size_t)per_gpu(reserve_mib, d, 0) << 20;
+                c[d] = freeb[d] > used + rsv ? freeb[d] - used - rsv : 0;
+                const int lim = per_gpu(expert_mib, d, 0), vl = per_gpu(vram_limit, d, 0);
+                if (lim > 0)
+                    c[d] = std::min(c[d], (size_t)lim << 20);
+                if (vl > 0)
+                    c[d] = std::min(c[d], ((size_t)vl << 20) > used ? ((size_t)vl << 20) - used : 0);
+            }
+
+            return c;
+        };
+
+        gpu_of = [&] {
+            vector<int> g(qfn::NL);
+            for (int l = 0; l < qfn::NL; l++)
+                g[l] = stage_of(l);
+            return g;
+        };
+
+        // layers in proportion to speed: the stages take turns per wave, the slowest one sets the pace. The head counts as
+        // its bytes in layers: a layer's dense weights and the experts a heavy-load wave (16 rows) touches
+        double hl = 0;
+        if (ndev > 1 && auto_split) {
+            double lb = 0;
+            for (int l = 0; l < qfn::NL; l++)
+                lb += dl[l] + qfn::NE * (1 - std::pow(1 - (double)qfn::TOPK / qfn::NE, 16)) * xc.L[l].bytes;
+            hl = (double)tc.model.get("output.weight").size * qfn::NL / lb;
+            printf("decode GEMV (attn_qkv of 12 layers, 4 rows): %s; the head as %.1f layers\n", gemv_str().c_str(), hl);
+        }
+
+        set_bounds(qfn::NL, hl);
+
+        // every expert of GPU d's layers, and 1 GB
+        auto need = [&xc, &bnd](int d) {
+            size_t n = (size_t)qfn::NL * 4096 + (1ull << 30);
+            for (int l = bnd[d]; l < bnd[d + 1]; l++)
+                n += (size_t)qfn::NE * xc.L[l].bytes;
+            return n;
+        };
+
+        if (cfg.i("waves") <= 0 && waves == 2 * ndev && ndev > 1) {
+            // every expert fits beside two waves per GPU: one wave per GPU (no CPU legs to hide, bigger batches)
+            const vector<size_t> c = caps();
+            bool all = true;
+            for (int d = 0; d < ndev; d++)
+                all &= c[d] >= need(d);
+            if (all)
+                waves = ndev;
+        }
+
+        grow_slots = [&, need] {
+            // every expert fits with room to spare (4 x 24 GB): more slots in what is left (and 1 GB), up to 64
+            const vector<size_t> c0 = caps();
+            slots++;
+            const vector<size_t> c1 = caps();
+            slots--;
+            int add = 64 - slots;
+            for (int d = 0; d < ndev; d++)
+                add = std::min(add, c0[d] > need(d) ? (int)((c0[d] - need(d)) / std::max<size_t>(c0[d] - c1[d], 1)) : 0);
+            slots += add;
+            set_n2();
+        };
+
+        if (more_slots)
+            grow_slots();
+
+        // the residency: the hottest experts that fit
+        cap = caps();
+        xc.fill(gpu_of(), cap, true);
+        for (int l = 0; l < qfn::NL; l++)
+            xc.L[l].gpu = stage_of(l);
+        const uint64_t tot = xc.total();
+        uint64_t hit = 0;
+        for (int l = 0; l < qfn::NL; l++)
+            for (int e : xc.L[l].ex)
+                if (e >= 0)
+                    hit += xc.cnt[l * qfn::NE + e];
+        printf("layers %s; %d waves, %d slots, %d of %d experts resident, %.1f%% of %llu counted routings (%s)\n", ranges().c_str(), waves,
+               slots, xc.resident(), qfn::NL * qfn::NE, tot ? 100.0 * hit / tot : 0.0, (unsigned long long)tot, stats.c_str());
+    }
+
+    tc.assign(bnd);
+
+    // ---- memory spaces
+    Spaces spaces;
+    vector<GraphMemory> graph_memory(ndev);
+    vector<Space*> vram, xs, ss;      // per GPU: weights and workspaces, experts, sequence state
+    auto state_bytes = [&](int d) {   // GPU d's sequence state
+        if (dense) {
+            dn::Model dm(tc, nullptr, nullptr, bnd[d], bnd[d + 1], slots);
+            dm.npage = pages_for(slots);
+            dm.kvt = kvt;
+            dm.sfmt = sfmt;
+            dm.n2 = n2;
+            dm.has_mtp = has_mtp && d == ndev - 1;
+            dm.dvoc = dvoc;
+            return dm.state_bytes();
+        }
+
+        qfn::Model qm(tc, nullptr, nullptr, &xc, bnd[d], bnd[d + 1], slots);
+        qm.npage = pages_for(slots);
+        qm.kvt = kvt;
+        qm.sfmt = sfmt;
+        qm.n2 = n2;
+        qm.has_mtp = has_mtp && d == ndev - 1;
+        qm.dvoc = dvoc;
+        return qm.state_bytes();
+    };
+
+    for (int d = 0; d < ndev; d++) {
+        const int a = bnd[d], b = bnd[d + 1];
+        qfn::Model qm(tc, nullptr, nullptr, &xc, a, b, slots);   // their workspaces' sizes
+        qm.has_mtp = has_mtp && b == qfn::NL;
+        qm.dvoc = dvoc;
+        dn::Model dm(tc, nullptr, nullptr, a, b, slots);
+        dm.has_mtp = has_mtp && d == ndev - 1;
+        const size_t weights = tc.dense_bytes[d] + tc.ents.size() * 64;
+        const size_t work = waves * (dense ? dm.vram_bytes() : qm.vram_bytes());
+        vram.push_back(spaces.add("GPU" + to_string(d) + " VRAM", d, weights + work));
+        ss.push_back(spaces.add("GPU" + to_string(d) + " state", d, state_bytes(d)));
+        if (!dense)
+            xs.push_back(spaces.add("GPU" + to_string(d) + " experts", d, xc.bytes_on(d) + (size_t)qfn::NL * 4096));
+        graph_memory[d].space = spaces.add("GPU" + to_string(d) + " graphs/driver", d, 0);
+    }
+
+    if (vis_bytes)
+        venc.place(spaces.add("GPU" + to_string(venc.dev) + " vision", venc.dev, vis_bytes));
+    CK(cudaSetDevice(0));
+    const size_t stage_pinned = dense ? waves * ((ndev - 1) * dn::Model::pinned_bytes(false) + dn::Model::pinned_bytes(true))
+                                      : waves * ((ndev - 1) * qfn::Model::pinned_bytes(false) + qfn::Model::pinned_bytes(true));
+    Space* pinned = spaces.add("pinned host", -1, stage_pinned);
+    Space* loading = spaces.add("model load staging", -1, ndev * TensorCache::K * TensorCache::CH);
+    tc.place(vram);
+    if (!dense) {
+        xc.place(xs);
+        size_t mb = 0;
+        for (auto& y : xc.L)
+            mb = std::max(mb, (y.bytes + 4095) / 4096 * 4096);
+        const size_t pb = (size_t)ExpertCache::PB * 32;   // per GPU: 2 * PB pairs of int64
+        const size_t back = xc.full ? 0 : ExpertCache::BACK * mb;
+        Space* ps = spaces.add("expert promotion staging", -1, ExpertCache::RING * mb + back + ndev * (pb + 4096));
+        xc.ring = ps->alloc(ExpertCache::RING * mb, "promotion staging", 4096);
+        if (back)
+            xc.back = ps->alloc(back, "demotion staging", 4096);
+        for (int d = 0; d < ndev; d++)
+            xc.patch.push_back((int64_t*)ps->alloc(pb, "promotion slot-map patches", 4096));
+    }
+
+    vector<uint8_t*> ring;   // per GPU: the load staging ring
+    for (int d = 0; d < ndev; d++)
+        ring.push_back(loading->alloc(TensorCache::K * TensorCache::CH, "load staging ring", 4096));
+
+    // ---- telemetry and the lanes
+    Net net;
+    Pump pump(net);
+    pump.crow = g_tel.add_row("conductor", "host");
+    for (int w = 0; w < waves; w++) {
+        const int r = g_tel.add_row("wave " + to_string(w), "steps");
+        if (!w)
+            pump.wrow = r;
+    }
+
+    vector<unique_ptr<GpuLane>> gl;
+    for (int d = 0; d < ndev; d++)
+        gl.push_back(make_unique<GpuLane>(d, d, [](GpuLane&) { cu_init(); }));
+    if (!dense) {   // between the GPUs' rows and the CPU workers'
+        g_tel.xrow = g_tel.add_row("experts misses", "experts");
+        g_tel.add_row("experts promotions", "experts");
+    }
+    const int kv_row = g_tel.add_row("KV copies", "KV");   // the KV store's (rt/kvstore.h): its copies, then its files
+    g_tel.add_row("KV files", "KV");
+    vector<GpuLane*> gpu;
+    auto lanes = [&] {   // the GPU lanes' live settings
+        for (GpuLane* g : gpu) {
+            g->poll_max_us = cfg.i("poll_max_us");
+            g->poll_spin_us = cfg.i("poll_spin_us");
+        }
+    };
+
+    for (auto& g : gl)
+        gpu.push_back(g.get());
+    lanes();
+
+    // one pool of CPU workers: queue 0 shared (routing, sampling, dense-model glue), queue 1 + d CPU domain d's experts.
+    // A worker serves its domain's queue and the shared one, and helps the other domains when both are empty
+    CpuPool cpool;
+    for (size_t d = 0; d < dcpus.size(); d++) {
+        for (int k = 0; k < dworkers[d]; k++) {
+            cpool.serve.push_back({ 1 + (int)d, 0 });
+            cpool.steal.emplace_back();
+            for (size_t o = 0; o < dcpus.size(); o++)
+                if (o != d)
+                    cpool.steal.back().push_back(1 + (int)o);
+            if (!wcpus.empty())
+                cpool.pin.push_back(dcpus[d][k % dcpus[d].size()]);
+            cpool.wname.push_back("CPU w" + to_string(cpool.wname.size()) + (dcpus.size() > 1 ? " d" + to_string(d) : ""));
+        }
+    }
+
+    cpool.start(1 + (int)dcpus.size(), "CPU");
+    CpuLane cpu(ndev, "CPU", &cpool, 0, workers);
+    vector<unique_ptr<CpuLane>> dlanes;   // per CPU domain: its queue
+    for (size_t d = 0; d < dcpus.size(); d++)
+        dlanes.push_back(make_unique<CpuLane>(ndev + 2 + (int)d, "CPU d" + to_string(d), &cpool, 1 + (int)d, dworkers[d]));
+    if (!dense) {
+        vector<CpuLane*> v;
+        for (auto& l : dlanes)
+            v.push_back(l.get());
+        xc.domains(v, (size_t)std::max(0, cfg.i("expert_dram_mib")) << 20);
+    }
+
+    CpuLane io(ndev + 1, "IO", cfg.i("io_workers") > 0 ? cfg.i("io_workers") : workers);
+    xc.io = &io;
+    pump.pool = &cpool;
+    name_thread("conductor");
+    pump.xc = &xc;
+    pump.waves = waves;
+    pump.workers = workers;
+    pump.slots = slots;
+    if (!trace_path.empty())
+        pump.trace_open(trace_path);
+
+    // ---- the front end link: requests, cancels and settings in; hello, telemetry, settings and tokens out
+    mutex rq_mu;                                // guards the next five, written by the link's reader thread
+    deque<Request> rq;                          // requests waiting for a slot
+    vector<pair<uint64_t, uint32_t>> cancels;   // client and cancelled request id
+    vector<string> sets;                        // F_SET bodies from the front end
+    atomic<bool> heap_req{ false };
+    inspect::Worker inspector(tc.model);
+    const string tensor_info = inspect::catalog(tc.model);
+    string cfg_json = cfg.json();
+    net.on_msg = [&](uint16_t ty, string p) {
+        heap::Scope scope(heap::Requests);
+        if (ty == F_HEAP) {
+            heap_req = true;
+            g_inbox.wake();
+            return;
+        }
+
+        if (ty == F_TENSOR && !p.empty() && p.size() < 256) {
+            inspector.request(std::move(p));
+            return;
+        }
+
+        const uint32_t* u = (const uint32_t*)p.data();
+        lock_guard l(rq_mu);
+        if (ty == F_SUBMIT && p.size() >= 32) {
+            Request r;
+            r.client = net.client;
+            r.id = u[0];
+            r.max_new = u[1];
+            memcpy(&r.temp, &u[2], 4);
+            r.top_k = u[3];
+            memcpy(&r.top_p, &u[4], 4);
+            r.seed = u[5];
+            const uint32_t ns = u[6], nt = u[7];
+            if (p.size() < (8 + ns + nt) * 4)
+                return;
+
+            r.stop.assign(u + 8, u + 8 + ns);
+            r.tok.assign(u + 8 + ns, u + 8 + ns + nt);
+            size_t o = (8 + ns + nt) * 4;   // then its images: a count, per image p0 nx ny w h and the bytes (to 4)
+            const uint32_t ni = p.size() >= o + 4 ? *(const uint32_t*)(p.data() + o) : 0;
+            o += 4;
+            for (uint32_t i = 0; i < ni && p.size() >= o + 20; i++) {
+                const uint32_t* h = (const uint32_t*)(p.data() + o);
+                Request::Image im{ (int)h[0], (int)h[1], (int)h[2], (int)h[3], (int)h[4], {} };
+                const size_t nb = (size_t)im.w * im.h * 3;
+                o += 20;
+                if (p.size() < o + nb)
+                    break;
+
+                im.rgb.assign(p.data() + o, p.data() + o + nb);
+                im.hash = 1469598103934665603ull ^ ((uint64_t)im.w << 32 | (uint32_t)im.h);   // FNV-1a over 8-byte words
+                for (size_t i = 0; i < nb; i += 8) {
+                    uint64_t v = 0;
+                    memcpy(&v, im.rgb.data() + i, std::min<size_t>(8, nb - i));
+                    im.hash = (im.hash ^ v) * 1099511628211ull;
+                }
+                o += (nb + 3) / 4 * 4;
+                r.imgs.push_back(std::move(im));
+            }
+
+            const uint32_t nk = p.size() >= o + 4 ? *(const uint32_t*)(p.data() + o) : 0;   // then its cache points
+            for (uint32_t i = 0; i < nk && p.size() >= o + 8 + i * 4; i++)
+                r.keep.push_back(*(const int*)(p.data() + o + 4 + i * 4));
+            std::sort(r.keep.begin(), r.keep.end());
+            o += 4 + (size_t)nk * 4;
+            r.sampling = { r.temp, r.top_p, (int)r.top_k };
+            if (p.size() >= o + 4)
+                r.min_new = *(const int*)(p.data() + o);   // then its minimum of new tokens
+            o += 4;
+            if (p.size() >= o + 24) {
+                memcpy(&r.sampling.min_p, p.data() + o, 16);
+                memcpy(&r.sampling.repeat_last_n, p.data() + o + 16, 4);
+                const uint32_t nb = *(const uint32_t*)(p.data() + o + 20);
+                o += 24;
+                for (uint32_t i = 0; i < nb && p.size() >= o + 8; i++, o += 8) {
+                    int t;
+                    float b;
+                    memcpy(&t, p.data() + o, 4);
+                    memcpy(&b, p.data() + o + 4, 4);
+                    if (t >= 0 && t < qfn::NV && std::isfinite(b))
+                        r.bias.push_back({ t, b });
+                }
+            }
+
+            if (p.size() >= o + 16) {   // then a reasoning budget: its tokens, the token that ends reasoning, the close, the
+                const uint32_t* h = (const uint32_t*)(p.data() + o);   // tokens that end inside a character
+                if (p.size() >= o + 16 + ((size_t)h[2] + h[3]) * 4 && h[1] < (uint32_t)qfn::NV) {
+                    r.think = (int)h[0];
+                    r.think_end = (int)h[1];
+                    r.close.assign(h + 4, h + 4 + h[2]);
+                    r.partial.assign(h + 4 + h[2], h + 4 + h[2] + h[3]);
+                }
+            }
+
+            rq.push_back(std::move(r));
+        } else if (ty == F_CANCEL && p.size() >= 4) {
+            cancels.push_back({ net.client, u[0] });
+        } else if (ty == F_SET) {
+            sets.push_back(p);
+        }
+
+        g_inbox.wake();
+    };
+
+    net.on_disconnect = [] { g_inbox.wake(); };
+    string memory_info = ",\"memory\":{\"kind\":\"" + string(dense ? "dense" : "qfn") + "\",\"devices\":[";
+    for (int d = 0; d < ndev; d++) {
+        cudaDeviceProp prop;
+        char bus[32] = {};
+        CK(cudaGetDeviceProperties(&prop, d));
+        CK(cudaDeviceGetPCIBusId(bus, sizeof(bus), d));
+        memory_info += (d ? "," : "") + string("{\"name\":\"") + Config::esc(prop.name) + "\",\"gpu\":" +
+                       to_string(d < (int)gperm.size() ? gperm[d] : d) + ",\"pci\":\"" + bus +
+                       "\",\"total\":" + to_string(prop.totalGlobalMem) + ",\"available\":" + to_string(freeb[d]) + "}";
+    }
+
+    size_t expert_bytes = 0;
+    if (!dense)
+        for (int l = 0; l < qfn::NL; l++)
+            expert_bytes += xc.L[l].bytes * qfn::NE;
+    const auto* ng_table = tc.model.find("per_layer_token_embd.weight");
+    memory_info += "],\"expert_bytes\":" + to_string(expert_bytes) + ",\"ngram_bytes\":" + to_string(ng_table ? ng_table->size : 0) + "}";
+    fio::BlobLru* snapshot_cache = nullptr;
+    pump.graph_stats = [&] {
+        string r = "[";
+        for (int d = 0; d < ndev; d++)
+            r += (d ? "," : "") + string("{\"blocked\":") + (graph_memory[d].blocked ? "true" : "false") +
+                 ",\"direct\":" + to_string(graph_memory[d].bypassed) + "}";
+        return r + "]";
+    };
+    pump.cache_stats = [&] {
+        size_t ng_used, ng_cap, kv_used = 0, kv_cap = 0, ex_cap = 0;
+        {
+            lock_guard l(tc.ngram.mu);
+            ng_used = tc.ngram.flat_n ? tc.ngram.flat_n : tc.ngram.data.size();
+            ng_cap = tc.ngram.flat_n ? tc.ngram.flat_n : tc.ngram.nmax * tc.ngram.rb;
+        }
+
+        if (snapshot_cache) {
+            lock_guard l(snapshot_cache->mu);
+            kv_used = snapshot_cache->used;
+            kv_cap = snapshot_cache->cap;
+        }
+
+        for (auto& cache : xc.dram) {
+            lock_guard l(cache->mu);
+            ex_cap += cache->cap;
+        }
+
+        int host[qfn::NL] = {}, device[qfn::NL] = {};
+        for (int i = 0; i < qfn::NL * qfn::NE; i++)
+            device[i / qfn::NE] += xc.on_gpu[i].load();
+        for (auto& cache : xc.dram) {
+            lock_guard l(cache->mu);
+            for (auto& [key, value] : cache->lru)
+                host[key / qfn::NE] += !xc.on_gpu[key].load();
+        }
+
+        string residency = "[";
+        if (!dense)
+            for (int l = 0; l < qfn::NL; l++)
+                residency += (l ? "," : "") + string("[") + to_string(device[l]) + "," +
+                             to_string(xc.full ? qfn::NE - device[l] : std::min(host[l], qfn::NE - device[l])) + "]";
+        residency += "]";
+        return "{\"expert_full\":" + to_string(xc.full) + ",\"expert_used\":" + to_string(xc.dram_bytes()) + ",\"residency\":" + residency +
+               ",\"expert_cap\":" + to_string(ex_cap) + ",\"ngram_used\":" + to_string(ng_used) + ",\"ngram_cap\":" + to_string(ng_cap) +
+               ",\"ngram_full\":" + to_string(tc.ngram.flat_n != 0) + ",\"ngram_hits\":" + to_string(tc.ngram.hits.load()) +
+               ",\"ngram_misses\":" + to_string(tc.ngram.misses.load()) + ",\"snapshot_used\":" + to_string(kv_used) +
+               ",\"snapshot_cap\":" + to_string(kv_cap) + "}";
+    };
+
+    auto hello_frame = [&] {
+        // for the UI's KV viewers: slots, KV pages and their tokens, context, KV bytes per token (K and V of the attention
+        // layers) and the recurrent state per slot (GDN state and conv tails in f32, the n-gram history)
+        const size_t kvtb =
+            dense ? (size_t)dn::NATT * 2 * dn::AKV * dn::AD * kv_bytes(kvt) : (size_t)qfn::NATT * 2 * qfn::AKV * qfn::AD * kv_bytes(kvt);
+        const size_t st =
+            dense ? (size_t)dn::NGDN * (dn::GV * dn::GD * dn::GD * (sfmt ? 2 : 4) + 3 * dn::QKV * 4)
+                  : (size_t)qfn::NGDN * qfn::GV * qfn::GD * qfn::GD * (sfmt ? 2 : 4) + ((size_t)qfn::NGDN * 3 * qfn::QKV + 9 * qfn::DR) * 4;
+        string bounds;
+        for (size_t d = 0; d < bnd.size(); d++)
+            bounds += (d ? "," : "") + to_string(bnd[d]);
+        const string extra = ",\"slots\":" + to_string(slots) + ",\"kv_pages\":" + to_string(pages_for(slots)) +
+                             ",\"kv_page_tokens\":" + to_string(KP) + ",\"ctx\":" + to_string(qfn::CTX) +
+                             ",\"kv_token_bytes\":" + to_string(kvtb) + ",\"kv_format\":\"" + cfg.s("kv_format") +
+                             "\",\"state_bytes\":" + to_string(st) + ",\"gpus\":" + to_string(ndev) + ",\"bounds\":[" + bounds + "]" +
+                             ",\"vision\":" + to_string(vis_bytes ? venc.max_tok : 0) +
+                             ",\"mtp_streams\":" + to_string(has_mtp ? mtp_streams() : 0) + ",\"model\":\"" +
+                             std::filesystem::absolute(manifest).generic_string() + "\"";
+        string j = hello_json(mode, extra + memory_info + tensor_info);
+        return frame(F_HELLO, j.data(), j.size());
+    };
+
+    string hello_now = hello_frame();
+    net.hello = [&] {
+        lock_guard l(rq_mu);
+        string m = spaces.json();
+        return hello_now + frame(F_MEM, m.data(), m.size()) + frame(F_CONFIG, cfg_json.data(), cfg_json.size());
+    };
+
+    auto publish = [&](bool hello) {   // the settings (and after a reconfiguration the hello) to the front end
+        string j = cfg.json(), h = hello ? hello_frame() : string();
+        {
+            lock_guard l(rq_mu);
+            cfg_json = j;
+            if (hello)
+                hello_now = h;
+        }
+
+        if (hello) {
+            net.send(F_HELLO, h.data() + 8, h.size() - 8);
+            pump.note(F_MEM, spaces.json());
+        }
+
+        net.send(F_CONFIG, j.data(), j.size());
+    };
+
+    if (!net.start(cfg.s("ipc"))) {
+        fprintf(stderr, "cannot open the front end's session %s\n", cfg.s("ipc").c_str());
+        return 1;
+    }
+
+    string pinning = "not pinned";
+    if (!wcpus.empty()) {
+        pinning = "last hyperthread, CPU " + to_string(wcpus[0].second) + ", " + to_string(wcpus[1 % wcpus.size()].second) + " ..";
+        if (!g_free_cpus.empty())
+            pinning += ", the other threads on CPU " + to_string(g_free_cpus[0].second) + ", " + to_string(g_free_cpus[1].second) + " ..";
+    }
+
+    printf("flashbang %s: %d GPU(s), %d CPU workers (%s; glue %s); %s\n", mode.c_str(), ndev, workers, pinning.c_str(), g_glue.isa,
+           cfg.s("ipc").empty() ? "no front end" : cfg.s("ipc").c_str());
+    if (!dense) {
+        printf("DRAM caches: experts %s, n-gram rows %d MiB%s; %s; preload %s\n",
+               xc.full ? "fully preloaded (no LRU)" : (to_string(cfg.i("expert_dram_mib")) + " MiB").c_str(), cfg.i("ngram_dram_mib"),
+               tc.ngram.flat_n ? " (the whole table)" : "", direct ? "direct IO (no OS file cache)" : "buffered IO",
+               cfg.s("preload").c_str());
+    }
+
+    if (dcpus.size() > 1) {
+        for (size_t d = 0; d < dcpus.size(); d++)
+            printf("  CPU domain %zu (%s): %d workers on CPUs %d .. %d, the experts e with e mod %zu = %zu\n", d,
+                   cfg.s("cpu_domains").c_str(), dworkers[d], dcpus[d].front().second, dcpus[d].back().second, dcpus.size(), d);
+    }
+
+    // ---- the weights
+    uint32_t next_id = 0;   // step ids
+    load_weights(tc, spaces, &io, gpu, ring, pump, next_id++);
+
+    if (!dense && xc.full) {
+        const uint64_t t0 = now_ns();
+        xc.preload_all(spaces, dcpus);
+        printf("preloaded all experts: %.2f GiB in %.2f s; no expert DRAM cache\n", xc.dram_bytes() / 1073741824.0, (now_ns() - t0) / 1e9);
+        pump.note(F_MEM, spaces.json());
+    }
+
+    // the resident experts: from preloaded DRAM or their files through the ring
+    if (!dense) {
+        Step* s = xc.plan_load(&io, gpu, ring, next_id++);
+        double sec = 0;
+        if (!s->jobs.empty()) {
+            submit(s);
+            pump.wait_for(s);
+            sec = (pump.account(s) - s->t0) / 1e9;
+        }
+
+        delete s;
+        size_t n = 0;
+        for (int d = 0; d < ndev; d++)
+            n += xc.bytes_on(d);
+        printf("uploaded %d experts, %.2f GiB in %.2f s (%.2f GB/s), verify %s\n", xc.resident(), n / 1073741824.0, sec,
+               sec ? n / sec / 1e9 : 0, xc.verify() ? "FAILED" : "ok");
+        for (int d = 0; d < ndev; d++)
+            printf("  GPU%d: %.2f GiB of experts (cap %.2f GiB)\n", d, xc.bytes_on(d) / 1073741824.0, cap[d] / 1073741824.0);
+    }
+
+    loading->release();
+    ring.clear();
+
+    // preload: each domain's CPU experts into its cache (its own CPUs read them, so the memory is local), the n-gram table
+    // when its cache holds all of it (read by threads over all the workers' CPUs: interleaved); `wait` blocks here
+    if (!dense && cfg.s("preload") != "off" && (!xc.full || tc.ngram.flat_n)) {
+        const bool bg = cfg.s("preload") == "background" && !xc.upload;
+        const uint64_t t0 = now_ns();
+        vector<thread> pre = xc.preload(dcpus, bg);
+        if (tc.ngram.flat_n) {
+            const fbr::Tensor* tab = &tc.model.get("per_layer_token_embd.weight");
+            auto next = make_shared<atomic<size_t>>(0);
+            for (auto& t : spawn(8, wcpus, bg, [&tc, tab, next](int) {
+                     while (tc.ngram.load_flat(*tab->f, (*next)++, tab->offset)) {
+                     }
+                 }))
+                pre.push_back(std::move(t));
+        }
+
+        auto done = [&xc, &tc, t0] {
+            const string table = tc.ngram.flat_n ? ", the n-gram table (" + to_string(tc.ngram.flat_n >> 30) + " GiB)" : "";
+            printf("preloaded %.1f GiB of cached experts%s in %.1f s\n", xc.full ? 0.0 : xc.dram_bytes() / 1073741824.0, table.c_str(),
+                   (now_ns() - t0) / 1e9);
+            fflush(stdout);
+        };
+
+        if (bg) {
+            thread([pre = std::move(pre), done]() mutable {
+                for (auto& t : pre)
+                    t.join();
+                done();
+            }).detach();
+        } else {
+            for (auto& t : pre)
+                t.join();
+            done();
+        }
+    }
+
+    // ---- the stages of each wave, [wave][GPU]; wave 0's Models own the sequence state
+    vector<unique_ptr<qfn::Model>> stages;
+    vector<qfn::Pipe> pipes(waves);
+    vector<unique_ptr<dn::Model>> dstages;   // the same for a dense model
+    vector<dn::Pipe> dpipes(waves);
+    for (int w = 0; w < waves && dense; w++) {
+        dpipes[w].wave = w;
+        dpipes[w].residual = cfg.choice("residual_format");
+        for (int d = 0; d < ndev; d++) {
+            dstages.push_back(make_unique<dn::Model>(tc, gpu[d], &cpu, bnd[d], bnd[d + 1], slots));
+            dn::Model& m = *dstages.back();
+            m.npage = pages_for(slots);
+            m.kvt = kvt;
+            m.sfmt = sfmt;
+            m.n2 = n2;
+            m.has_mtp = has_mtp;
+            m.dvoc = dvoc;
+            m.init(vram[d], ss[d], pinned, w ? dpipes[0].stages[d] : nullptr);
+            m.graph_max = graph_max;
+            m.graphs.memory = &graph_memory[d];
+            dpipes[w].stages.push_back(&m);
+        }
+    }
+
+    for (int w = 0; w < waves && !dense; w++) {
+        pipes[w].wave = w;
+        pipes[w].residual = cfg.choice("residual_format");
+        for (int d = 0; d < ndev; d++) {
+            stages.push_back(make_unique<qfn::Model>(tc, gpu[d], &cpu, &xc, bnd[d], bnd[d + 1], slots));
+            qfn::Model& m = *stages.back();
+            m.npage = pages_for(slots);
+            m.kvt = kvt;
+            m.sfmt = sfmt;
+            m.n2 = n2;
+            m.has_mtp = has_mtp;
+            m.dvoc = dvoc;
+            m.init(vram[d], ss[d], pinned, w ? pipes[0].stages[d] : nullptr);
+            if (xc.upload) {
+                m.expert_space = spaces.add("GPU" + to_string(d) + " wave " + to_string(w) + " expert staging", -1, 0);
+                m.cache_buffers();
+            }
+
+            m.graph_max = graph_max;
+            m.graphs.memory = &graph_memory[d];
+            pipes[w].stages.push_back(&m);
+        }
+    }
+
+    auto logits_of = [&](int w) {   // wave w's logits in host memory
+        return dense ? (const float*)dpipes[w].last().hlogits : (const float*)pipes[w].last().hlogits;
+    };
+
+    pump.note(F_MEM, spaces.json());
+    {
+        const size_t kvtb =
+            dense ? (size_t)dn::NATT * 2 * dn::AKV * dn::AD * kv_bytes(kvt) : (size_t)qfn::NATT * 2 * qfn::AKV * qfn::AD * kv_bytes(kvt);
+        const size_t pgb = kvtb * KP + (dense ? 0 : (size_t)qfn::NATT * IPAGE * 4);   // a page: K and V, QFN's indexer keys
+        printf("KV cache: %d pages of %d tokens, %.0f MiB over the GPUs\n", pages_for(slots), KP,
+               (double)pgb * pages_for(slots) / 1048576.0);
+    }
+
+    // ---- KV snapshots (rt/kvstore.h), serving only, in layer order so they restore under any split: a slot's state
+    // (GDN states, conv tails, the n-gram history) and a page's first rows (K and V rows of each attention layer, the
+    // MTP layer's, each attention layer's indexer page, whole), each stage's pieces of wave 0's state at their offsets
+    kvs::Store kv;
+    snapshot_cache = &kv.dram;
+    auto kv_state = [&](auto& st0, int slot, int sbuf, uint8_t* h, vector<kvs::Piece>* ps) {
+        using M = std::remove_pointer_t<std::decay_t<decltype(st0[0])>>;
+        const size_t sb = sfmt ? 2 : 4, ng = M::gdn_before(M::NLAY);
+        const size_t oC = ng * M::SW * sb;       // the offsets of the conv tails, the n-gram history
+        const size_t oP = oC + ng * M::CW * 4;
+        for (M* m : st0) {
+            if (!ps)
+                continue;
+
+            const int dev = m->g->device, g0 = M::gdn_before(m->l0);
+            const size_t b = slot < m->n2 ? (size_t)slot * 2 + (sbuf & 1) : (size_t)m->n2 + slot;   // the current buffer
+            ps->push_back({ dev, (uint8_t*)m->S + b * m->sS * sb, m->sS * sb, h + g0 * M::SW * sb });
+            ps->push_back({ dev, (uint8_t*)(m->ctail + b * m->sC), m->sC * 4, h + oC + g0 * M::CW * 4 });
+            if constexpr (M::PB > 0)
+                if (m->sP)
+                    ps->push_back({ dev, (uint8_t*)(m->phist + b * m->sP), m->sP * 4, h + oP });
+        }
+
+        return oP + M::PB;
+    };
+
+    auto kv_page = [&](auto& st0, int page, int rows, uint8_t* h, vector<kvs::Piece>* ps) {
+        using M = std::remove_pointer_t<std::decay_t<decltype(st0[0])>>;
+        const size_t kb = kv_bytes(kvt), row = (size_t)rows * M::KVW * kb;   // one layer's K (or V) rows
+        const size_t na = M::att_before(M::NLAY);
+        bool mtp = false;
+        for (M* m : st0)
+            mtp |= m->has_mtp && m->Km;
+        constexpr bool idx = requires(M * x) { x->Ic; };   // QFN's indexer pages
+        const size_t oM = na * 2 * row, oI = oM + (mtp ? 2 * row : 0), ib = (size_t)IPAGE * 4;
+        for (M* m : st0) {
+            if (!ps)
+                continue;
+
+            const int dev = m->g->device, a0 = M::att_before(m->l0), nat = M::att_before(m->l1) - a0;
+            for (int v = 0; v < 2; v++) {
+                for (int i = 0; i < nat; i++)
+                    ps->push_back({ dev, (uint8_t*)(v ? m->Vc : m->Kc) + ((size_t)i * m->npage + page) * m->sKV * kb, row,
+                                    h + ((size_t)(a0 + i) * 2 + v) * row });
+                if (m->has_mtp && m->Km)
+                    ps->push_back({ dev, (uint8_t*)(v ? m->Vm : m->Km) + (size_t)page * m->sKm * kb, row, h + oM + v * row });
+            }
+
+            if constexpr (idx)
+                for (int i = 0; i < nat; i++)
+                    ps->push_back({ dev, (uint8_t*)(m->Ic + ((size_t)i * m->npage + page) * IPAGE), ib, h + oI + (a0 + i) * ib });
+        }
+
+        return oI + (idx ? na * ib : 0);
+    };
+
+    auto kv_fp = [&] {   // what a snapshot must match: the model, the state and KV formats, the MTP layer, the layout
+        const string s = manifest + "|" + (dense ? "dense" : "qfn+indexer+rope") + "|" + cfg.s("kv_format") + "|" + cfg.s("state_format") +
+                         "|" + (has_mtp ? "mtp-prefill" : "") + "|yarn:" + to_string(yarn_factor) + ":" + to_string(yarn_original) +
+                         "|pages";
+        uint64_t h = 1469598103934665603ull;
+        for (unsigned char c : s)
+            h = (h ^ c) * 1099511628211ull;
+        return h;
+    };
+
+    auto kv_sizes = [&] {   // the DRAM caches' live settings
+        kv.dram.set_cap((size_t)std::max(0, cfg.i("kv_dram_mib")) << 20);
+        kv.days = cfg.i("kv_disk_days");
+        kv.gib = cfg.i("kv_disk_gib");
+        if (!xc.dram.empty())
+            xc.set_dram((size_t)std::max(0, cfg.i("expert_dram_mib")) << 20);
+    };
+
+    if (mode == "serve" || mode == "bench") {   // snapshots in serve; parking in both
+        kv.on = mode == "serve";
+        kv.direct = direct;
+        kv.dir = cfg.s("kv_dir").empty() ? (std::filesystem::temp_directory_path() / "flashbang-kv").string() : cfg.s("kv_dir");
+        kv.fp = kv_fp();
+        kv.ctx = qfn::CTX;
+        kv.kp = KP;
+        kv.row = kv_row;
+        kv.state = [&](int slot, int sbuf, uint8_t* h, vector<kvs::Piece>* ps) {
+            return dense ? kv_state(dpipes[0].stages, slot, sbuf, h, ps) : kv_state(pipes[0].stages, slot, sbuf, h, ps);
+        };
+        kv.page = [&](int page, int rows, uint8_t* h, vector<kvs::Piece>* ps) {
+            return dense ? kv_page(dpipes[0].stages, page, rows, h, ps) : kv_page(pipes[0].stages, page, rows, h, ps);
+        };
+
+        kv.wake = [] { g_inbox.wake(); };
+        kv_sizes();
+        kv.start(ndev);
+        auto* staging = spaces.add("KV snapshot staging", -1, 0);
+        {
+            lock_guard l(staging->mu);
+            staging->cap = staging->used = kv.pin_n;
+            staging->parts["snapshot transfer window"] = kv.pin_n;
+        }
+
+        pump.note(F_MEM, spaces.json());
+    }
+
+    vector<shared_ptr<kvs::Task>> held;        // finished streams' snapshots being copied out: their slots come back after
+    uint64_t n_park = 0, n_kept = 0, n_back = 0;   // parks; an unpark's pages still in VRAM, of all it brought back
+    auto kv_worth = [&](const qfn::Seq* q) {   // a snapshot of q's tokens is worth taking
+        const int mn = cfg.i("kv_min_tokens");
+        return kv.on && mn > 0 && q->cache_ends && (int)q->toks.size() >= mn &&
+               !kv.has(kv.key(q->keyed(q->toks).data(), (int)q->toks.size()));
+    };
+
+    // ---- the benchmark modes that exit here
+    if (mode == "kbench") {
+        kbench(pipes, ka);
+        fflush(stdout);
+        std::_Exit(0);
+    }
+
+    auto prepare_graphs = [&] {
+        const uint64_t t0 = now_ns();
+        Step* s = new Step;
+        s->t0 = t0;
+        s->id = next_id++;
+        for (int d = 0; d < ndev; d++) {
+            Job* j = add_job(s, gpu[d], K_LOAD, -1);
+            j->gpu = [&, d](Job&, void* stream) {
+                const auto st = (cudaStream_t)stream;
+                size_t before, after, total, plans = 0;
+                CK(cudaMemGetInfo(&before, &total));
+
+                // Two events per GPU job, retained until its entire wave step retires.
+                size_t jobs = (dense ? 1 : 5) * (bnd[d + 1] - bnd[d]) + 16;
+                if (!dense)
+                    for (int l = bnd[d]; l < bnd[d + 1]; l++) {
+                        if (!xc.uploads(l, l + 1))
+                            continue;
+
+                        const auto& y = xc.L[l];
+                        const size_t batch = std::min(y.ex.size(), ExpertCache::CH / y.bytes);
+                        jobs += 3 * ((qfn::NE - y.ex.size() + batch - 1) / batch);
+                    }
+                gpu[d]->reserve_events(2 * (waves * jobs + TensorCache::K));
+
+                // Give every wave the common small shapes before spending remaining VRAM on larger ones.
+                for (int T = 1; T <= std::min(graph_max, qfn::TMAX); T++)
+                    for (int w = 0; w < waves; w++) {
+                        if (dense)
+                            dpipes[w].stages[d]->prepare_graphs(T, st);
+                        else
+                            pipes[w].stages[d]->prepare_graphs(T, st);
+                    }
+                for (int w = 0; w < waves; w++)
+                    plans += dense ? dpipes[w].stages[d]->graphs.plans.size() : pipes[w].stages[d]->graphs.plans.size();
+                auto& gm = graph_memory[d];
+                gm.sealed = true;
+                CK(cudaMemGetInfo(&after, &total));
+                gm.free_at_init = after;
+                {
+                    lock_guard lock(gm.space->mu);
+                    gm.space->cap = gm.space->used = before > after ? before - after : 0;
+                    gm.space->parts["observed graph/driver growth"] = gm.space->used;
+                }
+
+                gm.changed = true;
+                printf("graphs: GPU%d prepared %zu plans, %zu executables, %zu events, %.1f MiB observed growth, %.1f MiB free; admission "
+                       "sealed%s\n",
+                       d, plans, gm.captured, gpu[d]->event_count.load(), gm.space->used / 1048576.0, after / 1048576.0,
+                       gm.blocked ? " (VRAM limited)" : "");
+            };
+        }
+
+        submit(s);
+        pump.wait_for(s);
+        pump.account(s);
+        delete s;
+        printf("graphs: preparation %.2f s\n", (now_ns() - t0) / 1e9);
+        fflush(stdout);
+        pump.note(F_MEM, spaces.json());
+    };
+
+    prepare_graphs();
+
+    // ---- planning and launching steps
+
+    // the next step of wave w: one token per decoding sequence, then prompt chunks, up to TMAX tokens; with decoding
+    // sequences in the step, at most prefill_budget prompt tokens (a long prompt then does not stall them, nor through
+    // the stage-0 gate the other wave). Only positions its KV pages hold: a sequence with its pages full is at a page
+    // boundary, where it gets another page or is parked (serve) before it runs again
+    auto build = [&](int w, const vector<qfn::Seq*>& act, bool sample) {
+        auto segs = make_shared<vector<qfn::Seg>>();
+        int T = 0, nl = 0;   // tokens, logit rows
+        auto add = [&](qfn::Seq* q, vector<int> tk, int nlog, bool prompt) {
+            T += (int)tk.size();
+            nl += nlog;
+            segs->push_back({ q, std::move(tk), nlog, 0, -1, sample && nlog > 0, q->fresh, prompt });
+            q->fresh = false;
+        };
+
+        for (qfn::Seq* q : act) {
+            if (q->wave != w || q->fly || q->kv || q->vis_wait() || !q->pending.empty() || q->next < 0 || T + 2 > qfn::TMAX ||
+                nl + 2 > qfn::LMAX)
+                continue;
+
+            const size_t room = q->pages.size() * KP;   // the positions its pages hold
+            if (q->toks.size() >= room)
+                continue;
+
+            const bool draft = sample && q->draft >= 0 && q->mtp_ok && q->slot < n2 && (int)act.size() <= mtp_streams() &&
+                               q->toks.size() + 3 <= (size_t)qfn::CTX && q->toks.size() + 2 <= room;
+            if (draft) {
+                add(q, { q->next, q->draft }, 2, false);
+                segs->back().draft = q->draft;
+            } else {
+                add(q, { q->next }, 1, false);
+            }
+        }
+
+        const int cap = T ? std::min(qfn::TMAX, T + prefill_budget) : qfn::TMAX;
+        for (qfn::Seq* q : act) {
+            if (q->wave != w || q->fly || q->kv || q->vis_wait() || q->pending.empty() || T >= cap || nl >= qfn::LMAX ||
+                (int)segs->size() >= qfn::LMAX)
+                continue;
+            const int room = (int)(q->pages.size() * KP - q->toks.size());
+            if (room <= 0)
+                continue;
+
+            int n = std::min({ (int)q->pending.size(), cap - T, room });
+            for (int k : q->keep)   // a chunk ends at a cache point
+                if (k > (int)q->toks.size()) {
+                    n = std::min(n, k - (int)q->toks.size());
+                    break;
+                }
+            vector<int> tk(q->pending.begin(), q->pending.begin() + n);
+            q->pending.erase(q->pending.begin(), q->pending.begin() + n);
+            add(q, std::move(tk), q->pending.empty() ? 1 : 0, true);
+            if (!q->pending.empty())
+                segs->back().follow = q->pending.front();
+        }
+
+        return segs;
+    };
+
+    struct Flight {   // a wave's step in flight
+        Step* s = nullptr;
+        shared_ptr<vector<qfn::Seg>> segs;
+        shared_ptr<qfn::Chain> sig;   // a prompt chunk can follow it (that sequence's chain)
+    };
+
+    vector<Flight> fl(waves);
+    vector<Step*> retired;   // finished steps not yet freed (after the next launch: off the critical path)
+    auto launch = [&](int w, shared_ptr<vector<qfn::Seg>> segs, shared_ptr<qfn::Chain> after = {}) {
+        const uint64_t p0 = now_ns();
+        shared_ptr<qfn::Chain> sig;   // a sequence's chain is its latest step's (none: nothing may follow it yet)
+        for (auto& g : *segs) {
+            qfn::Seq* q = g.sq;
+            const int end = (int)(q->toks.size() + q->ahead.size() + g.tok.size());
+            const bool can = !dense && cfg.i("prefill_overlap") > 1 && !sig && g.prompt && !q->pending.empty() &&
+                             !std::binary_search(q->keep.begin(), q->keep.end(), end);
+            q->chain = can ? sig = make_shared<qfn::Chain>() : nullptr;
+        }
+
+        // the MTP pass only while drafting pays (light load); a sequence that misses one never drafts again
+        const bool mtp = has_mtp && pump.active <= mtp_streams();
+        if (!mtp) {
+            for (auto& g : *segs)
+                g.sq->mtp_ok = false;
+        }
+
+        Step* s = fl[w].s = dense ? dpipes[w].plan(segs, next_id++, mtp) : pipes[w].plan(segs, next_id++, mtp, after, sig);
+        fl[w].segs = segs;
+        fl[w].sig = sig;
+        for (auto& g : *segs) {
+            g.sq->fly++;
+            if (g.prompt)
+                g.sq->ahead.insert(g.sq->ahead.end(), g.tok.begin(), g.tok.end());
+        }
+        string js = "{\"id\":" + to_string(s->id) + ",\"w\":" + to_string(w) + ",\"t\":" + to_string(s->t0) +
+                    ",\"T\":" + to_string(s->tokens) + ",\"pre\":" + to_string(s->prefill) + ",\"seg\":[";
+        for (size_t i = 0; i < segs->size(); i++) {
+            const qfn::Seg& g = (*segs)[i];
+            js += (i ? ",[" : "[") + to_string(g.sq->slot) + "," + to_string(g.sq->id) + "," + to_string(g.tok.size()) + "," +
+                  to_string(g.p0) + "," + (g.prompt ? "1]" : "0]");
+        }
+
+        pump.note(F_STEP, js + "]}");
+        submit(s);
+        pump.open_span(s);
+        g_tel.emit({ p0, now_ns(), s->id, 0, (uint16_t)pump.crow, K_PLAN, (uint8_t)w, -1, 0 });
+    };
+
+    // admit / reset (prefilled again after a reconfiguration) / resume (back from a park): a = prompt tokens to run, b =
+    // max new; done / park (left VRAM at a page boundary): a = generated, b = reason (0 for a park)
+    auto seq_note = [&](const char* ev, const qfn::Seq* q, int a, int b) {
+        char js[256];
+        const bool in = ev[0] == 'a' || ev[0] == 'r';
+        snprintf(js, sizeof(js), "{\"ev\":\"%s\",\"id\":%u,\"slot\":%d,\"w\":%d,\"%s\":%d,\"%s\":%d,\"t\":%llu}", ev, q->id, q->slot,
+                 q->wave, in ? "prompt" : "gen", a, in ? "max" : "reason", b, (unsigned long long)now_ns());
+        pump.note(F_SEQ, js);
+    };
+
+    // pages as a JSON list
+    auto page_list = [](const vector<int>& pages) {
+        string j = "[";
+        for (size_t i = 0; i < pages.size(); i++)
+            j += (i ? "," : "") + to_string(pages[i]);
+        return j + "]";
+    };
+
+    // a copy of a slot's first n tokens (its state and their KV pages), for the UI: out a save or a park, in a restore or
+    // an unpark; state 0 queued, 1 done, 2 failed; the pages it moves (not those stored before, or still in VRAM)
+    auto kv_note = [&](const kvs::Task& t, int state) {
+        char js[160];
+        snprintf(js, sizeof(js), "{\"ev\":\"kv\",\"dir\":\"%s\",\"park\":%d,\"slot\":%d,\"n\":%zu,\"state\":%d,\"t\":%llu,\"pages\":",
+                 t.save ? "out" : "in", t.park ? 1 : 0, t.slot, t.tok.size(), state, (unsigned long long)now_ns());
+        pump.note(F_SEQ, js + page_list(t.moved) + "}");
+    };
+
+    // a sequence's KV pages, for the UI: after it gets or grows them, and (empty) when it lets them go
+    auto pages_note = [&](const qfn::Seq* q) {
+        char js[128];
+        snprintf(js, sizeof(js), "{\"ev\":\"pages\",\"id\":%u,\"slot\":%d,\"w\":%d,\"pages\":", q->id, q->slot, q->wave);
+        pump.note(F_SEQ, js + page_list(q->pages) + "}");
+    };
+
+    auto in_stage0 = [&] {   // waves with a step in the first GPU's layers
+        int n = 0;
+        for (auto& f : fl)
+            n += ndev > 1 && f.s && !f.s->past0;
+        return n;
+    };
+
+    int stage0_waves = cfg.i("stage0_waves");
+    vector<uint64_t> t_idle(waves, 0);   // when each wave's last step ended: the longest idle goes next
+
+    // a step done: its accounting, and its segments' tokens into their sequences; returns its wave (its segments stay in
+    // fl[w].segs until the caller is done with them)
+    Step* pstep = nullptr;     // the expert promotions in flight
+    uint32_t promo_fence = 0;  // their freed slots wait for the steps up to this id
+    auto finish = [&](Step* s, bool defer = false) {
+        const int w = s->wave;
+        pump.account(s);
+        if (defer)
+            retired.push_back(s);
+        else
+            delete s;
+        fl[w].s = nullptr;
+        t_idle[w] = now_ns();
+        for (auto& g : *fl[w].segs) {
+            const int n = g.draft >= 0 ? g.acc : (int)g.tok.size();
+            g.sq->fly--;
+            if (g.prompt)
+                g.sq->ahead.erase(g.sq->ahead.begin(), g.sq->ahead.begin() + n);
+            if (fl[w].sig && g.sq->chain == fl[w].sig)
+                g.sq->chain.reset();
+            g.sq->toks.insert(g.sq->toks.end(), g.tok.begin(), g.tok.begin() + n);
+            if (g.draft >= 0) {
+                pump.n_draft++;
+                pump.n_accept += g.acc == 2;
+                pump.all_draft++;
+                pump.all_accept += g.acc == 2;
+                if (g.acc == 1)
+                    g.sq->sbuf ^= 1;
+            }
+        }
+
+        if (fl[w].sig)
+            fl[w].sig->signal(qfn::NL + 1);
+        fl[w].sig.reset();
+        return w;
+    };
+
+    // one wave at a time in stage 0: the next starts when the last one has moved on, so the waves pipeline
+    auto stage0_busy = [&] {
+        for (auto& f : fl)
+            if (ndev > 1 && f.s && !f.s->past0)
+                return true;
+        return false;
+    };
+
+    // every wave is in use: their number is what keeps the hardware busy (`waves`), the running streams are spread
+    // evenly over them
+    auto least = [&](const vector<qfn::Seq*>& act) {   // the wave with the fewest sequences
+        vector<int> n(waves, 0);
+        for (qfn::Seq* q : act)
+            n[q->wave]++;
+        return (int)(std::min_element(n.begin(), n.end()) - n.begin());
+    };
+
+    // the KV page pool: the free pages; a sequence's pages, taken and given back. A free page that still holds a run of
+    // tokens keeps its page key (rt/kvstore.h): a copy into VRAM of a stream that starts with those tokens takes the page
+    // back instead of copying it, and other uses take such pages only when no other page is free, the longest free first
+    // (a sequence's last pages before its first ones, which more prompts share)
+    vector<int> free_pages;                                     // free pages holding nothing reusable
+    std::list<int> cold;                                        // free pages with a key, the longest free first
+    unordered_map<uint64_t, std::list<int>::iterator> cached;   // page key -> its page in cold
+    vector<uint64_t> pkey;                                      // per page in cold: its key
+    auto reset_pages = [&] {
+        free_pages.clear();
+        for (int i = pages_for(slots) - 1; i >= 0; i--)
+            free_pages.push_back(i);
+        cold.clear();
+        cached.clear();
+        pkey.assign(pages_for(slots), 0);
+    };
+
+    reset_pages();
+    auto nfree = [&] { return (int)(free_pages.size() + cold.size()); };
+    auto take_page = [&] {
+        int p;
+        if (!free_pages.empty()) {
+            p = free_pages.back();
+            free_pages.pop_back();
+        } else {
+            p = cold.front();
+            cold.pop_front();
+            cached.erase(pkey[p]);
+        }
+
+        return p;
+    };
+
+    auto take_pages = [&](qfn::Seq* q, int n) {
+        for (int i = 0; i < n; i++)
+            q->pages.push_back(take_page());
+    };
+
+    auto claim = [&](uint64_t k) {   // the free page holding key k, taken (-1: none)
+        auto it = cached.find(k);
+        if (it == cached.end())
+            return -1;
+
+        const int p = *it->second;
+        cold.erase(it->second);
+        cached.erase(it);
+        return p;
+    };
+
+    // the pages of the first tok.size() of tok (keyed) still holding their tokens, taken; a page for each other
+    auto claim_pages = [&](qfn::Seq* q, const vector<int>& tok, bool mtp, vector<uint64_t>& pk, vector<char>& have) {
+        pk = kv.page_keys(tok, (int)tok.size(), mtp);
+        for (uint64_t k : pk) {
+            q->pages.push_back(claim(k));
+            have.push_back(q->pages.back() >= 0);
+        }
+
+        for (int& p : q->pages)
+            if (p < 0)
+                p = take_page();
+    };
+
+    // pages given back; with tok (the tokens they held, keyed), each page holding some of them keeps its key
+    auto give_pages = [&](const vector<int>& pages, const vector<int>& tok = {}, bool mtp = true) {
+        const vector<uint64_t> pk = kv.pin && !tok.empty() ? kv.page_keys(tok, (int)tok.size(), mtp) : vector<uint64_t>();
+        vector<int> kept;
+        for (size_t k = pages.size(); k-- > 0;) {
+            auto it = k < pk.size() ? cached.find(pk[k]) : cached.end();
+            if (k >= pk.size() || it != cached.end()) {   // another free page with these tokens stays, as recent
+                if (it != cached.end())
+                    cold.splice(cold.end(), cold, it->second);
+                free_pages.push_back(pages[k]);
+                continue;
+            }
+
+            cold.push_back(pages[k]);
+            cached[pk[k]] = std::prev(cold.end());
+            pkey[pages[k]] = pk[k];
+            kept.push_back(pages[k]);
+        }
+
+        if (nfree() == pages_for(slots))   // every page free: the empty ones from page 0 again (a tidy page table)
+            std::sort(free_pages.rbegin(), free_pages.rend());
+        if (!kept.empty())   // for the UI: pages that keep their tokens
+            pump.note(F_SEQ, "{\"ev\":\"cache\",\"pages\":" + page_list(kept) + "}");
+    };
+
+    // ---- test: the goldens' argmax agreement
+    if (mode == "test") {
+        struct Case : qfn::Seq {
+            int cs;            // its number
+            int np, ng;        // prompt tokens, golden tokens checked
+            int a = 0;         // argmax agreements
+            int first = -1;    // the first miss
+            float gap = 0;     // its logit gap
+            vector<int> ids;   // the prompt, then the golden tokens
+            uint64_t t0 = 0;
+        };
+
+        deque<unique_ptr<Case>> todo;
+        for (const Golden& g : read_goldens(golden)) {
+            auto c = make_unique<Case>();
+            c->np = g.np;
+            c->ng = std::min(g.ng, qfn::LMAX);
+            c->ids = g.ids;
+            c->cs = (int)todo.size();
+            todo.push_back(std::move(c));
+        }
+
+        int total = 0, agree = 0;
+        auto check = [&](Case& c, const float* lo, int i) {   // golden token i against the argmax of its logits
+            const int am = (int)(std::max_element(lo, lo + qfn::NV) - lo);
+            if (am == c.ids[c.np + i]) {
+                c.a++;
+            } else if (c.first < 0) {
+                c.first = i;
+                c.gap = lo[am] - lo[c.ids[c.np + i]];
+            }
+        };
+
+        auto report = [&](Case& c) {
+            printf("case %d: %d prompt + %d gen tokens, argmax agrees %d/%d, first miss %d (gap %.3f) (%.2f s)\n", c.cs, c.np, c.ng, c.a,
+                   c.ng, c.first, c.gap, (now_ns() - c.t0) / 1e9);
+            total += c.ng;
+            agree += c.a;
+        };
+
+        const uint64_t t_all = now_ns();
+        if (!incr && batch <= 1) {
+            // teacher-forced: the whole case in one step, logits for the last ng rows
+            for (auto& c : todo) {
+                if (c->np + c->ng - 1 > qfn::TMAX) {
+                    printf("case %d: too long for one step, skipped\n", c->cs);
+                    continue;
+                }
+
+                c->t0 = now_ns();
+                take_pages(c.get(), (c->np + c->ng + KP - 1) / KP);
+                auto segs = make_shared<vector<qfn::Seg>>();
+                segs->push_back(
+                    { c.get(), vector<int>(c->ids.begin(), c->ids.begin() + c->np + c->ng - 1), c->ng, 0, -1, false, true, true });
+                launch(0, segs);
+                for (Step* s = nullptr; !s;)
+                    for (Step* d : pump.wait(2))
+                        s = d;
+                finish(fl[0].s);
+                for (int i = 0; i < c->ng; i++)
+                    check(*c, logits_of(0) + (size_t)i * qfn::NV, i);
+                report(*c);
+                give_pages(c->pages);
+            }
+        } else {
+            // prefill, then one decode step per golden token (teacher forcing), up to `batch` cases at once
+            vector<Case*> act;
+            vector<int> free_slots;
+            for (int i = slots - 1; i >= 0; i--)
+                free_slots.push_back(i);
+            auto seqs = [&] {
+                vector<qfn::Seq*> v;
+                for (Case* c : act)
+                    v.push_back(c);
+                return v;
+            };
+
+            size_t next_case = 0;
+            for (;;) {
+                while (next_case < todo.size() && (int)act.size() < std::max(batch, 1) && !free_slots.empty() &&
+                       (int)free_pages.size() * KP >= todo[next_case]->np + todo[next_case]->ng) {
+                    Case* c = todo[next_case++].get();
+                    c->slot = free_slots.back();
+                    free_slots.pop_back();
+                    take_pages(c, (c->np + c->ng + KP - 1) / KP);
+                    c->wave = least(seqs());
+                    c->pending.assign(c->ids.begin(), c->ids.begin() + c->np);
+                    c->t0 = now_ns();
+                    c->id = (uint32_t)c->cs;
+                    seq_note("admit", c, c->np, c->ng);
+                    act.push_back(c);
+                }
+
+                if (act.empty())
+                    break;
+
+                for (int w = 0; w < waves; w++) {
+                    if (fl[w].s || stage0_busy())
+                        continue;
+
+                    auto segs = build(w, seqs(), false);
+                    if (!segs->empty())
+                        launch(w, segs);
+                }
+
+                for (Step* s : pump.wait(2)) {
+                    const int w = finish(s);
+                    for (auto& g : *fl[w].segs) {
+                        if (!g.nlog)
+                            continue;
+
+                        Case* c = static_cast<Case*>(g.sq);
+                        check(*c, logits_of(w) + (size_t)(g.lrow0 + g.nlog - 1) * qfn::NV, c->gen);
+                        c->next = c->ids[c->np + c->gen];
+                        if (++c->gen == c->ng) {
+                            report(*c);
+                            seq_note("done", c, c->gen, 2);
+                            free_slots.push_back(c->slot);
+                            give_pages(c->pages);
+                            act.erase(std::find(act.begin(), act.end(), c));
+                        }
+                    }
+
+                    fl[w].segs.reset();
+                }
+            }
+        }
+
+        printf("total agreement %d/%d = %.1f%% in %.2f s\n", agree, total, 100.0 * agree / std::max(1, total), (now_ns() - t_all) / 1e9);
+        for (int i = 0; i < 20; i++)   // let the telemetry drain (the routing counts are not saved: a test changes no residency)
+            pump.wait(10);
+        fflush(stdout);
+        if (pump.trace)
+            fclose(pump.trace);
+        std::_Exit(0);   // lane threads are never joined: returning would std::terminate (and dump core on Linux)
+    }
+
+    // ---- serve: up to `slots` sequences, each homed on a wave; a wave's step batches its decode tokens and prompt chunks
+    vector<unique_ptr<qfn::Seq>> act;   // the sequences with a slot
+    vector<int> free_slots;
+    for (int i = slots - 1; i >= 0; i--)
+        free_slots.push_back(i);
+    auto seqs = [&] {
+        vector<qfn::Seq*> v;
+        for (auto& q : act)
+            v.push_back(q.get());
+        return v;
+    };
+
+    auto take_slot = [&] {   // the lowest free slot: the ones that may draft (MTP) come first
+        auto it = std::min_element(free_slots.begin(), free_slots.end());
+        const int s = *it;
+        free_slots.erase(it);
+        return s;
+    };
+
+    // sequences waiting for a slot and KV pages, first come first served: new requests, streams parked at a page
+    // boundary (their state in host memory), and after a reconfiguration the ones beyond the new slots or pages
+    deque<unique_ptr<qfn::Seq>> waitq;
+    map<Step*, shared_ptr<vis::Task>> vsteps;   // images being encoded: their steps
+    auto encode = [&](qfn::Seq* q) {            // a GPU job on the encoder's GPU for each image q still has to run
+        for (auto& im : q->imgs) {
+            if (im.sent || im.p0 + im.nx * im.ny <= (int)q->toks.size())
+                continue;
+
+            im.sent = true;
+            auto t = im.task;
+            Step* s = new Step;
+            s->id = next_id++;
+            s->wave = -1;
+            s->t0 = now_ns();
+            Job* j = add_job(s, gpu[venc.dev], K_VISION, -1);
+            j->gpu = [&venc, t](Job&, void* st) { venc.encode(*t, (cudaStream_t)st); };
+            vsteps[s] = t;
+            submit(s);
+        }
+    };
+
+    // the pages a sequence takes when it joins: its tokens to run, and a page more (the context at most)
+    auto need = [](const qfn::Seq* q) {
+        return std::min((context_tokens + KP - 1) / KP, (int)(q->toks.size() + q->pending.size() + KP - 1) / KP + 1);
+    };
+
+    // bench: requests made here instead of by the front end
+    const bool bench = mode == "bench";
+
+    struct BenchSeq {
+        uint64_t t0 = 0, first = 0, end = 0, last = 0;   // requested, its first token, done, its latest token
+        uint64_t hash = 1469598103934665603ull;   // FNV-1a of the output
+        int n = 0, prompt = 0;                    // tokens generated, prompt tokens
+    };
+
+    vector<BenchSeq> bs;    // per request id: the warm-up's, then the measured pass's
+    double bench_cpu = 0;   // process CPU seconds at the start of the measured phase
+    uint64_t bench_naps = 0;
+    int bench_done = 0;   // sequences done in this phase
+    int phase = 0;        // 0: a warm-up pass of 16 tokens each, 1: measured
+    vector<vector<int>> prompts;
+    vector<int> late;          // --late: its prompt, request id 2 * streams
+    uint64_t t_meas = 0;       // the measured pass began
+    uint64_t late_n[3] = {};   // the measured streams' tokens by: the before window's start, the late request, its first token
+    uint64_t late_t[3] = {};
+    int late_busy = 0;              // measured streams still decoding at its first token
+    vector<double> late_gap[2];     // inter-token gaps of the measured streams (ms): before, during its prefill
+    auto enqueue = [&](int tokens) {   // a request per stream, `tokens` each
+        lock_guard l(rq_mu);
+        for (int i = 0; i < streams; i++) {
+            const int id = phase * streams + i;
+            rq.push_back(Request{ (uint32_t)id, (uint32_t)tokens, 0, (uint32_t)id, 0.0f, 1.0f, {}, prompts[i] });
+            bs[id].t0 = now_ns();
+            bs[id].prompt = (int)prompts[i].size();
+        }
+    };
+
+    if (bench) {   // golden prompts (or runs of golden tokens of --prompt-len), greedy, `tokens` each
+        vector<vector<int>> cases;
+        for (const Golden& g : read_goldens(golden))
+            cases.push_back(prompt_len > 0 ? g.ids : vector<int>(g.ids.begin(), g.ids.begin() + g.np));
+        vector<int> all;
+        for (auto& c : cases)
+            all.insert(all.end(), c.begin(), c.end());
+        bs.resize(2 * streams + 1);
+        vector<vector<int>> given;   // --prompts: e.g. tool/load.py --dump, so bench and load.py run the same work
+        std::ifstream pf(prompts_path);
+        for (string line; std::getline(pf, line);) {
+            std::istringstream ss(line);
+            vector<int> t;
+            for (int v; ss >> v;)
+                t.push_back(v);
+            if (!t.empty())
+                given.push_back(t);
+        }
+
+        if (!prompts_path.empty() && given.empty()) {
+            fprintf(stderr, "no prompts in %s\n", prompts_path.c_str());
+            std::_Exit(1);
+        }
+
+        for (int i = 0; i < streams; i++) {
+            vector<int> t;
+            if (!given.empty()) {
+                t = given[i % given.size()];
+            } else if (prompt_len > 0) {
+                for (int k = 0; k < prompt_len; k++)
+                    t.push_back(all[(i * 97 + k) % all.size()]);
+            } else {
+                t = cases[i % cases.size()];
+            }
+
+            prompts.push_back(t);
+        }
+
+        if (!late_path.empty()) {
+            std::ifstream lf(late_path);
+            string line;
+            std::getline(lf, line);
+            std::istringstream ss(line);
+            for (int v; ss >> v;)
+                late.push_back(v);
+        }
+
+        printf("bench: %d streams, %d tokens each, after a warm-up pass of 16\n", streams, bench_tokens);
+        enqueue(16);
+    }
+
+    // a token (tok >= 0) and / or the end of a stream (reason as in F_TOKENS) to the front end, or to the bench
+    auto reply = [&](uint32_t id, bool done, uint32_t reason, int tok, uint64_t client) {
+        pump.n_gen += tok >= 0;
+        uint32_t m[5] = { id, done ? 1u : 0u, reason, tok >= 0 ? 1u : 0u, (uint32_t)tok };
+        net.send(F_TOKENS, m, tok >= 0 ? 20 : 16, client);
+        if (!bench || id >= bs.size())
+            return;
+
+        BenchSeq& b = bs[id];
+        const uint64_t t = now_ns();
+        const bool meas = phase == 1 && id >= (uint32_t)streams && id < 2u * streams;
+        if (tok >= 0) {
+            if (!b.first)
+                b.first = t;
+            if (meas && b.last && late_t[0]) {   // its gap, in the window before the late prompt or during its prefill
+                if (!late_t[1])
+                    late_gap[0].push_back((t - b.last) / 1e6);
+                else if (!late_t[2])
+                    late_gap[1].push_back((t - b.last) / 1e6);
+            }
+
+            b.last = t;
+            b.n++;
+            for (int k = 0; k < 3; k++)
+                late_n[k] += meas && !late_t[k];
+            b.hash = (b.hash ^ (uint32_t)tok) * 1099511628211ull;
+            if (id == 2u * streams && !late_t[2]) {
+                late_t[2] = t;
+                for (int i = streams; i < 2 * streams; i++)
+                    late_busy += bs[i].first && !bs[i].end;
+            }
+        }
+
+        if (done) {
+            b.end = t;
+            bench_done += id < 2u * streams;
+        }
+    };
+
+    // a sequence done (reason as in F_TOKENS: 1 stop, 2 length, 3 cancelled, 4 context full): its slot and pages come
+    // back, after its snapshot is copied out
+    auto drop = [&](qfn::Seq* q, int reason) {
+        seq_note("done", q, q->gen, reason);
+        if (reason < 4 && kv_worth(q)) {
+            held.push_back(kv.save(q->slot, q->sbuf, q->pages, q->keyed(q->toks), q->mtp_ok));   // the end of the stream
+            kv_note(*held.back(), 0);
+        } else {
+            free_slots.push_back(q->slot);
+            give_pages(q->pages, q->keyed(q->toks), q->mtp_ok);
+        }
+
+        q->pages.clear();
+        pages_note(q);
+        act.erase(std::find_if(act.begin(), act.end(), [&](auto& p) { return p.get() == q; }));
+    };
+
+    // settings from the front end
+    uint64_t t_save = now_ns(), t_sweep = t_save;   // the last stats save and KV sweep
+    uint64_t t_graph_mem = t_save;
+    bool reconf_pending = false;   // a drain-class setting changed: likewise, then rebuild the memory
+    auto apply = [&](const string& js) {
+        bool changed = false;
+        for (auto& [k, v] : parse_flat_json(js)) {
+            Setting* p = cfg.find(k);
+            if (!p)
+                continue;
+
+            const string old = p->val;
+            if (!cfg.set(k, v, "ui") || p->val == old)
+                continue;
+
+            changed = true;
+            printf("setting %s: %s -> %s (%s)\n", p->key.c_str(), old.c_str(), p->val.c_str(), p->cls.c_str());
+            if (p->cls == "live") {
+                prefill_budget = cfg.i("prefill_budget");
+                for (auto& p : pipes)
+                    p.residual = cfg.choice("residual_format");
+                for (auto& p : dpipes)
+                    p.residual = cfg.choice("residual_format");
+                stage0_waves = cfg.i("stage0_waves");
+                prefill_workers = cfg.i("prefill_workers");
+                lanes();
+                kv_sizes();
+                if (kv.on && (p->key == "kv_disk_days" || p->key == "kv_disk_gib"))
+                    kv.sweep_later();
+            } else if (p->cls == "drain" && !dense) {
+                reconf_pending = true;
+            } else if (p->cls == "drain") {
+                cfg.restart.push_back(p->key);   // a dense model has no live memory rebuild yet
+            } else if (std::find(cfg.restart.begin(), cfg.restart.end(), p->key) == cfg.restart.end()) {
+                cfg.restart.push_back(p->key);
+            }
+        }
+
+        if (changed) {
+            cfg.save();
+            publish(false);
+        }
+    };
+
+    // drain-class settings, with nothing in flight: the sequence state and the expert cache are reallocated for the
+    // new slots / KV format / VRAM budget, every graph is rebuilt, and the running sequences are prefilled again
+    // from their tokens (their state lived in the old buffers), so they continue where they were
+    auto reconfigure = [&] {
+        const uint64_t t0 = now_ns();
+        for (auto& m : stages)
+            m->clear_graphs();
+        for (auto& gm : graph_memory)
+            gm.reset();
+        mem_settings();
+        kvt = cfg.choice("kv_format");
+        sfmt = cfg.choice("state_format");
+        graph_max = cfg.i("graphs");
+        slots = cfg.i("slots") > 0 ? cfg.i("slots") : auto_slots();
+        set_n2();
+        if (cfg.i("slots") <= 0)
+            grow_slots();
+
+        // the sequences, running and waiting: everything they ran becomes pending again (a parked one's saved state
+        // too); in order, the running ones take the new slots and pages while those last, the rest wait at the head of
+        // the queue
+        auto again = [&](qfn::Seq* q) {
+            vector<int> all = q->toks;
+            if (q->next >= 0)
+                all.push_back(q->next);   // sampled and sent, not run yet
+            all.insert(all.end(), q->pending.begin(), q->pending.end());
+            q->pending = std::move(all);
+            q->toks.clear();
+            q->next = -1;
+            q->fresh = true;
+            q->draft = -1;
+            q->sbuf = 0;
+            q->mtp_ok = true;
+            q->blob.reset();
+            q->pages.clear();
+        };
+
+        free_slots.clear();
+        reset_pages();   // the state is reallocated: no page holds anything
+        deque<unique_ptr<qfn::Seq>> over;   // running ones beyond the new slots or pages
+        int ns = 0;
+        for (auto it = act.begin(); it != act.end();) {
+            qfn::Seq* q = it->get();
+            again(q);
+            if (ns < slots && nfree() >= need(q)) {
+                q->slot = ns++;
+                take_pages(q, need(q));
+                seq_note("reset", q, (int)q->pending.size(), q->max_new);
+                pages_note(q);
+                ++it;
+            } else {
+                seq_note("park", q, q->gen, 0);
+                q->slot = -1;
+                over.push_back(std::move(*it));
+                it = act.erase(it);
+            }
+        }
+
+        for (auto& q : waitq)
+            again(q.get());
+        waitq.insert(waitq.begin(), std::make_move_iterator(over.begin()), std::make_move_iterator(over.end()));
+        for (int i = slots - 1; i >= ns; i--)
+            free_slots.push_back(i);
+
+        // the state and the expert cache, reallocated
+        for (Space* x : ss)
+            x->release();
+        for (Space* x : xs)
+            x->release();
+        cap = caps();
+        for (int attempt = 0;; attempt++) {
+            for (auto& flag : xc.on_gpu)
+                flag = false;
+            for (auto& y : xc.L) {
+                std::fill(y.slot.begin(), y.slot.end(), -1);
+                y.ex.clear();
+                y.slab = nullptr;
+                y.dslot = nullptr;
+                y.spares.clear();
+            }
+
+            xc.fill(gpu_of(), cap, true);
+            bool ok = true;
+            for (int d = 0; d < ndev; d++) {
+                if (!ss[d]->base && !ss[d]->reserve(state_bytes(d))) {
+                    fprintf(stderr, "reconfigure: no VRAM for the state of %d slots on GPU%d\n", slots, d);
+                    std::_Exit(1);
+                }
+
+                if (!xs[d]->reserve(xc.bytes_on(d) + (size_t)qfn::NL * 4096)) {
+                    ok = false;
+                    cap[d] = cap[d] > (1ull << 30) ? cap[d] - (1ull << 30) : 0;
+                }
+            }
+
+            if (ok)
+                break;
+
+            for (Space* x : xs)   // something else took VRAM since the start: 1 GiB less and again
+                x->release();
+            if (attempt == 8) {
+                fprintf(stderr, "reconfigure: no VRAM for the expert cache\n");
+                std::_Exit(1);
+            }
+        }
+
+        xc.place(xs);
+        if (!loading->reserve(ndev * TensorCache::K * TensorCache::CH)) {
+            fprintf(stderr, "cannot reserve model load staging\n");
+            std::_Exit(1);
+        }
+
+        for (int d = 0; d < ndev; d++)
+            ring.push_back(loading->alloc(TensorCache::K * TensorCache::CH, "load staging ring", 4096));
+        Step* up = xc.plan_load(&io, gpu, ring, next_id++);
+        if (!up->jobs.empty()) {
+            submit(up);
+            pump.wait_for(up);
+            pump.account(up);
+        }
+
+        delete up;
+        loading->release();
+        ring.clear();
+
+        // the stages over the new state
+        for (auto& m : stages) {
+            m->cache_buffers();
+            m->graph_max = graph_max;
+            m->nslot = slots;
+            m->npage = pages_for(slots);
+            m->kvt = kvt;
+            m->sfmt = sfmt;
+            m->n2 = n2;
+        }
+
+        for (int d = 0; d < ndev; d++) {
+            pipes[0].stages[d]->state_buffers(qfn::Model::space_dv(ss[d]));
+            for (int w = 1; w < waves; w++)
+                pipes[w].stages[d]->share_state(*pipes[0].stages[d]);
+        }
+
+        prepare_graphs();
+        pump.slots = slots;
+        string resident;
+        for (int d = 0; d < ndev; d++)
+            resident += (d ? ", GPU" : "GPU") + to_string(d) + " " + to_string(xc.bytes_on(d) >> 20) + " MiB";
+        printf("reconfigured in %.2f s: %d slots, KV %s, %d experts resident (%s), %zu sequences prefilled again\n", (now_ns() - t0) / 1e9,
+               slots, cfg.s("kv_format").c_str(), xc.resident(), resident.c_str(), act.size());
+        publish(true);
+        for (auto& q : act)   // the UI's page table starts over with the hello
+            pages_note(q.get());
+    };
+
+#ifndef _WIN32
+    fb::Sampler prof;
+#endif
+
+    // ---- the conductor's loop
+    for (;;) {
+        if (auto value = inspector.take(); !value.empty())
+            net.send(F_TENSOR, value.data(), value.size());
+        if (heap_req.exchange(false)) {
+            auto js = heap::snapshot();
+            js.pop_back();
+            js += ",\"caches\":{\"expert_hits\":" + to_string(xc.dram_hits()) + ",\"expert_misses\":" + to_string(xc.dram_misses()) +
+                  ",\"expert_bytes\":" + to_string(xc.dram_bytes()) + ",\"ngram_hits\":" + to_string(tc.ngram.hits.load()) +
+                  ",\"ngram_misses\":" + to_string(tc.ngram.misses.load()) + ",\"upload_bytes\":" + to_string(xc.uploaded.load()) +
+                  ",\"demote_bytes\":" + to_string(xc.demoted.load()) + "}}";
+            net.send(F_HEAP, js.data(), js.size());
+        }
+
+        // housekeeping
+        if (now_ns() - t_save > 30000000000ull) {   // routing counts
+            xc.save();
+            t_save = now_ns();
+        }
+
+        if (kv.on && now_ns() - t_sweep > 3600000000000ull) {   // KV snapshots past their days
+            kv.sweep_later();
+            t_sweep = now_ns();
+        }
+
+        if (now_ns() - t_graph_mem > 1000000000ull) {
+            t_graph_mem = now_ns();
+            bool changed = false;
+            for (auto& gm : graph_memory)
+                changed |= gm.changed.exchange(false);
+            if (changed)
+                pump.note(F_MEM, spaces.json());
+        }
+
+        // bench: the warm-up done, the measured pass; that done, the summary
+        if (bench && bench_done == streams && phase == 0) {
+            printf("bench: warm-up done in %.2f s\n", (now_ns() - bs[0].t0) / 1e9);
+            phase = 1;
+            bench_done = 0;
+#ifndef _WIN32
+            if (getenv("FB_PROF"))
+                prof.start(1000, true);
+#endif
+            bench_cpu = cpu_seconds();
+            for (GpuLane* g : gpu)
+                bench_naps -= g->naps;
+            nvtxRangePushA("bench measured");
+            enqueue(bench_tokens);
+            t_meas = now_ns();
+        }
+
+        // --late: the before window from half its arrival time, then the prompt
+        if (bench && phase == 1 && !late.empty() && !late_t[1]) {
+            const double el = (now_ns() - t_meas) / 1e9;
+            if (!late_t[0] && el >= late_at / 2)
+                late_t[0] = now_ns();
+            if (el >= late_at) {
+                lock_guard l(rq_mu);
+                const uint32_t id = 2 * streams;
+                rq.push_back(Request{ id, 8, 0, id, 0.0f, 1.0f, {}, late });
+                bs[id].t0 = late_t[1] = now_ns();
+                bs[id].prompt = (int)late.size();
+            }
+        }
+
+        if (bench && bench_done == streams && (late.empty() || bs[2 * streams].end)) {
+            nvtxRangePop();
+            uint64_t t0 = UINT64_MAX, t1 = 0, gen = 0, hash = 0;
+            double ttft = 0, ttft_max = 0, rate = 0;
+            for (int i = streams; i < 2 * streams; i++) {
+                const BenchSeq& b = bs[i];
+                t0 = std::min(t0, b.t0);
+                t1 = std::max(t1, b.end);
+                gen += b.n;
+                hash = hash * 31 + b.hash;
+                const double f = (b.first - b.t0) / 1e9;
+                ttft += f;
+                ttft_max = std::max(ttft_max, f);
+                if (b.n > 1)
+                    rate += (b.n - 1) / ((b.end - b.first) / 1e9);
+            }
+
+            const double wall = (t1 - t0) / 1e9;
+            printf("bench: %d streams, %llu tokens in %.2f s = %.1f tok/s aggregate; first token %.2f s mean, %.2f s max; "
+                   "%.1f tok/s per stream while decoding\n",
+                   streams, (unsigned long long)gen, wall, gen / wall, ttft / streams, ttft_max, rate / streams);
+            for (GpuLane* g : gpu)
+                bench_naps += g->naps;
+            printf("bench: output hash %016llx\n", (unsigned long long)hash);
+            if (!late.empty()) {
+                auto rate = [&](int a) { return (late_n[a + 1] - late_n[a]) / ((late_t[a + 1] - late_t[a]) / 1e9); };
+                auto pc = [](vector<double>& v, double p) {
+                    std::sort(v.begin(), v.end());
+                    return v.empty() ? 0.0 : v[std::min(v.size() - 1, (size_t)(p * v.size()))];
+                };
+                const double pf = (late_t[2] - late_t[1]) / 1e9;
+                printf("bench: late prompt of %zu tokens at %.1f s: first token after %.2f s (%.0f tok/s), %d of %d streams "
+                       "decoding then\n",
+                       late.size(), late_at, pf, late.size() / pf, late_busy, streams);
+                for (int a = 0; a < 2; a++)
+                    printf("bench:   %s: %.1f tok/s aggregate, token gaps p50 %.0f ms, p90 %.0f, p99 %.0f, max %.0f\n",
+                           a ? "during its prefill" : "before it         ", rate(a), pc(late_gap[a], 0.5), pc(late_gap[a], 0.9),
+                           pc(late_gap[a], 0.99), pc(late_gap[a], 1.0));
+            }
+            if (pump.all_draft) {
+                printf("bench: MTP drafts %llu, accepted %.1f%% (warm-up included)\n", (unsigned long long)pump.all_draft,
+                       100.0 * pump.all_accept / pump.all_draft);
+            }
+            if (n_park)
+                printf("bench: %llu parks (warm-up included), their unparks took back %llu of %llu pages still in VRAM\n",
+                       (unsigned long long)n_park, (unsigned long long)n_kept, (unsigned long long)n_back);
+
+            auto pct = [](uint64_t h, uint64_t m) { return h + m ? 100.0 * h / (h + m) : 0.0; };
+            if (!dense) {
+                printf("bench: DRAM caches (warm-up included): experts %.1f%% of %llu, n-gram rows %.1f%% of %llu\n",
+                       pct(xc.dram_hits(), xc.dram_misses()), (unsigned long long)(xc.dram_hits() + xc.dram_misses()),
+                       pct(tc.ngram.hits, tc.ngram.misses), (unsigned long long)(tc.ngram.hits + tc.ngram.misses));
+                if (xc.upload)
+                    printf("bench: expert transfers (warm-up included): %.3f GiB staged, %.3f GiB demoted; %.3f GiB in DRAM, %zu duplicate "
+                           "bytes\n",
+                           xc.uploaded.load() / 1073741824.0, xc.demoted.load() / 1073741824.0, xc.dram_bytes() / 1073741824.0,
+                           xc.duplicate_bytes());
+            }
+
+            while (pstep)   // the promotions in flight, then the device residency against the host's
+                for (Step* s : pump.wait(2))
+                    if (s == pstep) {
+                        pump.account(s);
+                        delete s;
+                        pstep = nullptr;
+                    }
+            if (!dense)
+                printf("bench: %llu expert promotions, residency check %s\n", (unsigned long long)xc.n_promo.load(),
+                       xc.verify_all() ? "FAILED" : "ok");
+            printf("bench: process CPU %.2f cores (all threads), GPU lane naps %.0f/s (poll spin %d us, max %d us)\n",
+                   (cpu_seconds() - bench_cpu) / wall, bench_naps / wall, cfg.i("poll_spin_us"), cfg.i("poll_max_us"));
+            for (int d = 0; d < ndev; d++) {
+                auto& gm = graph_memory[d];
+                printf("bench: GPU%d graphs %zu, observed graph/driver growth %.1f MiB, direct fallbacks %zu\n", d, gm.captured,
+                       gm.space->used / 1048576.0, gm.bypassed);
+                size_t free, total;
+                CK(cudaSetDevice(d));
+                CK(cudaMemGetInfo(&free, &total));
+                printf("bench: GPU%d events %zu, device memory change since preparation %+.1f MiB\n", d, gpu[d]->event_count.load(),
+                       ((double)gm.free_at_init - free) / 1048576.0);
+            }
+
+            for (int i = 0; i < 40; i++)   // let the telemetry drain into the trace
+                pump.wait(5);
+            if (pump.trace)
+                fclose(pump.trace);
+#ifndef _WIN32
+            if (getenv("FB_PROF")) {
+                prof.finish();
+                fb::report(prof, getenv("FB_PROF"), 0);
+                printf("bench: profile of %llu samples -> %s\n", (unsigned long long)prof.total, getenv("FB_PROF"));
+            }
+#endif
+            if (!dense)
+                xc.save();
+            fflush(stdout);
+            std::_Exit(0);
+        }
+
+        // settings from the front end
+        vector<string> sets_now;
+        {
+            lock_guard l(rq_mu);
+            sets_now.swap(sets);
+        }
+
+        for (auto& js : sets_now)
+            apply(js);
+
+        // the requests join the queue; cancels; copies done (a parked stream to the back of the queue); then the queue's
+        // head joins while there is a slot and the pages it needs (first come first served: no one passes the head)
+        {
+            lock_guard l(rq_mu);
+            while (!rq.empty()) {
+                Request r = std::move(rq.front());
+                rq.pop_front();
+                if (r.client && r.client != net.client)
+                    continue;
+
+                if (r.tok.size() + 1 > (size_t)qfn::CTX) {
+                    reply(r.id, true, 4, -1, r.client);
+                    continue;
+                }
+
+                auto q = make_unique<qfn::Seq>();
+                q->id = r.id;
+                q->client = r.client;
+                q->pending = r.tok;
+                q->stop = r.stop;
+                q->max_new = (int)r.max_new;
+                q->smp = r.sampling;
+                q->bias = std::move(r.bias);
+                q->rng.seed(r.seed);
+                q->keep = r.keep;
+                q->cache_ends = q->keep.empty() || q->keep.back() == (int)r.tok.size();
+                q->min_new = r.min_new;
+                q->think = r.think;
+                q->think_end = r.think_end;
+                q->close.assign(r.close.rbegin(), r.close.rend());
+                q->partial = r.partial;
+                bool bad = false;   // images: vision on, their pads in the prompt, their size
+                for (auto& im : r.imgs) {
+                    const int n = im.nx * im.ny;
+                    bad |= !vis_bytes || n > venc.max_tok || im.w != im.nx * 32 || im.h != im.ny * 32 || im.p0 < 0 ||
+                           im.p0 + n > (int)r.tok.size();
+                    for (int k = 0; !bad && k < n; k++)
+                        bad |= r.tok[im.p0 + k] != info->image_pad;
+                }
+
+                if (bad) {
+                    printf("request %u: bad images, refused\n", r.id);
+                    reply(r.id, true, 4, -1, r.client);
+                    continue;
+                }
+
+                for (auto& im : r.imgs) {   // encoded once admitted (encode), unless a snapshot covers them
+                    auto t = make_shared<vis::Task>();
+                    t->rgb = std::move(im.rgb);
+                    t->h = im.h;
+                    t->w = im.w;
+                    q->imgs.push_back({ im.p0, im.nx, im.ny, t, im.hash });
+                }
+
+                waitq.push_back(std::move(q));
+            }
+
+            for (auto& q : act)
+                if ((q->client && q->client != net.client) ||
+                    std::find(cancels.begin(), cancels.end(), pair(q->client, q->id)) != cancels.end())
+                    q->cancel = true;
+            for (auto it = waitq.begin(); it != waitq.end();) {   // cancelled while waiting
+                qfn::Seq* q = it->get();
+                if (!q->cancel && (!q->client || q->client == net.client) &&
+                    std::find(cancels.begin(), cancels.end(), pair(q->client, q->id)) == cancels.end()) {
+                    ++it;
+                    continue;
+                }
+
+                reply(q->id, true, 3, -1, q->client);
+                if (q->admitted)
+                    seq_note("done", q, q->gen, 3);
+                it = waitq.erase(it);
+            }
+
+            cancels.clear();
+        }
+
+        for (auto it = act.begin(); it != act.end();) {   // copies done; a restore that failed runs the whole prompt after all
+            qfn::Seq* q = it->get();
+            if (!q->kv || !q->kv->state) {
+                ++it;
+                continue;
+            }
+
+            kv_note(*q->kv, q->kv->state);
+            if (q->kv->park && q->kv->save) {   // parked: its slot and pages come back, it waits at the back of the queue
+                n_park++;
+                q->blob = q->kv->blob;
+                q->kv.reset();
+                seq_note("park", q, q->gen, 0);
+                free_slots.push_back(q->slot);
+                give_pages(q->pages, q->keyed(q->toks), q->mtp_ok);
+                q->pages.clear();
+                pages_note(q);
+                q->slot = -1;
+                waitq.push_back(std::move(*it));
+                it = act.erase(it);
+                continue;
+            }
+
+            if (!q->kv->save && !q->kv->park) {
+                if (q->kv->state == 2) {
+                    q->pending.insert(q->pending.begin(), q->toks.begin(), q->toks.end());
+                    q->toks.clear();
+                    q->fresh = true;
+                    encode(q);
+                } else {
+                    q->mtp_ok = q->kv->mtp_ok;
+                }
+
+                printf("request %u: %s\n", q->id,
+                       q->kv->state == 2 ? "snapshot missing or damaged, prefilling the whole prompt"
+                       : q->kv->src == 1 ? "restored from DRAM"
+                                         : "restored from disk");
+            }
+
+            q->kv.reset();
+            ++it;
+        }
+
+        for (auto it = held.begin(); it != held.end();) {   // finished streams' slots and pages, once their snapshot is copied out
+            if ((*it)->state) {
+                kv_note(**it, (*it)->state);
+                free_slots.push_back((*it)->slot);
+                give_pages((*it)->pages, (*it)->tok, (*it)->mtp_ok);
+                it = held.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        // (a copy into VRAM takes back the pages that still hold their tokens, rather than copying them)
+        while (!waitq.empty() && !free_slots.empty() && nfree() >= need(waitq.front().get())) {
+            qfn::Seq* q = waitq.front().get();
+            q->slot = take_slot();
+            q->wave = least(seqs());
+            vector<uint64_t> pk;
+            vector<char> have;
+            if (q->blob) {   // a parked stream: its state back from host memory
+                claim_pages(q, q->keyed(q->toks), q->mtp_ok, pk, have);
+                take_pages(q, need(q) - (int)q->pages.size());
+                n_kept += std::count(have.begin(), have.end(), 1);
+                n_back += have.size();
+                q->sbuf = 0;
+                q->kv = kv.unpark(q->slot, q->pages, q->toks, std::move(q->blob), std::move(pk), std::move(have));
+                seq_note("resume", q, 0, q->max_new);
+                kv_note(*q->kv, 0);
+            } else if (q->admitted) {   // prefilled again after a reconfiguration
+                take_pages(q, need(q));
+                seq_note("reset", q, (int)q->pending.size(), q->max_new);
+                encode(q);
+            } else {   // a request: resumed from a snapshot of a prefix of its prompt if there is one
+                const size_t np = q->pending.size();
+                uint64_t k = 0;
+                bool mtp = true;
+                const int n = kv.on ? kv.match(q->keyed(q->pending), k, mtp, [&](int m) { return !q->splits(m); }) : 0;
+                int kept = 0;
+                if (n) {   // (the sequence waits for its copy)
+                    q->toks.assign(q->pending.begin(), q->pending.begin() + n);
+                    q->pending.erase(q->pending.begin(), q->pending.begin() + n);
+                    q->fresh = false;
+                    const vector<int> kt = q->keyed(q->toks);
+                    claim_pages(q, kt, mtp, pk, have);
+                    kept = (int)std::count(have.begin(), have.end(), 1);
+                    q->kv = kv.restore(q->slot, q->pages, std::move(pk), std::move(have), k, kt);
+                }
+
+                take_pages(q, need(q) - (int)q->pages.size());
+                printf("request %u: %zu prompt tokens%s, max %d new, slot %d, wave %d\n", q->id, np,
+                       n ? (", the first " + to_string(n) + " from a snapshot, " + to_string(kept) + " of its " +
+                            to_string(q->kv->pk.size()) + " pages still in VRAM").c_str()
+                         : "",
+                       q->max_new, q->slot, q->wave);
+                seq_note("admit", q, (int)q->pending.size(), q->max_new);
+                encode(q);
+                if (q->kv)
+                    kv_note(*q->kv, 0);
+            }
+
+            q->admitted = true;
+            pages_note(q);
+            act.push_back(std::move(waitq.front()));
+            waitq.pop_front();
+        }
+
+        pump.active = (int)act.size();
+        pump.queued = (int)waitq.size();
+
+        // with nothing in flight: a reconfiguration or expert promotions
+        bool any = false;
+        for (auto& f : fl)
+            any |= f.s != nullptr;
+        any |= !vsteps.empty() || pstep;
+        if (!any && reconf_pending && !kv.inflight) {
+            reconfigure();
+            reconf_pending = false;
+            for (auto& q : act)   // prefilled again: images a snapshot had covered
+                encode(q.get());
+            if (kv.on && kv.fp != kv_fp()) {   // other formats: other snapshots
+                kv.fp = kv_fp();
+                kv.reindex();
+            }
+        }
+
+        // expert promotions alongside the steps: a plan when the last one is done and every step in flight began after it
+        if (!dense && !xc.upload && cfg.b("promote") && !pstep && !reconf_pending) {
+            bool clear = true;
+            for (auto& f : fl)
+                clear &= !f.s || f.s->id > promo_fence;
+            if (clear && (pstep = xc.plan_promote(&io, gpu, next_id)))
+                next_id++, submit(pstep);
+        }
+
+        // prompt work on the last prefill_workers CPU workers while some sequence decodes, else on all of them
+        {
+            const bool decoding = std::any_of(act.begin(), act.end(), [](auto& q) { return q->pending.empty(); });
+            const int c = decoding ? prefill_workers : 0;
+            if (c != pool_cap)
+                cpool.cap(pool_cap = c);
+        }
+
+        // the idle waves, longest idle first, while stage 0 has room for another
+        vector<int> idle;
+        for (int w = 0; w < waves; w++)
+            if (!fl[w].s)
+                idle.push_back(w);
+        std::sort(idle.begin(), idle.end(), [&](int a, int b) { return t_idle[a] < t_idle[b]; });
+        for (int w : idle) {
+            const int s0 = stage0_waves > 0 ? stage0_waves : (waves + ndev - 1) / ndev;
+            if (reconf_pending || in_stage0() >= s0)
+                break;
+
+            for (qfn::Seq* q : seqs()) {   // cancelled, or the context is full
+                if (q->wave != w || q->fly || q->kv)
+                    continue;
+
+                if (!q->cancel && !(q->pending.empty() && q->toks.size() + 1 > (size_t)qfn::CTX))
+                    continue;
+
+                reply(q->id, true, q->cancel ? 3 : 4, -1, q->client);
+                drop(q, q->cancel ? 3 : 4);
+            }
+
+            for (qfn::Seq* q : seqs()) {   // its pages full: another page, or parked while others wait (or no page is free)
+                if (q->wave != w || q->fly || q->kv || !q->pending.empty() || q->next < 0 || q->toks.size() < q->pages.size() * KP)
+                    continue;
+
+                if (nfree() && (waitq.empty() || !kv.pin)) {
+                    take_pages(q, 1);
+                    pages_note(q);
+                } else if (kv.pin) {
+                    q->kv = kv.park(q->slot, q->sbuf, q->pages, q->toks, q->mtp_ok);
+                    kv_note(*q->kv, 0);
+                }
+            }
+
+            {
+                // balance toward an even share: this idle wave's excess goes to the emptiest waves (they take it in their
+                // next step), and idle waves' excess comes here. A sequence moves only while its wave is idle: it is in
+                // no step then. Its state stays in its slot. QFN, while some wave has no prompt: the waves with one (or
+                // running a prompt's chained chunk) hand all their decoding sequences to the others and take none, so a
+                // prompt chunk's step carries no decode tokens that would wait for its CPU experts
+                vector<char> pw(waves, 0);   // prompt waves
+                for (auto& q : act)
+                    pw[q->wave] |= !dense && !q->pending.empty();
+                for (int v = 0; v < waves; v++)
+                    pw[v] |= !dense && fl[v].s && fl[v].s->prefill == fl[v].s->tokens;
+                int nw = waves - (int)std::count(pw.begin(), pw.end(), 1);   // waves that share out the rest
+                if (!nw) {
+                    std::fill(pw.begin(), pw.end(), 0);
+                    nw = waves;
+                }
+
+                vector<int> n(waves, 0);   // sequences to share out per wave (prompt waves: their decoding ones)
+                int nd = 0;
+                for (auto& q : act)
+                    if (!pw[q->wave] || q->pending.empty())
+                        n[q->wave]++, nd++;
+                const int share = (nd + nw - 1) / nw;
+                auto out = [&](qfn::Seq* q) { return pw[q->wave] ? q->pending.empty() : n[q->wave] > share; };   // to move
+                for (auto& q : act) {
+                    int to = -1;   // the emptiest wave without a prompt
+                    for (int v = 0; v < waves; v++)
+                        if (!pw[v] && (to < 0 || n[v] < n[to]))
+                            to = v;
+                    if (q->wave == w && out(q.get()) && to != w && n[to] < share) {
+                        n[w]--;
+                        q->wave = to;
+                        n[to]++;
+                    }
+                }
+
+                for (auto& q : act) {
+                    if (!pw[w] && n[w] < share && q->wave != w && !fl[q->wave].s && out(q.get())) {
+                        n[q->wave]--;
+                        q->wave = w;
+                        n[w]++;
+                    }
+                }
+            }
+
+            auto segs = build(w, seqs(), true);
+            if (!segs->empty())
+                launch(w, segs);
+        }
+
+        // a prompt's next chunk on a still idle wave while its last one runs: the two chain per layer (rt/qfn.h Chain), so
+        // one step's GPU work overlaps the other's CPU experts, and the GPUs pipeline one prompt
+        for (int w : idle) {
+            const int s0 = stage0_waves > 0 ? stage0_waves : (waves + ndev - 1) / ndev;
+            if (reconf_pending || in_stage0() >= s0)
+                break;
+            if (fl[w].s || std::any_of(act.begin(), act.end(), [&](auto& q) { return q->wave == w; }))
+                continue;   // busy, or a home: its sequences would wait for the chunk
+
+            for (qfn::Seq* q : seqs()) {
+                const int at = (int)(q->toks.size() + q->ahead.size());
+                const int room = (int)(q->pages.size() * KP) - at;
+                if (q->fly < 1 || q->fly >= cfg.i("prefill_overlap") || !q->chain || q->pending.empty() || q->kv || q->cancel ||
+                    q->vis_wait() || room <= 0)
+                    continue;
+
+                int n = std::min({ (int)q->pending.size(), qfn::TMAX, room });
+                for (int k : q->keep)   // a chunk ends at a cache point
+                    if (k > at) {
+                        n = std::min(n, k - at);
+                        break;
+                    }
+                auto segs = make_shared<vector<qfn::Seg>>();
+                vector<int> tk(q->pending.begin(), q->pending.begin() + n);
+                q->pending.erase(q->pending.begin(), q->pending.begin() + n);
+                const int nlog = q->pending.empty() ? 1 : 0;
+                segs->push_back({ q, std::move(tk), nlog, 0, -1, nlog > 0, false, true });
+                if (!q->pending.empty())
+                    segs->back().follow = q->pending.front();
+                launch(w, segs, q->chain);
+                break;
+            }
+        }
+
+        for (Step* s : retired)
+            delete s;
+
+        retired.clear();
+
+        // finished steps: images encoded; the sampled tokens to their sequences and the front end
+        for (Step* s : pump.wait(2)) {
+            if (s == pstep) {
+                pump.promoted(s);
+                pump.account(s);
+                delete s;
+                pstep = nullptr;
+                promo_fence = next_id - 1;
+                continue;
+            }
+
+            if (auto it = vsteps.find(s); it != vsteps.end()) {
+                pump.account(s);
+                it->second->state = 1;
+                vsteps.erase(it);
+                delete s;
+                continue;
+            }
+
+            const int w = finish(s, true);
+            for (auto& g : *fl[w].segs) {
+                if (!g.sample) {   // a prompt chunk that ends at a cache point: a snapshot there (the sequence waits for its copy)
+                    qfn::Seq* q = g.sq;
+                    if (g.prompt && !q->pending.empty() && !q->kv && kv.on &&
+                        std::binary_search(q->keep.begin(), q->keep.end(), (int)q->toks.size()) &&
+                        !kv.has(kv.key(q->keyed(q->toks).data(), (int)q->toks.size()))) {
+                        q->kv = kv.save(q->slot, q->sbuf, q->pages, q->keyed(q->toks), q->mtp_ok);
+                        kv_note(*q->kv, 0);
+                    }
+
+                    continue;
+                }
+
+                qfn::Seq* q = g.sq;
+                bool done = false, forced = false;
+                // a reasoning budget is spent after its tokens, at the end of a character
+                auto spend = [&] {
+                    if (q->think >= 0 && q->gen >= q->think && !std::binary_search(q->partial.begin(), q->partial.end(), q->next))
+                        q->think = -1;
+                };
+                for (int t : { g.out, g.acc == 2 ? g.out2 : -1 }) {
+                    if (t < 0 || done)
+                        continue;
+
+                    // a reasoning budget spent: the front end's close replaces the samples (an accepted draft, which ran,
+                    // is never replaced: none is made for a token that may be forced)
+                    spend();
+                    if (q->think < 0 && !q->close.empty()) {
+                        t = q->close.back();
+                        q->close.pop_back();
+                        forced = true;
+                    } else if (t == q->think_end) {
+                        q->think = -1;   // reasoning ended within its budget
+                        q->close.clear();
+                    }
+
+                    q->gen++;
+                    if (q->smp.presence || q->smp.frequency)
+                        q->generated[t]++;
+                    q->next = t;
+                    const bool stop = std::find(q->stop.begin(), q->stop.end(), t) != q->stop.end();
+                    done = stop || q->gen >= q->max_new;
+                    reply(q->id, done, stop ? 1 : done ? 2 : 0, t, q->client);
+                    if (done)
+                        drop(q, stop ? 1 : 2);
+                }
+
+                if (!done) {
+                    spend();
+                    q->draft = forced || (q->think < 0 && !q->close.empty()) ? -1 : g.mdraft;   // a sample's draft
+                }
+                // the end of its prompt, unless a cache point is a few tokens before it (a chat's generation prompt:
+                // running them again costs a step, a snapshot another copy of the slot's state)
+                const int end = (int)q->toks.size();
+                const bool soon = std::any_of(q->keep.begin(), q->keep.end(), [&](int k) { return k < end && end - k <= 16; });
+                if (!done && g.prompt && !soon && kv_worth(q)) {
+                    q->kv = kv.save(q->slot, q->sbuf, q->pages, q->keyed(q->toks), q->mtp_ok);
+                    kv_note(*q->kv, 0);
+                }
+            }
+
+            fl[w].segs.reset();
+        }
+    }
+}

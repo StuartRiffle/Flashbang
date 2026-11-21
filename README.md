@@ -1,0 +1,149 @@
+# Flashbang
+
+Flashbang is an LLM inference engine for running large models on a workstation: consumer GPUs plus the CPU. It runs
+Qwen3.8 Flash Next (a 125B hybrid MoE with 6B active parameters and a 51B n-gram embedding) with its non-resident
+experts on the CPU, and dense Qwen hybrids (Qwen3.8 27B, Qwen3.5 9B) on the same machinery. It serves an
+OpenAI-compatible API with images and code completion, and a live dashboard that shows every job of every step.
+
+- `rt/`: the engine, C++20 and CUDA
+- `fe/`: the front end, Rust: HTTP API, tokenizer and chat template, tray app
+- `ui/`: the dashboard, plain JS
+- `src/`: **fbop**, the CPU GEMM kernels over GGUF quantization formats, per x86 ISA (see `src/README.md`)
+- `cuda/`: **fbcu**, the CUDA GEMM kernels over the same formats (see `cuda/README.md`)
+- `model/`: one header per supported model
+
+This is research code: simple, measured, and changing.
+
+## Features
+
+- **Engine**: pipeline stages by layer range over 1-4 GPUs, several steps in flight, continuous batching of decode
+  tokens and prompt chunks, CUDA graphs, MTP speculative decoding, NUMA-aware CPU expert workers (SSE4.2 through
+  AVX-512 VNNI), optional demand upload of experts.
+- **Memory**: paged KV cache with timeslicing under load (streams park in host memory at page boundaries), whole-
+  state prefix snapshots in DRAM and on disk that share their KV pages (free pages keep theirs in VRAM, so a tool
+  loop's next turn copies only the recurrent state), context up to 1M tokens (static YaRN), sparse indexer attention
+  for QFN past 2K tokens.
+- **API**: `/v1/chat/completions` (streaming, reasoning, images, tool calls), `/v1/completions` (with `suffix` for
+  fill-in-the-middle), llama.cpp's `/infill`, `/v1/models`, `/health`.
+- **Dashboard**: a timeline of every lane, load, KV page table, live stream consoles, memory budgets, tensor viewer,
+  settings, speed test.
+
+Not supported: grammar-constrained output, `logprobs`, `n > 1`, embeddings, video, the Responses and Anthropic
+APIs, serving beyond localhost, authentication.
+
+## Models
+
+Three quants of each model, which the app's Model page (or its status window) downloads from the Hugging Face Hub:
+
+| model (id) | Q2 | Q3 | Q4 |
+|---|---|---|---|
+| Qwen3.8 Flash Next (`qfn`) | ISTA-DASLab GSQ-RCO Q2_0, 69 GB | ISTA-DASLab GSQ-RCO IQ3_S, 86 GB | Unsloth UD-Q4_K_XL, 114 GB |
+| Qwen3.8 27B (`27b`) | ISTA-DASLab GSQ-RCO IQ2_S, 11 GB | ISTA-DASLab GSQ-RCO IQ3_S, 13 GB | LM Studio Q4_K_M, 18 GB |
+| Qwen3.5 9B (`9b`) | Unsloth UD-Q2_K_XL, 5.4 GB | Unsloth Q3_K_M, 5.8 GB | Unsloth Q4_K_M, 6.8 GB |
+
+They are on the Hub at [StuartRiffle/Qwen3.8-Flash-Next-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang),
+[StuartRiffle/Qwen3.8-27B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang) and
+[StuartRiffle/Qwen3.5-9B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.5-9B-Flashbang), each package with a `.torrent`
+whose web seed is the Hub. QFN's Q2 and Q4 are the GGUFs Strata runs, for comparisons. A package is `<stem>-<quant>.flashbang.zip`
+(`Qwen-3.8-Flash-Next-Q3.flashbang.zip`), one uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer,
+the vision encoder, tokenizer, chat template and the base model's license; the engine reads it in place. Select one
+with `--model qfn-q3`, or `--model qfn` for an installed quant (Q3, else Q4, else Q2). Build them with (after
+building the engine, which draws each tensor's histogram into the package):
+
+```
+python -m pip install gguf==0.19.0 PyYAML numpy==2.5.2 Pillow
+python tool/model_zip.py qfn-q3 | qfn | all          a recipe, a model's quants, or all; writes models/<package>
+python tool/model_publish.py <recipe|model|all> --dir <packages> [--upload]     fe/catalog.json, and the Hub
+```
+
+`tool/model_sources.json` pins every source by revision and SHA-256. `aria2c` on PATH speeds up downloads.
+Downloads go to `models/.downloads/` and are deleted after the package verifies (`--keep-gguf` keeps them;
+`--gguf-dir` reuses local files; `--out` changes the destination). Allow room for the GGUFs and the package.
+
+QFN keeps its non-resident experts and n-gram rows in DRAM caches in front of the package (`expert_dram_mib`,
+16 GiB, and `ngram_dram_mib`, 4 GiB, by default); a fast NVMe drive and more RAM both help. The dense models must
+fit in VRAM.
+
+## Build
+
+Windows: CUDA 11.2 (nvcc with the VS 2019 host compiler), VS 2022 for the C++20 host code (any edition with the C++
+tools; the scripts find them through vswhere), Rust 1.95 (MSVC). Linux: CUDA 12 and g++. Kernels are built for sm_86
+with compute_86 PTX (JIT on newer GPUs), so the GPUs must be RTX 30 series or newer.
+
+```
+rt\build.bat           the engine: rt\flashbang.exe ("rt\build.bat all" also rebuilds fbcu and the fbop objects)
+fe\build.bat           the front end: fe\flashbang-desktop.exe
+tool\checks.bat        unit checks, after rt\build.bat; cd fe && cargo test --release for the front end
+rt/build.sh            Linux engine; cd fe && cargo build --release for the front end
+src\build.bat          fbop.exe, the CPU kernels' standalone verifier and benchmark (src/README.md; Linux: src/build.sh)
+```
+
+## Install
+
+`dist\Flashbang-Setup-<version>.exe` (built by `installer\build.bat`, which needs Inno Setup 6) installs Flashbang
+for the current user in `%LOCALAPPDATA%\Programs\Flashbang`, without administrator rights, with a Start menu entry
+and optionally a start at sign-in. Settings, logs and models live in `%LOCALAPPDATA%\Flashbang` (models anywhere:
+Model page, Storage), and updates and uninstalls leave them alone. On its first start the status window suggests the
+Qwen3.8 Flash Next quant for the PC, whose expert cache starts from routing statistics the installer ships
+(`installer/expert-stats.bin`); the app updates itself from the GitHub repository's releases (`update_repo` in
+`desktop.json`, `StuartRiffle/Flashbang` by default). To release: raise `version` in `fe/Cargo.toml`, run
+`installer\build.bat`, then `gh release create v<version> dist\Flashbang-Setup-<version>.exe`.
+
+## Run
+
+```
+start.bat                              the tray app; right-click its icon to load a model
+start.bat --model qfn-q3               load a model at startup
+fe\flashbang-desktop.exe --no-tray --model 9b -- --context 65536     headless; engine settings after --
+```
+
+The UI and API are at `http://127.0.0.1:11434/`. Double-click the tray icon for a status window (throughput, expert
+cache hits and MTP drafts over the last 10 s; right-click it to keep it on top); its Model button loads or downloads
+a package, its Dashboard button brings an open dashboard tab forward or opens one. Logs go to `local/flashbang/` in
+the data folder (the repository itself for a checkout, else `%LOCALAPPDATA%\Flashbang`).
+
+Standalone engine modes (unload the tray's model first; `--model <package>` picks the model, TUNING.md has the
+details):
+
+```
+rt\flashbang.exe --mode test --golden <goldens>                          argmax agreement with reference goldens
+rt\flashbang.exe --mode bench --streams 16 --gen 128 --prompts <file>    throughput without the front end
+rt\flashbang.exe --mode kbench --op list                                 GPU ops one at a time
+```
+
+## Settings
+
+Every engine setting, with its help text, is in `rt/config.h`. They are read from `flashbang.yaml` in the data
+folder (written with every default commented out on the first run), overridden by `--<setting> <value>`,
+and changed live from the dashboard's Memory and Settings pages, which save back to the file. A model's own values
+(its layer split, KV pages, VRAM budgets and the like) go in its section at the end of the file:
+
+```
+27b:
+  split: [45]
+  mtp_streams: 12
+```
+
+## Coding clients
+
+Use `http://127.0.0.1:11434/v1` as an OpenAI-compatible endpoint, any API key, and the model id from `/v1/models`.
+Set the client's context window to the engine's `context` setting and leave room for output. Context overflow is
+reported as `context_length_exceeded`. `reasoning_effort: none` disables thinking; reasoning shares the output
+budget, and past the reasoning budget (Settings, or a request's `reasoning_budget_tokens` as in llama.cpp) the thinking
+is closed so the reply still answers. Without `max_tokens` a reply may run to the end of the context, as in llama.cpp.
+Clients that only speak the Responses API are not supported.
+
+For long contexts, `--context 262144` uses native positions; beyond that add `--yarn-factor 4 --yarn-original
+262144`. Static YaRN also changes short-prompt behavior, so leave it off for ordinary use. Longer contexts reserve
+KV memory that would otherwise hold experts or streams.
+
+## Documentation
+
+- `RUNTIME.md`: how the engine works (models, jobs and steps, scheduling, memory, snapshots, kernels, front end)
+- `TUNING.md`: measuring, profiling and changing kernels
+- `AGENTS.md`: notes for coding agents working on this repository
+- `src/README.md`, `cuda/README.md`: the fbop and fbcu kernel libraries
+
+## License
+
+MIT (`LICENSE`). The model packages are not part of this repository: each carries its base model's license.
