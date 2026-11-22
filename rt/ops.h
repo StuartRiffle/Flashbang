@@ -139,6 +139,13 @@ void op_add_streams(float* R, const float* y, int T, cudaStream_t st);
 constexpr int ARGMAX_SCRATCH = 64 * 3;
 void op_argmax_rows(const float* x, int rows, int n, const int* map, int* out, cudaStream_t st, float* prob = nullptr,
                     float* scratch = nullptr);
+// sampling candidates of rows of n logits: a radix select over the floats' order keys (two levels of CAND_BITS bits)
+// finds the highest key threshold with at least k values at or above it; those values (a superset of the top k: the
+// excess shares the threshold's top 22 key bits) go up to cap a row into val / idx in no order, their number into count
+// (more than cap: incomplete). Scratch: hist rows * CAND_BINS (zero, left zero), sel rows * 3
+constexpr int CAND_BITS = 11, CAND_BINS = 1 << CAND_BITS;
+void op_sample_cand(const float* x, int rows, int n, int k, uint32_t* hist, uint32_t* sel, int cap, float* val, int* idx, int* count,
+                    cudaStream_t st);
 // out[i] = the bf16 row inv[ids[i]] of table (rows of n; zeros for -1), i < rows: chained MTP drafts' embeddings
 void op_embed_rows(const uint16_t* table, const int* inv, const int* ids, int rows, int n, float* out, cudaStream_t st);
 void op_swiglu(float* g, const float* u, size_t n, cudaStream_t st);

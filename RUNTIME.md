@@ -175,6 +175,11 @@ mixer L+1 ...
   MTP pass when drafting: the CPU lays out every row whose next token is now known with that token's embedding, the
   GPU runs the MTP layer (and the draft head on draft rows), drafts go back to their segments. Prompt-only steps
   still run MTP up to its KV append so its cache stays whole.
+- Candidates (QFN, `sample_candidates`): when every sampled row of a step draws from its best 256 logits with nothing
+  adjusting them (greedy, or top-k 1-256 without penalties or bias), the head picks each row's candidates on the GPU
+  (a two-pass radix select over the top 22 bits of order-preserving keys, `op_sample_cand`: a superset of the best
+  256) and only those cross instead of the rows; the CPU sorts them by value then id as the full-row sampler orders
+  them, so the samples are the same. A row with more than 2048 candidates (near ties) reads its whole row.
 - `Meta` (`rt/ops.h`): per token position, slot, segment and rotary triple; per segment first row, length, slot,
   state buffer, checkpoint token, page-table offset; the packed page tables. Kernels that mix positions read it, so a
   CUDA graph built once serves every later step of the same token count.
@@ -425,7 +430,7 @@ tokens.
   its experts, and a promotion plan's slot-map patch on a GPU, aux its swaps), `stats` (250 ms JSON, with expert
   misses and promotions a second), `mem`, `step`, `seq`, `config`, `tokens`, `heap`, `tensor`.
 - **Sampling is in the engine** (logits never leave it): bias, penalties, minimum-token stop masking, temperature,
-  top-k, min-p, top-p (`Seq::adjust`, `Model::sample`).
+  top-k, min-p, top-p (`Seq::adjust`, `Model::sample`; QFN's candidate rows `Model::sample_cand`, 3.4).
 - **API** (`fe/src/http.rs`, `api.rs`, `text.rs`): `/v1/chat/completions` (streaming, reasoning as
   `reasoning_content`, images, Qwen XML/JSON tool calls streamed with stable indices), `/v1/completions` (with
   `suffix`: fill-in-the-middle), `/infill` (llama.cpp), `/v1/models`, `/health`; control: `/engine`, `/settings`,

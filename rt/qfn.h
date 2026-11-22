@@ -38,6 +38,7 @@ inline int mtp_depth = 1;        // MTP drafts a step at most: the MTP layer cha
 inline float mtp_min_p = 0.5f;   // a chained draft's draft-head probability needed to run it (mtp_min_p)
 inline bool mtp_q8 = false;      // the MTP layer's bf16 matrices as Q8_0 copies (mtp_q8)
 inline bool mtp_head_q4 = false;   // the draft head as a Q4_0 copy (mtp_head_q4)
+inline bool sample_cands = true;   // sampling from the GPU's candidates when that is exact (sample_candidates)
 
 using fbr::Tensor;
 
@@ -244,6 +245,12 @@ struct Seq {
     vector<int> partial;      // tokens that end inside a character, ascending: the budget is not spent after one
     unordered_map<int, int> generated;
     vector<pair<int, float>> bias;
+
+    // its next step's rows sample from their best k logits with nothing adjusting them (adjust returns them as they are)
+    bool plain(int k) const {
+        return gen >= min_new && bias.empty() && !smp.presence && !smp.frequency && smp.repeat == 1 &&
+               (smp.temp <= 0 || (smp.top_k >= 1 && smp.top_k <= k));
+    }
 
     const float* adjust(const float* lo, vector<float>& row, const vector<int>& input, int ninput, int k, int extra) const {
         if (gen + k >= min_new && bias.empty() && !smp.presence && !smp.frequency && smp.repeat == 1)
@@ -488,6 +495,11 @@ struct Model {
     float* hxf;                 // the CPU experts' input rows
     float* hyr;                 // the CPU experts' sum
     float* hlogits = nullptr;   // logits (last stage)
+    // sampling candidates (last stage, op_sample_cand): a superset of each logit row's best CAND_K, up to CCAP
+    static constexpr int CAND_K = 256, CCAP = 2048;
+    uint32_t *chist = nullptr, *csel = nullptr;
+    float *cval = nullptr, *hcval = nullptr;
+    int *cidx = nullptr, *ccnt = nullptr, *hcidx = nullptr, *hccnt = nullptr;
     float* hwts;                // routing of every layer, A2 entries each: weights, experts, rows
     int *hids, *hpos;
     Meta* hm;   // the step's metadata
@@ -697,8 +709,12 @@ struct Model {
         he = hp(T2 * D, "staging: he");
         hxf = hp(T2 * D, "staging: hxf");
         hyr = hp(T2 * D, "staging: hyr");
-        if (l1 == NL)
+        if (l1 == NL) {
             hlogits = hp((LMAX + 2) * (size_t)NV, "staging: hlogits");
+            hcval = hp(LMAX * CCAP, "staging: sampling candidates");
+            hcidx = (int*)hp(LMAX * CCAP, "staging: sampling candidates");
+            hccnt = (int*)hp(LMAX, "staging: sampling candidates");
+        }
         hwts = hp(A2 * NL, "staging: hwts");
         hids = (int*)hp(A2 * NL, "staging: hids");
         hpos = (int*)hp(A2 * NL, "staging: hpos");
@@ -911,6 +927,18 @@ struct Model {
         if (l1 == NL) {
             logits = dv((LMAX + 2) * (size_t)NV, "Logits");
             Rg = dv(LMAX * (size_t)DR, "workspace: Rg");
+            chist = (uint32_t*)dv(LMAX * CAND_BINS, "Sampling candidates");
+            csel = (uint32_t*)dv(LMAX * 3, "Sampling candidates");
+            cval = dv(LMAX * CCAP, "Sampling candidates");
+            cidx = (int*)dv(LMAX * CCAP, "Sampling candidates");
+            ccnt = (int*)dv(LMAX, "Sampling candidates");
+            if (chist) {   // zero once: the kernels leave it zero
+                int d0 = 0;
+                CK(cudaGetDevice(&d0));
+                CK(cudaSetDevice(g->device));
+                CK(cudaMemset(chist, 0, (size_t)LMAX * CAND_BINS * 4));
+                CK(cudaSetDevice(d0));
+            }
         }
 
         act.q = (int8_t*)dv(T2 * QKV / 4, "workspace: act.q");
@@ -959,7 +987,7 @@ struct Model {
     // the pinned staging of one stage (last: the last stage, with the logits and the MTP pass's)
     static size_t pinned_bytes(bool last) {
         const size_t T2 = TMAX + 2;
-        const size_t head = last ? (LMAX + 2) * (size_t)NV + T2 * (D + 1) + 2 * LMAX * mtp_depth : 0;
+        const size_t head = last ? (LMAX + 2) * (size_t)NV + T2 * (D + 1) + 2 * LMAX * mtp_depth + LMAX * (2 * CCAP + 1) : 0;
         return (T2 * (DR + D * 3 + 3 * TOPK * NL) + head) * 4 + (last ? mtp_depth + 1 : 2) * sizeof(Meta) + (4u << 20);
     }
 
@@ -1020,8 +1048,10 @@ struct Model {
             if (l1 != NL)
                 continue;
 
-            if (!path && T <= LMAX)
+            if (!path && T <= LMAX) {
                 run(NL * 8, T, st, [&](cudaStream_t q) { head(T, q); });
+                run(NL * 8 + 6, T, st, [&](cudaStream_t q) { head_cand(T, q); });
+            }
             if (has_mtp) {
                 mtp_rows = T;
                 for (mtp_drafts = std::min({ T, n2, LMAX }); mtp_drafts >= 0; mtp_drafts--)
@@ -1250,6 +1280,55 @@ struct Model {
         op_gather_rows(R, DR, nlog, Rg, md, st);
         gr_read(out_hc, Rg, nlog, x, nullptr, st);
         gemm(out, x, logits, nlog, st);
+    }
+
+    // the head, then each row's sampling candidates
+    void head_cand(int nlog, cudaStream_t st) {
+        head(nlog, st);
+        op_sample_cand(logits, nlog, NV, CAND_K, chist, csel, CCAP, cval, cidx, ccnt, st);
+    }
+
+    // sample() of logit row r from its candidates (hcval / hcidx, a superset of its best CAND_K in no order): sorted as
+    // the top-k of sample() orders the whole row, so the same draw; a row whose candidates did not fit is read itself
+    int sample_cand(int r, const Sampling& sp, std::mt19937& rng) {
+        const int n = hccnt[r];
+        if (n < 1 || n > CCAP) {
+            thread_local vector<float> row(NV);
+            int d0 = 0;
+            CK(cudaGetDevice(&d0));
+            CK(cudaSetDevice(g->device));
+            CK(cudaMemcpy(row.data(), logits + (size_t)r * NV, (size_t)NV * 4, cudaMemcpyDeviceToHost));
+            CK(cudaSetDevice(d0));
+            return sample(row.data(), sp, rng);
+        }
+
+        const float* v = hcval + (size_t)r * CCAP;
+        const int* t = hcidx + (size_t)r * CCAP;
+        thread_local vector<int> o;
+        o.resize(n);
+        for (int i = 0; i < n; i++)
+            o[i] = i;
+        int k = sp.temp <= 0 ? 1 : std::min(sp.top_k, n);
+        std::partial_sort(o.begin(), o.begin() + k, o.end(), [&](int a, int b) { return v[a] > v[b] || (v[a] == v[b] && t[a] < t[b]); });
+        if (sp.temp <= 0)
+            return t[o[0]];
+
+        vector<double> p(k);
+        double sum = 0;
+        for (int i = 0; i < k; i++)
+            sum += p[i] = std::exp((v[o[i]] - v[o[0]]) / sp.temp);
+        while (k > 1 && p[k - 1] < sp.min_p)
+            sum -= p[--k];
+        double acc = 0;
+        int m = 0;
+        while (m < k) {
+            acc += p[m++] / sum;
+            if (acc >= sp.top_p)
+                break;
+        }
+
+        std::discrete_distribution<int> dist(p.begin(), p.begin() + m);
+        return t[o[dist(rng)]];
     }
 
     void cache_buffers() {
@@ -2182,13 +2261,34 @@ struct Pipe {
             prev = cb;
         }
 
-        // the head and its logits to the CPU (only prompt chunks that do not end their prompt: none)
+        // the head and its logits to the CPU (only prompt chunks that do not end their prompt: none); only each row's
+        // sampling candidates when every sampled row samples from its best CAND_K, nothing adjusting its logits
         Model* h = &last();
+        bool cand = sample_cands && nsample > 0;
+        for (Seg& g : sg)
+            cand &= !g.sample || g.sq->plain(Model::CAND_K);
         if (nlog) {
-            Job* hd =
-                gpu(*h, K_HEAD, -1, [h, nlog](cudaStream_t q) { h->run(NL * 8, nlog, q, [=](cudaStream_t sq) { h->head(nlog, sq); }); });
+            Job* hd = gpu(*h, K_HEAD, -1, [h, nlog, cand](cudaStream_t q) {
+                if (cand)
+                    h->run(NL * 8 + 6, nlog, q, [=](cudaStream_t sq) { h->head_cand(nlog, sq); });
+                else
+                    h->run(NL * 8, nlog, q, [=](cudaStream_t sq) { h->head(nlog, sq); });
+            });
             edge(prev, hd);
-            Job* logits_d2h = copy(*h, C_LOGITS, -1, 2, h->hlogits, h->logits, (size_t)nlog * NV * 4);
+            Job* logits_d2h;
+            if (cand) {
+                logits_d2h = add_job(s, h->g, K_COPY, -1, 2);
+                logits_d2h->what = C_LOGITS;
+                logits_d2h->aux = (uint32_t)(nlog * (2 * Model::CCAP + 1) * 4);
+                logits_d2h->gpu = [h, nlog](Job&, void* q) {
+                    const size_t n = (size_t)nlog * Model::CCAP * 4;
+                    CK(cudaMemcpyAsync(h->hccnt, h->ccnt, (size_t)nlog * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+                    CK(cudaMemcpyAsync(h->hcval, h->cval, n, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+                    CK(cudaMemcpyAsync(h->hcidx, h->cidx, n, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+                };
+            } else {
+                logits_d2h = copy(*h, C_LOGITS, -1, 2, h->hlogits, h->logits, (size_t)nlog * NV * 4);
+            }
             edge(hd, logits_d2h);
             if (!nsample)
                 return no_mtp();
@@ -2203,24 +2303,27 @@ struct Pipe {
                 idx->push_back(i);
         Job* smp = add_job(s, stages[0]->cpu, K_HEAD, -1);
         smp->items = nsample;
-        smp->cpu = [h, segs, idx](Job&, int i) {
+        smp->cpu = [h, segs, idx, cand](Job&, int i) {
             Seg& g = (*segs)[(*idx)[i]];
             thread_local vector<float> row(NV);
             auto at = [&](int k) { return (const float*)h->hlogits + (size_t)(g.lrow0 + k) * NV; };   // logits row lrow0 + k
             auto ban = [&](const float* lo, int k) {
                 return g.sq->adjust(lo, row, g.tok, g.draft >= 0 ? k + 1 : (int)g.tok.size(), k, g.out);
             };
+            auto draw = [&](int k) {   // row k's sample
+                return cand ? h->sample_cand(g.lrow0 + k, g.sq->smp, g.sq->rng) : Model::sample(ban(at(k), k), g.sq->smp, g.sq->rng);
+            };
 
             if (g.draft >= 0) {   // speculative: sampling each row as usual and keeping its draft only if it comes out is exact
-                g.out = Model::sample(ban(at(0), 0), g.sq->smp, g.sq->rng);
+                g.out = draw(0);
                 g.outs.assign(1, g.out);
                 for (int k = 1; k < (int)g.tok.size() && g.outs[k - 1] == g.tok[k]; k++)
-                    g.outs.push_back(Model::sample(ban(at(k), k), g.sq->smp, g.sq->rng));
+                    g.outs.push_back(draw(k));
                 g.acc = (int)g.outs.size();
                 if (g.acc >= 2)
                     g.out2 = g.outs[1];
             } else {
-                g.out = Model::sample(ban(at(g.nlog - 1), 0), g.sq->smp, g.sq->rng);
+                g.out = draw(g.nlog - 1);
             }
         };
 

@@ -5,6 +5,7 @@
 //           argmax agreement with reference goldens: teacher-forced in one step per case, or with --incr 1 / --batch N
 //           prefill then decode steps, N cases at once over the waves
 //   bench:  [--streams 8] [--gen 128] [--prompts <file: a line of token ids per prompt> | --prompt-len N]
+//           [--temp 0] [--top-k 0] [--top-p 1]: sampling (greedy by default; each request seeded by its id)
 //           streams sequences, gen tokens each, no front end, then a throughput summary
 //           [--late <file: a line of token ids> [--late-at 10]]: that prompt arrives late-at seconds into the measured
 //           pass; decode rates and token gaps before and during its prefill
@@ -229,17 +230,18 @@ struct Pump {
         }
     }
 
-    // the steps finished within ms (or since the last call)
+    // the steps finished within ms (or since the last call); the telemetry tick first, off the path from a finished step
+    // to the next launch
     deque<Step*> wait(int ms) {
         deque<Step*> done;
+        tick();
+
         {
             unique_lock l(g_inbox.mu);
             g_inbox.cv.wait_for(l, std::chrono::milliseconds(ms), [&] { return !g_inbox.done.empty() || g_inbox.poke; });
             g_inbox.poke = false;
             done.swap(g_inbox.done);
         }
-
-        tick();
         return done;
     }
 
@@ -515,6 +517,7 @@ int main(int argc, char** argv) {
     int batch = 1;       // test: cases at once
     KbenchArgs ka;
     int streams = 8;          // bench: sequences
+    qfn::Sampling bench_smp;  // bench: its requests' sampling (greedy; --temp, --top-k, --top-p, seeded by request id)
     int bench_tokens = 128;   // bench: tokens generated each
     int prompt_len = 0;       // bench: prompts of golden tokens this long (0: the golden prompts)
     string prompts_path;      // bench: prompts, a line of token ids each
@@ -577,6 +580,12 @@ int main(int argc, char** argv) {
             ka.graph = atoi(v.c_str());
         else if (a == "--cold")
             ka.cold = atoi(v.c_str());
+        else if (a == "--temp")
+            bench_smp.temp = (float)atof(v.c_str());
+        else if (a == "--top-k")
+            bench_smp.top_k = atoi(v.c_str());
+        else if (a == "--top-p")
+            bench_smp.top_p = (float)atof(v.c_str());
         else if (a == "--streams")
             streams = atoi(v.c_str());
         else if (a == "--gen")
@@ -838,6 +847,7 @@ int main(int argc, char** argv) {
         qfn::mtp_min_p = (float)atof(cfg.s("mtp_min_p").c_str());
         qfn::mtp_q8 = cfg.b("mtp_q8");
         qfn::mtp_head_q4 = cfg.b("mtp_head_q4") && !dvoc.empty();
+        qfn::sample_cands = cfg.b("sample_candidates");
         if (qfn::mtp_depth > 1)
             printf("MTP chain: up to %d drafts a step, each after the first at a draft-head probability of %.2f or more\n",
                    qfn::mtp_depth, qfn::mtp_min_p);
@@ -2421,6 +2431,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < streams; i++) {
             const int id = phase * streams + i;
             rq.push_back(Request{ (uint32_t)id, (uint32_t)tokens, 0, (uint32_t)id, 0.0f, 1.0f, {}, prompts[i] });
+            rq.back().sampling = bench_smp;
             bs[id].t0 = now_ns();
             bs[id].prompt = (int)prompts[i].size();
         }

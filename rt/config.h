@@ -137,6 +137,9 @@ struct Config {
         add("mtp_q8", "0", "restart", "Model and server", "bool", "",
             "QFN: the MTP layer's bf16 matrices as Q8_0 copies (half their bytes; the drafts may change, the output does not: "
             "every draft is verified)");
+        add("sample_candidates", "1", "restart", "Model and server", "bool", "",
+            "QFN: when every sampled row of a step samples from its best 256 logits with nothing adjusting them (greedy, or top_k "
+            "1-256, no penalties or bias), the GPU picks each row's candidates and only those cross PCIe (the same samples)");
         add("mtp_head_q4", "0", "restart", "Model and server", "bool", "",
             "QFN: the MTP draft head (the draft vocabulary's rows of the lm head) as a Q4_0 copy (two thirds of its bytes; the "
             "drafts may change, the output does not)");

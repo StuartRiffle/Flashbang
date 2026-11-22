@@ -61,6 +61,7 @@ python tool\load.py --n 16                                        the same throu
 - **bench** serves `streams` sequences without a front end: a 16-token warm-up pass, then the measured pass. It
   prints aggregate tok/s, time to first token, per-stream decode rate, output hash, MTP acceptance, DRAM cache hit
   rates, process CPU, GPU lane naps and graph/event counts. `--prompt-len N` uses runs of golden tokens instead.
+  Greedy unless `--temp T [--top-k K] [--top-p P]` (each request seeded by its id, so a sampled run repeats).
   `--late <file> [--late-at 10]` adds one prompt (the file's first line of ids) that many seconds into the measured
   pass and reports its time to first token and the streams' decode rate and token gaps before and during its prefill.
 - **Close the dashboard** while measuring: it costs CPU and GPU, and the numbers drift.

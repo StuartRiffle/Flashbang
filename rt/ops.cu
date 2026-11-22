@@ -1690,6 +1690,124 @@ void op_embed_rows(const uint16_t* table, const int* inv, const int* ids, int ro
         cu_launch(k_embed_rows, rows, 256, 0, st, table, inv, ids, n, out);
 }
 
+// ---- sampling candidates: every value of a row at or above a threshold that leaves at least k above it
+
+// a float's order as an unsigned key (larger float, larger key)
+__device__ __forceinline__ uint32_t okey(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return u & 0x80000000u ? ~u : u | 0x80000000u;
+}
+
+constexpr int CB = 64;   // blocks a row
+
+// level 0: a histogram of each key's top CAND_BITS bits; level 1 (sel: each row's level-0 bin): of the next CAND_BITS
+// bits of the keys in that bin. A warp takes 32 values at a time and adds each bin's lanes in one atomic (logits crowd
+// into few bins)
+__global__ void k_cand_hist(const float* x, int n, uint32_t* hist, const uint32_t* sel) {
+    __shared__ uint32_t h[CAND_BINS];
+    for (int i = threadIdx.x; i < CAND_BINS; i += blockDim.x)
+        h[i] = 0;
+    __syncthreads();
+    const int row = blockIdx.y, lane = threadIdx.x & 31;
+    const float* r = x + (size_t)row * n;
+    const uint32_t b1 = sel ? sel[row * 2] : 0;
+    for (int i0 = blockIdx.x * blockDim.x + (threadIdx.x & ~31); i0 < n; i0 += gridDim.x * blockDim.x) {
+        const int i = i0 + lane;
+        int bin = -1;
+        if (i < n) {
+            const uint32_t key = okey(r[i]);
+            if (!sel)
+                bin = (int)(key >> (32 - CAND_BITS));
+            else if (key >> (32 - CAND_BITS) == b1)
+                bin = (int)((key >> (32 - 2 * CAND_BITS)) & (CAND_BINS - 1));
+        }
+        const unsigned same = __match_any_sync(0xffffffffu, bin);
+        if (bin >= 0 && lane == __ffs(same) - 1)
+            atomicAdd(&h[bin], (uint32_t)__popc(same));
+    }
+    __syncthreads();
+    uint32_t* g = hist + (size_t)row * CAND_BINS;
+    for (int i = threadIdx.x; i < CAND_BINS; i += blockDim.x)
+        if (h[i])
+            atomicAdd(&g[i], h[i]);
+}
+
+// per row (256 threads, each 8 bins from the top down), the highest bin whose count with the bins above it reaches k:
+// level 0 into sel (the bin, the count above it), level 1 the key threshold into thr (and the gather's count reset); the
+// histogram cleared for the next level
+__global__ void k_cand_thr(uint32_t* hist, int k, uint32_t* sel, uint32_t* thr, int* count, int level) {
+    constexpr int PER = CAND_BINS / 256;
+    __shared__ uint32_t sum[256];
+    uint32_t* g = hist + (size_t)blockIdx.x * CAND_BINS;
+    const int t = threadIdx.x, top = CAND_BINS - 1 - t * PER;   // this thread's bins: top, top - 1 ..
+    uint32_t c[PER], own = 0;
+#pragma unroll
+    for (int j = 0; j < PER; j++)
+        own += c[j] = g[top - j];
+    sum[t] = own;
+    __syncthreads();
+    for (int o = 1; o < 256; o *= 2) {   // inclusive scan from the top
+        const uint32_t v = t >= o ? sum[t - o] : 0;
+        __syncthreads();
+        sum[t] += v;
+        __syncthreads();
+    }
+
+    const uint32_t want = level ? (uint32_t)k - sel[blockIdx.x * 2 + 1] : (uint32_t)k;
+    uint32_t above = sum[t] - own;
+    const bool last = t == 255;   // the bottom bins: bin 0 when the row holds fewer than want
+    if ((above < want && sum[t] >= want) || (last && sum[t] < want)) {
+        int b = top - PER + 1;
+        for (int j = 0; j < PER; j++) {
+            if (above + c[j] >= want) {
+                b = top - j;
+                break;
+            }
+            above += c[j];
+        }
+        if (!level) {
+            sel[blockIdx.x * 2] = (uint32_t)b;
+            sel[blockIdx.x * 2 + 1] = above;
+        } else {
+            thr[blockIdx.x] = sel[blockIdx.x * 2] << (32 - CAND_BITS) | (uint32_t)b << (32 - 2 * CAND_BITS);
+            count[blockIdx.x] = 0;
+        }
+    }
+
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < PER; j++)
+        g[top - j] = 0;
+}
+
+__global__ void k_cand_gather(const float* x, int n, const uint32_t* thr, int cap, float* val, int* idx, int* count) {
+    const int row = blockIdx.y;
+    const float* r = x + (size_t)row * n;
+    const uint32_t t = thr[row];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float v = r[i];
+        if (okey(v) >= t) {
+            const int p = atomicAdd(&count[row], 1);
+            if (p < cap) {
+                val[(size_t)row * cap + p] = v;
+                idx[(size_t)row * cap + p] = i;
+            }
+        }
+    }
+}
+
+void op_sample_cand(const float* x, int rows, int n, int k, uint32_t* hist, uint32_t* sel, int cap, float* val, int* idx, int* count,
+                    cudaStream_t st) {
+    if (rows <= 0)
+        return;
+    uint32_t* thr = sel + 2 * rows;
+    cu_launch(k_cand_hist, dim3(CB, rows), 256, 0, st, x, n, hist, (const uint32_t*)nullptr);
+    cu_launch(k_cand_thr, rows, 256, 0, st, hist, k, sel, thr, count, 0);
+    cu_launch(k_cand_hist, dim3(CB, rows), 256, 0, st, x, n, hist, (const uint32_t*)sel);
+    cu_launch(k_cand_thr, rows, 256, 0, st, hist, k, sel, thr, count, 1);
+    cu_launch(k_cand_gather, dim3(CB, rows), 256, 0, st, x, n, (const uint32_t*)thr, cap, val, idx, count);
+}
+
 // transfer formats: f32 <-> f16 / bf16
 __global__ void k_to_half(const float* x, uint16_t* y, size_t n, int bf) {
     size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
