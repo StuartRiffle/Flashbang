@@ -116,6 +116,9 @@ python tool\load.py --n 16                                        the same throu
   have events), so the spin should outlast a stage: a short one costs a dense model several percent at one stream,
   and the default 5000 costs about a core.
 - **Display GPU**: `reserve_mib` leaves headroom for the display and CUDA graph/driver allocations (see 3.3).
+- **Graph headroom**: a GPU whose expert cache fills its cap keeps only its `reserve_mib` for CUDA graphs, which
+  must leave 128 MiB free. The log's `graphs: GPUn ... observed growth` line shows what they took (QFN's last GPU
+  with 4 waves and `graphs 16`: about 400 MiB); `admission sealed (VRAM limited)` means the reserve was too small.
 
 ## 3. Where the time goes
 
@@ -124,7 +127,8 @@ python tool\load.py --n 16                                        the same throu
 Every job is a span on its lane (GPU streams, CPU and IO workers, the conductor, the waves), on one clock.
 
 - **The UI** (Dashboard): the load strip (share of all compute by job family per 0.5 s), the timeline (every span;
-  space or double-click pauses; QFN's expert misses and promotions as marks), the KV page table, the status panel
+  space or double-click pauses; QFN's expert misses and promotions as marks; "full width" hides the load strip and
+  the KV page table), the KV page table, the status panel
   (tok/s, expert misses and promotions a second, NVML metrics). Snapshot writes the
   last second to `snap\snap-<time>.csv`.
 - **A whole run**: `--trace run.csv` with any mode writes every span plus `#step`, `#seq`, `#stats` and `#mem`

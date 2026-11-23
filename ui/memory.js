@@ -12,7 +12,8 @@ const bytes = (n) => n < 1024 ? `${n} B` : fmtBytes(n);
 const colors = ["#5898dc", "#b988d6", "#42b1a2", "#bf9b4b", "#cb788b", "#6b9cb5", "#9ca46b", "#967cba", "#b18465", "#7f8b9e"];
 const short = { "Model weights": "Weights", "Expert cache": "Experts", "KV and attention cache": "KV cache", "Sequence state": "State", "Workspaces": "Work", "Vision": "Vision",
   "Expert DRAM cache": "Experts", "N-gram DRAM cache": "N-grams", "Snapshot DRAM cache": "Snapshots", "Preloaded experts": "Experts", "Preloaded n-grams": "N-grams",
-  "Transfer buffers": "Buffers", "Runtime and heap": "Runtime", "Frontend": "Frontend" };   // in-bar labels
+  "Transfer buffers": "Buffers", "Runtime and heap": "Runtime", "Frontend": "Frontend", "OS": "OS" };   // in-bar labels
+const osFill = "repeating-linear-gradient(135deg, #8b95a7 0 4px, #6b7588 4px 8px)";   // hatched: not the engine's to use
 const categories = ["Model weights", "Expert cache", "KV and attention cache", "Sequence state", "Workspaces", "Vision", "Expert DRAM cache", "N-gram DRAM cache", "Snapshot DRAM cache",
   "Preloaded experts", "Preloaded n-grams", "Transfer buffers", "Graphs and driver", "Other reserved memory", "Runtime and heap", "Frontend"];
 function category(space, label) {
@@ -58,10 +59,12 @@ function capacity(spaces, sections) {
     return [...totals];
   };
   const bars = [];
-  function bar(name, total, used, parts, detail, section, labels) {
+  // headroom: what the engine may still allocate (Windows: its WDDM budget less its usage); the rest of the unused memory is the OS's
+  function bar(name, total, used, parts, detail, section, labels, headroom) {
     if (!total) return;
     const own = parts.reduce((n, [, b]) => n + b, 0), accounted = Math.max(used, own);
-    const other = Math.max(0, used - own), free = Math.max(0, total - accounted);
+    const unused = Math.max(0, total - accounted), free = headroom === undefined ? unused : Math.min(unused, Math.max(0, headroom));
+    const other = Math.max(0, used - own), os = unused - free;
     const card = node("div", undefined, "card"), header = node("div", undefined, "card-h"), track = node("div", undefined, "capacity-bar"), legend = node("div", undefined, "capacity-legend");
     header.append(node("h2", name), node("span", `${bytes(total)} total · ${bytes(free)} free`, "sub"));
     const segment = (label, n, color, cls) => {
@@ -70,6 +73,7 @@ function capacity(spaces, sections) {
       if (labels && short[label] && n / Math.max(total, accounted) > 0.03) s.textContent = short[label];
       if (n) { const item = node("span"), swatch = node("i"); swatch.style.background = color; item.append(swatch, `${label} ${bytes(n)}`); legend.append(item); }
     };
+    segment("OS", os, osFill, "capacity-os");
     segment("Other usage", other, "#465063", "capacity-other");
     segment("Free", free, "transparent", "capacity-free");
     for (const [label, n] of parts) segment(label, n, colors[categories.indexOf(label) % colors.length]);
@@ -81,9 +85,11 @@ function capacity(spaces, sections) {
   }
   for (const [index, gpu] of (st.sys.gpus || []).entries()) {
     const d = st.hello?.memory?.devices?.findIndex((dev) => pci(dev.pci) === pci(gpu.pci)) ?? -1;
+    const w = d < 0 ? null : st.stats?.wddm?.[d];
     bar(`GPU ${index} · ${gpu.name.replace("NVIDIA GeForce ", "")}`, gpu.mem_total, gpu.mem_used,
       components(d < 0 ? [] : spaces.filter((s) => s.device === d)),
-      "Other usage is device memory outside tracked Flashbang allocations, including untracked driver memory.", sections.get(d), true);
+      "Other usage is device memory outside tracked Flashbang allocations, including untracked driver memory. OS is unused memory " +
+      "Windows keeps out of the engine's video memory budget: the engine cannot allocate it.", sections.get(d), true, w ? w.budget - w.usage : undefined);
   }
   const resident = st.sys.proc_rss || 0, parts = components(spaces.filter((s) => s.device < 0));
   const tracked = parts.reduce((n, [, b]) => n + b, 0);
@@ -96,7 +102,7 @@ function capacity(spaces, sections) {
 }
 
 export function memory() {
-  let last = null, lastCaches = null, lastSys = null, snapshot = null, previous = null, timer = null;
+  let last = null, lastCaches = null, lastSys = null, snapshot = null, previous = null, timer = null, drawn = 0;
   const button = $("heap-snapshot"), download = $("heap-download"), status = $("heap-status");
   function done(message) {
     clearTimeout(timer);
@@ -125,11 +131,15 @@ export function memory() {
   return {
     reset() {
       last = lastCaches = lastSys = snapshot = previous = null;
+      drawn = 0;
       done("No snapshot yet");
       download.disabled = true;
       $("heap-results").replaceChildren();
     },
+    // at most once a second: the stats come every 250 ms
     render() {
+      if (performance.now() - drawn < 1000) return;
+      drawn = performance.now();
       $("memory-readout").textContent = st.sys ? `${bytes(st.sys.proc_rss || 0)} engine RAM · ${bytes(st.sys.ram_total - st.sys.ram_used)} free system RAM` : "";
       const caches = st.stats?.caches;
       if (last === st.mem && lastCaches === caches && lastSys === st.sys) return;

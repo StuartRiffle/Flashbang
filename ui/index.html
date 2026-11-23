@@ -85,6 +85,8 @@ main#main { min-width: 0; overflow-y: auto; padding: 14px; display: flex; flex-d
 .dash { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 3fr); gap: 14px; align-items: start; }
 .dash > .col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .dash > .wide { grid-column: 1 / -1; }
+.dash.wide-tl > .col:first-child { grid-column: 1 / -1; }   /* the timeline full width, Compute load and the KV page table hidden */
+.dash.wide-tl > .side { display: none; }
 @media (max-width: 1000px) { .dash { grid-template-columns: minmax(0, 1fr); } }
 
 /* cards */
@@ -391,12 +393,12 @@ input[type=range] { width: 100%; padding: 0; border: 0; background: none; accent
           <div class="card">
             <div class="card-h"><h2>Timeline</h2>
               <div class="right"><button data-win="10">10 ms</button><button data-win="50" class="on">50 ms</button><button data-win="200">200 ms</button>
-                <button data-win="1000">1 s</button><button id="wavesnap" title="Anchor the left edge at a step start on the lowest running wave">snap to wave</button><button id="pause" aria-label="Pause timeline" title="Pause timeline">⏸</button></div></div>
+                <button data-win="1000">1 s</button><button id="wavesnap" title="Anchor the left edge at a step start on the lowest running wave">snap to wave</button><button id="tlwide" aria-pressed="false" title="Hide Compute load and the KV page table, the timeline full width">full width</button><button id="pause" aria-label="Pause timeline" title="Pause timeline">⏸</button></div></div>
             <div class="legend" id="legend"></div>
             <div class="cv"><canvas id="tl" aria-label="Timeline of job spans per lane"></canvas><div class="tip"></div></div>
           </div>
         </div>
-        <div class="col">
+        <div class="col side">
           <div class="card">
             <div class="card-h"><h2>Compute load</h2><span class="sub" id="strip-sub"></span></div>
             <div class="legend" id="strip-legend"></div>

@@ -279,7 +279,9 @@ place), the load ring (released after loading), promotion staging, snapshot stag
 the full expert preload (pageable, one block per layer).
 
 Sizing at startup: free VRAM per GPU, less `reserve_mib`, capped by `vram_limit_mib` and `expert_mib`; dense
-weights, workspaces and state first; the expert cache gets the rest. `rt/heap.h` replaces global `new`/`delete` and
+weights, workspaces and state first; the expert cache gets the rest. Under WDDM a process's free VRAM is its video
+memory budget less its usage: Windows keeps part of each GPU (about 1 GiB on a 24 GiB card) out of the budget, and
+the Memory page shows the unused memory past the budget as OS. `rt/heap.h` replaces global `new`/`delete` and
 counts every C++ allocation by scoped tag (`heap::Scope`) for the Memory page; it does not see CUDA, CRT internals
 or the front end.
 
@@ -428,7 +430,7 @@ tokens.
   (telemetry rows, slots, pages, context, split, vision, MTP streams, model path, memory and tensor catalogs),
   `events` (32-byte spans; QFN's two `experts` rows hold zero-length marks: a batch of misses reaching the CPU, aux
   its experts, and a promotion plan's slot-map patch on a GPU, aux its swaps), `stats` (250 ms JSON, with expert
-  misses and promotions a second), `mem`, `step`, `seq`, `config`, `tokens`, `heap`, `tensor`.
+  misses and promotions a second; Windows: each GPU's WDDM budget and usage), `mem`, `step`, `seq`, `config`, `tokens`, `heap`, `tensor`.
 - **Sampling is in the engine** (logits never leave it): bias, penalties, minimum-token stop masking, temperature,
   top-k, min-p, top-p (`Seq::adjust`, `Model::sample`; QFN's candidate rows `Model::sample_cand`, 3.4).
 - **API** (`fe/src/http.rs`, `api.rs`, `text.rs`): `/v1/chat/completions` (streaming, reasoning as
@@ -450,9 +452,11 @@ tokens.
   continues max(nx, ny) later.
 - **UI** (`ui/`, plain JS modules, Canvas 2D / WebGL 2, no build step; the front end embeds the files at build
   time): timeline of every lane, the experts' marks and the KV store's copies and files, load strip (right-click: the
-  pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept),
-  streams (token bands or 80x25 consoles), Memory page (bars, budgets, Optimize), Model (packages: fit, download,
-  load, delete; folders; updates), Tensors (tensor viewer), Settings.
+  pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;
+  "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars, budgets,
+  Optimize; redrawn once a second), Model (packages: fit, download, load, delete; folders; updates), Tensors (tensor
+  viewer), Settings. During startup the conductor keeps the telemetry going while a helper thread runs the long
+  phases (`expert_preload_all`'s reads, a span per expert on the IO rows; building the stages), so the timeline moves.
   Telemetry arrives batched over `/ws?batch=1`.
 - **Tray** (`fe/src/desktop/windows.rs`, Windows): the installed packages' menu (and an update when there is one), and
   a status window with the last 10 s of tokens / s, expert cache hits and MTP drafts kept, a download's progress, or

@@ -260,7 +260,8 @@ struct ExpertCache {
 
     const uint8_t* preloaded(int l, int e) const { return host_layer[l] + (size_t)e * L[l].bytes; }
 
-    void preload_all(Spaces& spaces, const vector<CpuList>& cpus) {
+    // the reads as spans of step `step`, a thread's on rows row0 .. row0 + nrow - 1 (the IO workers', idle meanwhile)
+    void preload_all(Spaces& spaces, const vector<CpuList>& cpus, uint32_t step, int row0, int nrow) {
         for (int l = 0; l < NL; l++) {
             const size_t n = NE * L[l].bytes;
             auto* sp = spaces.add("expert DRAM layer " + to_string(l), -2, n);
@@ -271,8 +272,9 @@ struct ExpertCache {
         vector<thread> threads;
         for (size_t d = 0; d < cpus.size(); d++) {
             auto next = make_shared<atomic<int>>((int)d);
-            for (auto& t : spawn(4, cpus[d], false, [this, next, nd = (int)cpus.size()](int) {
-                     for (int e; (e = next->fetch_add(nd)) < NE;)
+            for (auto& t : spawn(4, cpus[d], false, [this, next, nd = (int)cpus.size(), step, row0, nrow, k0 = 4 * (int)d](int i) {
+                     for (int e; (e = next->fetch_add(nd)) < NE;) {
+                         const uint64_t t0 = now_ns();
                          for (int l = 0; l < NL; l++) {
                              auto& y = L[l];
                              auto* p = host_layer[l] + (size_t)e * y.bytes;
@@ -280,6 +282,8 @@ struct ExpertCache {
                              const size_t payload = 2 * FF * y.ldg + D * y.ldd;
                              memset(p + payload, 0, y.bytes - payload);
                          }
+                         g_tel.emit({ t0, now_ns(), step, (uint32_t)e, (uint16_t)(row0 + (k0 + i) % nrow), K_LOAD, 0, -1, 0 });
+                     }
                  }))
                 threads.push_back(std::move(t));
         }

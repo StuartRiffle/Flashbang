@@ -33,7 +33,10 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <dxgi1_4.h>
+#pragma comment(lib, "dxgi.lib")
+#else
 #include <signal.h>
 #include <sys/resource.h>
 #endif
@@ -54,6 +57,55 @@ static double cpu_seconds() {
     return r.ru_utime.tv_sec + r.ru_stime.tv_sec + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) * 1e-6;
 #endif
 }
+
+// Windows (WDDM): per GPU, this process's video memory budget and usage. The OS keeps part of each GPU out of the
+// budget (past it, it pages the process's VRAM out to system RAM), and CUDA's free memory is the budget's
+struct WddmBudget {
+#ifdef _WIN32
+    vector<IDXGIAdapter3*> ad;   // per CUDA device, by its LUID (null: TCC, or no such adapter)
+#endif
+
+    void init(int ndev) {
+#ifdef _WIN32
+        IDXGIFactory4* f = nullptr;
+        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&f)))
+            return;
+
+        for (int d = 0; d < ndev; d++) {
+            cudaDeviceProp p;
+            CK(cudaGetDeviceProperties(&p, d));
+            LUID luid;
+            memcpy(&luid, p.luid, sizeof(luid));
+            IDXGIAdapter3* a = nullptr;
+            if (p.tccDriver || FAILED(f->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter3), (void**)&a)))
+                a = nullptr;
+            ad.push_back(a);
+        }
+
+        f->Release();
+#endif
+    }
+
+    // [{"budget":bytes,"usage":bytes} or null, per GPU]; empty when no GPU has one
+    string json() {
+        string j;
+#ifdef _WIN32
+        bool any = false;
+        for (IDXGIAdapter3* a : ad) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO m;
+            const bool ok = a && SUCCEEDED(a->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m));
+            j += (j.empty() ? "[" : ",") +
+                 (ok ? "{\"budget\":" + to_string(m.Budget) + ",\"usage\":" + to_string(m.CurrentUsage) + "}" : string("null"));
+            any |= ok;
+        }
+
+        if (!any)
+            return "";
+        j += "]";
+#endif
+        return j;
+    }
+};
 
 // the hello frame's JSON: the telemetry rows, the job kinds, the copies' names, the clock, the mode, and `extra`
 // (",key:value ...")
@@ -83,6 +135,7 @@ struct Pump {
     ExpertCache* xc = nullptr;
     function<string()> cache_stats;
     function<string()> graph_stats;   // per GPU: its graph cache blocked (VRAM), kernel launches without a graph
+    function<string()> wddm_stats;    // per GPU: the WDDM video memory budget and usage (Windows; empty: none)
 
     // telemetry rows, and what the stats report
     int crow = 0;   // the conductor's row
@@ -212,6 +265,13 @@ struct Pump {
                 record.pop_back();
                 record += ",\"caches\":" + cache_stats() + "}";
             }
+            if (wddm_stats && net.events) {
+                const string w = wddm_stats();
+                if (!w.empty()) {
+                    record.pop_back();
+                    record += ",\"wddm\":" + w + "}";
+                }
+            }
 
             net.send(F_STATS, record.data(), record.size());
             if (trace && n_steps) {
@@ -251,6 +311,20 @@ struct Pump {
             for (Step* d : wait(2))
                 if (d == s)
                     return s;
+    }
+
+    // blocking: f on a thread of its own while the telemetry goes on (a long startup phase, no step in flight)
+    void during(const function<void()>& f) {
+        atomic<bool> done{ false };
+        thread t([&, tag = heap::current] {
+            heap::Scope scope(tag);
+            f();
+            done = true;
+            g_inbox.wake();
+        });
+        while (!done)
+            wait(5);
+        t.join();
     }
 
     // a finished step's spans, hop latencies (producer end -> consumer start over completion edges), event recycling;
@@ -1490,6 +1564,9 @@ int main(int argc, char** argv) {
                  ",\"direct\":" + to_string(graph_memory[d].bypassed) + "}";
         return r + "]";
     };
+    WddmBudget wddm;
+    wddm.init(ndev);
+    pump.wddm_stats = [&] { return wddm.json(); };
     pump.cache_stats = [&] {
         size_t ng_used, ng_cap, kv_used = 0, kv_cap = 0, ex_cap = 0;
         {
@@ -1610,7 +1687,8 @@ int main(int argc, char** argv) {
 
     if (!dense && xc.full) {
         const uint64_t t0 = now_ns();
-        xc.preload_all(spaces, dcpus);
+        const uint32_t id = next_id++;
+        pump.during([&] { xc.preload_all(spaces, dcpus, id, io.pool->row0, io.workers); });
         printf("preloaded all experts: %.2f GiB in %.2f s; no expert DRAM cache\n", xc.dram_bytes() / 1073741824.0, (now_ns() - t0) / 1e9);
         pump.note(F_MEM, spaces.json());
     }
@@ -1668,8 +1746,10 @@ int main(int argc, char** argv) {
                 done();
             }).detach();
         } else {
-            for (auto& t : pre)
-                t.join();
+            pump.during([&] {
+                for (auto& t : pre)
+                    t.join();
+            });
             done();
         }
     }
@@ -1679,48 +1759,50 @@ int main(int argc, char** argv) {
     vector<qfn::Pipe> pipes(waves);
     vector<unique_ptr<dn::Model>> dstages;   // the same for a dense model
     vector<dn::Pipe> dpipes(waves);
-    for (int w = 0; w < waves && dense; w++) {
-        dpipes[w].wave = w;
-        dpipes[w].residual = cfg.choice("residual_format");
-        for (int d = 0; d < ndev; d++) {
-            dstages.push_back(make_unique<dn::Model>(tc, gpu[d], &cpu, bnd[d], bnd[d + 1], slots));
-            dn::Model& m = *dstages.back();
-            m.npage = pages_for(slots);
-            m.kvt = kvt;
-            m.sfmt = sfmt;
-            m.n2 = n2;
-            m.has_mtp = has_mtp;
-            m.dvoc = dvoc;
-            m.init(vram[d], ss[d], pinned, w ? dpipes[0].stages[d] : nullptr);
-            m.graph_max = graph_max;
-            m.graphs.memory = &graph_memory[d];
-            dpipes[w].stages.push_back(&m);
-        }
-    }
-
-    for (int w = 0; w < waves && !dense; w++) {
-        pipes[w].wave = w;
-        pipes[w].residual = cfg.choice("residual_format");
-        for (int d = 0; d < ndev; d++) {
-            stages.push_back(make_unique<qfn::Model>(tc, gpu[d], &cpu, &xc, bnd[d], bnd[d + 1], slots));
-            qfn::Model& m = *stages.back();
-            m.npage = pages_for(slots);
-            m.kvt = kvt;
-            m.sfmt = sfmt;
-            m.n2 = n2;
-            m.has_mtp = has_mtp;
-            m.dvoc = dvoc;
-            m.init(vram[d], ss[d], pinned, w ? pipes[0].stages[d] : nullptr);
-            if (xc.upload) {
-                m.expert_space = spaces.add("GPU" + to_string(d) + " wave " + to_string(w) + " expert staging", -1, 0);
-                m.cache_buffers();
+    pump.during([&] {   // a second or so: QFN's draft head is requantized here
+        for (int w = 0; w < waves && dense; w++) {
+            dpipes[w].wave = w;
+            dpipes[w].residual = cfg.choice("residual_format");
+            for (int d = 0; d < ndev; d++) {
+                dstages.push_back(make_unique<dn::Model>(tc, gpu[d], &cpu, bnd[d], bnd[d + 1], slots));
+                dn::Model& m = *dstages.back();
+                m.npage = pages_for(slots);
+                m.kvt = kvt;
+                m.sfmt = sfmt;
+                m.n2 = n2;
+                m.has_mtp = has_mtp;
+                m.dvoc = dvoc;
+                m.init(vram[d], ss[d], pinned, w ? dpipes[0].stages[d] : nullptr);
+                m.graph_max = graph_max;
+                m.graphs.memory = &graph_memory[d];
+                dpipes[w].stages.push_back(&m);
             }
-
-            m.graph_max = graph_max;
-            m.graphs.memory = &graph_memory[d];
-            pipes[w].stages.push_back(&m);
         }
-    }
+
+        for (int w = 0; w < waves && !dense; w++) {
+            pipes[w].wave = w;
+            pipes[w].residual = cfg.choice("residual_format");
+            for (int d = 0; d < ndev; d++) {
+                stages.push_back(make_unique<qfn::Model>(tc, gpu[d], &cpu, &xc, bnd[d], bnd[d + 1], slots));
+                qfn::Model& m = *stages.back();
+                m.npage = pages_for(slots);
+                m.kvt = kvt;
+                m.sfmt = sfmt;
+                m.n2 = n2;
+                m.has_mtp = has_mtp;
+                m.dvoc = dvoc;
+                m.init(vram[d], ss[d], pinned, w ? pipes[0].stages[d] : nullptr);
+                if (xc.upload) {
+                    m.expert_space = spaces.add("GPU" + to_string(d) + " wave " + to_string(w) + " expert staging", -1, 0);
+                    m.cache_buffers();
+                }
+
+                m.graph_max = graph_max;
+                m.graphs.memory = &graph_memory[d];
+                pipes[w].stages.push_back(&m);
+            }
+        }
+    });
 
     auto logits_of = [&](int w) {   // wave w's logits in host memory
         return dense ? (const float*)dpipes[w].last().hlogits : (const float*)pipes[w].last().hlogits;

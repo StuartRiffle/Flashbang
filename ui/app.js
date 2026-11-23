@@ -1,4 +1,4 @@
-// Flashbang UI: batched telemetry over /ws; timeline up to 30 Hz, KV/streams 10 Hz, load 2 Hz, status 4 Hz.
+// Flashbang UI: batched telemetry over /ws; timeline up to 30 Hz, KV/streams 10 Hz, load 2 Hz, status 4 Hz, Memory 1 Hz.
 import { st, setHello, clearStyle, FAMILIES, fmtBytes, fmtNum } from "./state.js";
 import { timeline, firstFrom } from "./timeline.js";
 import { strip, accumulate, pruneLoad, resetLoad } from "./strip.js";
@@ -282,12 +282,17 @@ document.body.classList.toggle("panel-open", pref("panel", 1181));
 $("navbtn").onclick = () => setSide("nav", !document.body.classList.contains("nav-open"));
 $("panelbtn").onclick = () => setSide("panel", !document.body.classList.contains("panel-open"));
 
+const dash = document.querySelector(".dash");
+const side = () => !dash.classList.contains("wide-tl");   // Compute load and the KV page table shown
+
 function layout() {
   if (page() !== "dashboard" && location.hash) return;
   tl.layout();
+  tl.draw();
+  if (!side()) return;
   sp.resize(parseFloat($("tl").style.height) * 2 / 9);
   km.resize();
-  tl.draw(); sp.draw(); km.draw(performance.now());
+  sp.draw(); km.draw(performance.now());
 }
 
 new ResizeObserver(() => layout()).observe($("main"));
@@ -318,6 +323,17 @@ document.querySelectorAll("[data-win]").forEach((b) => (b.onclick = () => {
 const snapBtn = $("wavesnap");
 snapBtn.classList.toggle("on", tl.snapped());
 snapBtn.onclick = () => { tl.setSnap(!tl.snapped()); snapBtn.classList.toggle("on", tl.snapped()); };
+
+// the timeline full width, Compute load and the KV page table hidden (this browser only)
+function setWide(on) {
+  dash.classList.toggle("wide-tl", on);
+  $("tlwide").classList.toggle("on", on);
+  $("tlwide").setAttribute("aria-pressed", String(on));
+  localStorage.setItem("fb.tlwide", on ? "1" : "0");
+  requestAnimationFrame(layout);
+}
+setWide(localStorage.getItem("fb.tlwide") === "1");
+$("tlwide").onclick = () => setWide(side());
 $("snap").onclick = async (b) => {
   const msg = $("snapmsg");
   b.target.disabled = true;
@@ -471,8 +487,8 @@ let lastStrip = 0, lastKv = 0;
   const active = visible && (st.seqs.size > 0 || st.rows.some((r) => r.open || r.ev.at(-1)?.t1 > st.latestT - 1000) || st.sys?.engine?.status === "loading");
   if (visible) requestAnimationFrame((now) => {
     tl.draw();
-    if (now - lastStrip >= 500) { sp.draw(); lastStrip = now; }
-    if (now - lastKv >= 100) { km.draw(now); sv.frame(now); lastKv = now; }
+    if (now - lastStrip >= 500 && side()) { sp.draw(); lastStrip = now; }
+    if (now - lastKv >= 100) { if (side()) km.draw(now); sv.frame(now); lastKv = now; }
   });
   setTimeout(frame, active ? 1000 / 30 : 500);
 })();
