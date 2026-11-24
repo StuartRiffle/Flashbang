@@ -82,7 +82,11 @@ def add(path):
     for line in run.stdout:
         if not line.startswith("{"):
             continue
-        d = json.loads(line)
+        try:   # a line another message cut into is that tensor's histogram lost, not the package
+            d = json.loads(line)
+        except ValueError:
+            print("skipped an unreadable histogram line:", line[:80], flush=True)
+            continue
         entry, ext = entries[d["name"]]
         if "error" in d or entry + ".png" in have:
             print(d["name"], d.get("error", "has a histogram"), flush=True)

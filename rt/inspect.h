@@ -80,7 +80,7 @@ inline string sample(const fbr::Model& model, const string& name) {
             below += hist[++bin];
         const uint32_t k = (uint32_t)bin << 12;
         const float v = i == 0 ? lo : i == points - 1 ? hi : std::bit_cast<float>(k >> 31 ? k & 0x7fffffffu : ~k);
-        out << (i ? "," : "") << std::clamp(v, lo, hi);
+        out << (i ? "," : "") << (std::isfinite(v) ? std::clamp(v, lo, hi) : lo);   // JSON has no nan
     }
     return out.str() + "]}";
 }
