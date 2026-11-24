@@ -80,6 +80,33 @@
       "sha256": "c79f0ffc18524d2e33bced3eef7a6b76df9dfad841c5c2c20d5947be692e42b3",
       "core": 6779542464,
       "source": "unsloth/Qwen3.5-9B-MTP-GGUF Qwen3.5-9B-Q4_K_M"
+    },
+    {
+      "key": "dsf-q2",
+      "file": "DeepSeek-V4.1-Flash-1017-Q2.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/DeepSeek-V4.1-Flash-1017-Flashbang/resolve/4b5b7e4adde4a09ee915ab0e6fecc3c1ca3c48ed/DeepSeek-V4.1-Flash-1017-Q2.flashbang.zip",
+      "size": 257804031977,
+      "sha256": "50f6eebdbdb9e6c6b05ede8fb0c1b9502e7b62e55f4876f47757d86e9a585428",
+      "core": 147176957256,
+      "source": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS"
+    },
+    {
+      "key": "dsf-q3",
+      "file": "DeepSeek-V4.1-Flash-1017-Q3.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/DeepSeek-V4.1-Flash-1017-Flashbang/resolve/73685924113c8ae295ed6bf5c2893b30b0e4664d/DeepSeek-V4.1-Flash-1017-Q3.flashbang.zip",
+      "size": 432600824966,
+      "sha256": "138d82276153c2a1eee47207a632d1a58589899da5c04486cb30a13b861c1d74",
+      "core": 271284211016,
+      "source": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF DeepSeek-V4.1-Flash-1017-UD-IQ3_S"
+    },
+    {
+      "key": "dsf-q4",
+      "file": "DeepSeek-V4.1-Flash-1017-Q4.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/DeepSeek-V4.1-Flash-1017-Flashbang/resolve/6efe026a38c491df503ef41ee48adc51694ed899/DeepSeek-V4.1-Flash-1017-Q4.flashbang.zip",
+      "size": 468204152812,
+      "sha256": "13341f532b9adc43c6ddee85cd36cc2d5faecba30223c7ee2d79576d6e21797f",
+      "core": 306887533896,
+      "source": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL"
     }
   ]
 }

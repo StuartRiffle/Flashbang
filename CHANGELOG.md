@@ -19,8 +19,8 @@ The first release.
   decoder skipped far from a long prompt's end, Engram n-gram tables through a DRAM row cache, experts streamed
   through a DRAM cache sized to the machine, DeepSeek-ViT vision, DSML tool calls with streamed arguments.
 - **Engine**: pipeline stages over 1-4 GPUs, several steps in flight, continuous batching of decode tokens and prompt
-  chunks, CUDA graphs, MTP speculative decoding, NUMA-aware CPU experts (SSE4.2 through AVX-512 VNNI), demand upload
-  of experts.
+  chunks, CUDA graphs, MTP speculative decoding (the Qwen models), NUMA-aware CPU experts (SSE4.2 through AVX-512
+  VNNI), demand upload of experts.
 - **Memory**: paged KV cache with timeslicing under load, prefix snapshots in DRAM and on disk that share their KV
   pages, contexts up to 1M tokens (static YaRN), sparse indexer attention.
 - **API**: OpenAI-compatible `/v1/chat/completions` (streaming, reasoning, images, tool calls), `/v1/completions`
