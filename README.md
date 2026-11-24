@@ -42,14 +42,17 @@ Three quants of each model, which the app's Model page (or its status window) do
 | Qwen3.8 Flash Next (`qfn`) | ISTA-DASLab GSQ-RCO Q2_0, 69 GB | ISTA-DASLab GSQ-RCO IQ3_S, 86 GB | Unsloth UD-Q4_K_XL, 114 GB |
 | Qwen3.8 27B (`27b`) | ISTA-DASLab GSQ-RCO IQ2_S, 11 GB | ISTA-DASLab GSQ-RCO IQ3_S, 13 GB | LM Studio Q4_K_M, 18 GB |
 | Qwen3.5 9B (`9b`) | Unsloth UD-Q2_K_XL, 5.4 GB | Unsloth Q3_K_M, 5.8 GB | Unsloth Q4_K_M, 6.8 GB |
-| DeepSeek V4.1 Flash 1017 (`dsf`) | ISTA-DASLab GSQ-RCO IQ2_XXS, 258 GB (local build, not published yet) | | |
+| DeepSeek V4.1 Flash 1017 (`dsf`) | ISTA-DASLab GSQ-RCO IQ2_XXS, 258 GB | Unsloth UD-IQ3_S, 433 GB | Unsloth UD-Q4_K_XL, 468 GB |
 
-DeepSeek's package holds the IQ2_XXS backbone, ISTA-DASLab's shared IQ4_NL Engram file, its vision encoder, Unsloth's
-DSpark drafter (packaged, not run yet), and DeepSeek's own tokenizer and chat template (DSML tool calls).
+DeepSeek's packages hold the backbone, an Engram table (Q2: ISTA-DASLab's IQ4_NL; Q3 and Q4: Unsloth's Q6_K, the
+UD-IQ3_S one, as the engine does not read UD-Q4_K_XL's own), the vision encoder, Unsloth's DSpark drafter (packaged,
+not run yet), and DeepSeek's own tokenizer and chat template (DSML tool calls).
 
 They are on the Hub at [StuartRiffle/Qwen3.8-Flash-Next-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang),
-[StuartRiffle/Qwen3.8-27B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang) and
-[StuartRiffle/Qwen3.5-9B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.5-9B-Flashbang), each package with a `.torrent`
+[StuartRiffle/Qwen3.8-27B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang),
+[StuartRiffle/Qwen3.5-9B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.5-9B-Flashbang) and
+[StuartRiffle/DeepSeek-V4.1-Flash-1017-Flashbang](https://huggingface.co/StuartRiffle/DeepSeek-V4.1-Flash-1017-Flashbang),
+each package with a `.torrent`
 whose web seed is the Hub. QFN's Q2 and Q4 are the GGUFs Strata runs, for comparisons. A package is `<stem>-<quant>.flashbang.zip`
 (`Qwen-3.8-Flash-Next-Q3.flashbang.zip`), one uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer,
 the vision encoder, tokenizer, chat template and the base model's license; the engine reads it in place. Select one
@@ -73,6 +76,41 @@ fit in VRAM. DeepSeek's defaults (`model/deepseek-v4.1-flash.h`) size its expert
 and at least 16 GiB free) with an 8 GiB Engram row cache; a full preload falls back to the cache when the experts do
 not fit. Developed on a 4090 + 3090 with 128 GB of RAM and the package on NVMe.
 
+## Performance
+
+DeepSeek V4.1 Flash 1017 on four RTX 4090s (24 GB, PCIe 3.0) of a rented machine used by nothing else: two Xeon
+Gold 6133 (40 cores at 2.5 GHz), 378 GB of DDR4, the packages on one NVMe drive. Flashbang 0.1.0 with its defaults
+(split, waves and caches sized automatically) against llama.cpp v1.0.0 on the same GGUFs (`--fit on -np 32 -t 40`),
+the same requests through each server's API (`tool/bench_api.py`: streamed completions, greedy, 256 tokens each,
+every prompt its own; prefill: the time to the first token of a 4,652-token prompt). Tokens per second:
+
+| quant | engine | decode, 1 stream | prefill, 4.6K-token prompt | aggregate, 8 streams | aggregate, 32 streams | per stream at 32 |
+|---|---|---:|---:|---:|---:|---:|
+| Q2 (IQ2_XXS) | Flashbang | 9.0 tok/s | 164 tok/s | 38.8 tok/s | 127.2 tok/s | 4.4 tok/s |
+| Q2 (IQ2_XXS) | Flashbang `--waves 8` | 7.3 tok/s | 162 tok/s | 54.4 tok/s | 132.8 tok/s | 4.7 tok/s |
+| Q2 (IQ2_XXS) | llama.cpp | 14.7 tok/s | 62 tok/s | 30.8 tok/s | 12.6 tok/s | 0.4 tok/s |
+| Q3 (UD-IQ3_S) | Flashbang | 5.0 tok/s | 94 tok/s | 31.8 tok/s | 54.0 tok/s | 1.9 tok/s |
+| Q3 (UD-IQ3_S) | llama.cpp | 7.2 tok/s | 30 tok/s | 12.9 tok/s | 11.1 tok/s | 0.4 tok/s |
+| Q4 (UD-Q4_K_XL) | Flashbang | 7.1 tok/s | 94 tok/s | 33.6 tok/s | 62.1 tok/s | 2.2 tok/s |
+| Q4 (UD-Q4_K_XL) | llama.cpp | 6.5 tok/s | 19 tok/s | 11.0 tok/s | 4.2 tok/s | 0.1 tok/s |
+
+| Flashbang / llama.cpp | decode, 1 stream | prefill | aggregate, 8 streams | aggregate, 32 streams |
+|---|---:|---:|---:|---:|
+| Q2 | 0.6x | 2.7x | 1.3x | 10.1x |
+| Q3 | 0.7x | 3.1x | 2.5x | 4.9x |
+| Q4 | 1.1x | 5.0x | 3.0x | 15.0x |
+
+- Flashbang serves many streams at once far better: the streams' tokens in a step share each expert's weight read,
+  and the experts the GPUs do not hold stay in a DRAM cache of its own (Q3: 73 GiB on the GPUs, 167 GiB in DRAM)
+  even where the GGUFs outgrow RAM (Q3's 424 GB and Q4's 459 GB on 378 GB). llama.cpp's aggregate falls from 8 to
+  32 streams on every quant.
+- One stream of Q2 or Q3 decodes faster in llama.cpp on this machine: each Flashbang token crosses four pipeline
+  stages with a CPU leg in most layers. Flashbang's Q3 decodes slower than its Q4 here at every stream count.
+  `--waves 8` trades single-stream speed for throughput at 8 streams (the Q2 rows).
+- Agreement of greedy tokens with llama.cpp's (short goldens in test, `--incr 1` and `--batch 5` modes; long, with
+  2,300 - 3,900-token prompts): Q2 98.0 / 99.0 / 99.0 %, long 95.3 %; Q3 97.5 / 96.5 / 97.0 %, long 96.4 %; Q4 96.0 /
+  97.5 / 98.5 %, long 95.3 %. The misses are near-ties of differently rounded activations.
+
 ## Build
 
 Windows: CUDA 11.2 (nvcc with the VS 2019 host compiler), VS 2022 for the C++20 host code (any edition with the C++
@@ -94,8 +132,8 @@ for the current user in `%LOCALAPPDATA%\Programs\Flashbang`, without administrat
 and optionally a start at sign-in. Settings, logs and models live in `%LOCALAPPDATA%\Flashbang` (models anywhere:
 Model page, Storage), and updates and uninstalls leave them alone. On its first start the status window suggests the
 Qwen3.8 Flash Next quant for the PC, whose expert cache starts from routing statistics the installer ships
-(`installer/expert-stats.bin`); the app updates itself from the GitHub repository's releases (`update_repo` in
-`desktop.json`, `StuartRiffle/Flashbang` by default). To release: raise `version` in `fe/Cargo.toml`, run
+(`installer/expert-stats.bin`; DeepSeek's: `installer/expert-stats-dsf.bin`). The app updates itself from the
+GitHub repository's releases (`update_repo` in `desktop.json`, `StuartRiffle/Flashbang` by default). To release: raise `version` in `fe/Cargo.toml`, run
 `installer\build.bat`, then `gh release create v<version> dist\Flashbang-Setup-<version>.exe`.
 
 ## Run

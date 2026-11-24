@@ -215,11 +215,18 @@ impl Engine {
             self.publish();
             return Ok(());
         };
-        // QFN's expert routing statistics (the engine keeps them next to the package): an installed app's seed the
-        // first time, so its expert cache starts from known hot experts
-        let (seed, stats) = (crate::paths::install().join("expert-stats.bin"), package.with_file_name("expert-stats.bin"));
-        if model.as_deref().is_some_and(|k| k.starts_with("qfn-")) && seed.is_file() && !stats.exists() {
-            let _ = std::fs::copy(&seed, &stats);
+        // the expert routing statistics (the engine keeps them next to the package: QFN's expert-stats.bin, DSF's
+        // expert-stats-dsf.bin): an installed app's seed the first time, so its expert cache starts from known hot experts
+        let name = match model.as_deref().and_then(|k| k.split('-').next()) {
+            Some("qfn") => Some("expert-stats.bin"),
+            Some("dsf") => Some("expert-stats-dsf.bin"),
+            _ => None,
+        };
+        if let Some(name) = name {
+            let (seed, stats) = (crate::paths::install().join(name), package.with_file_name(name));
+            if seed.is_file() && !stats.exists() {
+                let _ = std::fs::copy(&seed, &stats);
+            }
         }
         let asset_path = package.clone();
         let tokens = tokio::task::spawn_blocking(move || Tokens::load(&asset_path))

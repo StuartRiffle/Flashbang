@@ -1177,7 +1177,7 @@ int cu_act(int w) {
 }
 
 template <int T> static void launch(const uint8_t* W, size_t ldw, CuAct a, float* C, int M, int N, int K, int path) {
-    if (path == CU_GEMV || (path == CU_AUTO && M <= 8)) {
+    if (path == CU_GEMV || (path == CU_AUTO && M <= 8) || N % BN) {   // the MMA tiles N by BN (DSF's indexer weights: 32)
         for (int m0 = 0; m0 < M; m0 += 8) {   // up to 8 rows per pass
             const int m = M - m0 < 8 ? M - m0 : 8, nb = N / 4;
             const CuAct am = { a.q + (size_t)m0 * K, a.s + (size_t)m0 * K / 32, a.m + (size_t)m0 * (K / Fmt<T>::G) };

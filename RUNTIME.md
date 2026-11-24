@@ -294,7 +294,8 @@ loop:
   share evenly). A prompt chunk's step then carries no decode tokens that would wait for its CPU experts for the
   whole step, and gets all 256 tokens. With the CPU pool's classes this keeps a long prompt from setting the pace of
   every stream.
-- Waves (`waves`, 0: two per GPU for QFN with CPU experts, one per GPU for dense models or when every expert fits):
+- Waves (`waves`, 0: two per GPU for QFN with CPU experts, about four in all for DSF, one per GPU for dense models or
+  when every expert fits):
   each has fixed per-stage workspaces sized for 256 tokens, so the count is fixed at startup. Every wave is used
   at any load; the streams are spread evenly. More waves than needed only add weight reads; a count that is not a
   multiple of the GPUs convoys.

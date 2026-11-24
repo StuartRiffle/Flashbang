@@ -99,7 +99,8 @@ struct Config {
             "KV cache elements (e4m3: FP8 without scales, half the bytes of f16)");
         add("waves", "0", "restart", "Scheduling", "int", "",
             "steps in flight, each with its own workspaces: enough to keep every GPU busy (0: two per GPU, to fill the gaps of the CPU "
-            "experts; one for a dense model or when every expert fits); the running streams are spread evenly over them");
+            "experts; DSF: about four in all, one per GPU on four; one for a dense model or when every expert fits); the running "
+            "streams are spread evenly over them");
         add("stage0_waves", "0", "live", "Scheduling", "int", "",
             "waves allowed in the first GPU's layers at once (0: the waves / the GPUs); more fill the gaps of one wave's CPU legs, fewer "
             "keep the waves pipelined over the GPUs");

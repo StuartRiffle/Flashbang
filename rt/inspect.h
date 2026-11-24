@@ -39,7 +39,9 @@ inline string sample(const fbr::Model& model, const string& name) {
     double sum = 0, square = 0;
     size_t count = 0, zeros = 0;
     float lo = INFINITY, hi = -INFINITY;
-    for (size_t off = 0; off < t->size; off += chunk) {
+    // a big tensor's from evenly spread chunks, about 1 GiB of it (count < total says so)
+    const size_t cap = (size_t)1 << 30, step = std::max(chunk, t->size > cap ? t->size / (cap / chunk) / nb * nb : chunk);
+    for (size_t off = 0; off < t->size; off += step) {
         const size_t n = std::min(chunk, t->size - off), m = n / type.bytes * type.block;
         std::fill(data.begin(), data.end(), 0);
         if (!t->read(off, n, data.data()))
@@ -78,7 +80,7 @@ inline string sample(const fbr::Model& model, const string& name) {
             below += hist[++bin];
         const uint32_t k = (uint32_t)bin << 12;
         const float v = i == 0 ? lo : i == points - 1 ? hi : std::bit_cast<float>(k >> 31 ? k & 0x7fffffffu : ~k);
-        out << (i ? "," : "") << std::clamp(v, lo, hi);
+        out << (i ? "," : "") << (std::isfinite(v) ? std::clamp(v, lo, hi) : lo);   // JSON has no nan
     }
     return out.str() + "]}";
 }

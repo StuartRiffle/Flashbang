@@ -1,4 +1,5 @@
 import argparse, hashlib, json, os, shutil, struct, subprocess, sys, tempfile, urllib.request, zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from export_gguf import digest_range, inspect_file
 import histograms
@@ -83,15 +84,16 @@ def entry(z, name, size):
     return z.open(info, "w", force_zip64=True)
 
 
-def add_group(z, paths, group, hashes, prefix=""):
-    # prefix: before every tensor name of the group (DSF's DSpark drafter, whose names are its own blk.0 .. blk.2)
+def add_group(z, paths, group, hashes, prefix="", borrowed=()):
+    # prefix: before every tensor name of the group (DSF's DSpark drafter, whose names are its own blk.0 .. blk.2);
+    # borrowed: shards of another set standing in for one of this set's (a source's "replaces")
     lines = ["root ."]
     names = set()
     template = None
     for index, path in enumerate(paths):
         source, tensors, stamp = inspect_file(path)
         meta = source["metadata"]
-        if group == "text" and meta.get("split.count", {}).get("value", 1) != len(paths):
+        if group == "text" and path not in borrowed and meta.get("split.count", {}).get("value", 1) != len(paths):
             raise ValueError("incomplete GGUF shard set")
         if index == 0:
             template = meta.get("tokenizer.chat_template", {}).get("value")
@@ -125,19 +127,24 @@ def verify(path, required):
         for name in required:
             z.getinfo(name)
         hashes = json.loads(z.read("sha256sums.json"))
-        with path.open("rb") as raw:
-            for name, want in hashes.items():
-                info = z.getinfo(name)
+
+        def check(item):   # one tensor, on its own handles (the tensors in parallel: hashing binds)
+            name, want = item
+            with zipfile.ZipFile(path) as zt, path.open("rb") as raw:
+                info = zt.getinfo(name)
                 raw.seek(info.header_offset + 26)
                 nl, xl = struct.unpack("<HH", raw.read(4))
                 if (info.header_offset + 30 + nl + xl) % 4096:
                     raise ValueError(f"unaligned tensor: {name}")
                 h = hashlib.sha256()
-                with z.open(info) as f:
+                with zt.open(info) as f:
                     for b in iter(lambda: f.read(CHUNK), b""):
                         h.update(b)
                 if h.hexdigest() != want:
                     raise ValueError(f"archive checksum mismatch: {name}")
+
+        with ThreadPoolExecutor(8) as ex:
+            list(ex.map(check, hashes.items()))
         for info in z.infolist():
             if info.filename not in hashes:
                 z.read(info)  # ZIP CRC checks the small assets and manifests too.
@@ -152,17 +159,21 @@ def build(key, args):
     work = args.out / ".downloads" / key
     work.mkdir(parents=True, exist_ok=True)
     groups = {}
+    borrowed = set()
     for group in ("text", "mtp", "vision"):
         if group not in recipe:
             continue
         sources = recipe[group] if group != "mtp" else [recipe[group]]
         groups[group] = []
-        for source in sources:
-            path = find_local(source, args.gguf_dir)
+        with ThreadPoolExecutor(8) as ex:   # each local GGUF's check is a whole SHA-256 read: the shards in parallel
+            local = list(ex.map(lambda s: find_local(s, args.gguf_dir), sources))
+        for source, path in zip(sources, local):
             if path is None:
                 dest = work / source["name"]
                 path = mtp_gguf(dest, source) if group == "mtp" else download(source, dest)
             groups[group].append(path)
+            if "replaces" in source:
+                borrowed.add(path)
     # the front end's assets: the shared ones, or the recipe's own (an asset with "content" is that JSON, written as it is)
     asset_list = recipe.get("assets", SOURCES["assets"])
     assets = {s["name"]: (json.dumps(s["content"], indent=2) + "\n").encode() if "content" in s else
@@ -178,7 +189,7 @@ def build(key, args):
         hashes = {}
         with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
             for group, paths in groups.items():
-                template = add_group(z, paths, group, hashes, recipe[group].get("prefix", "") if group == "mtp" else "")
+                template = add_group(z, paths, group, hashes, recipe[group].get("prefix", "") if group == "mtp" else "", borrowed)
                 if group == "text" and recipe.get("gguf_template"):
                     if not template:
                         raise ValueError("GGUF has no chat template")

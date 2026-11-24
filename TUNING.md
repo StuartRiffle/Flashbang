@@ -85,7 +85,7 @@ python tool\load.py --n 16                                        the same throu
   while serving and at the end of a bench) decide what the GPUs and the cache hold: a first start without them
   preloads arbitrary experts. `expert_dram_mib -1` (its default) takes what the RAM available at the start allows;
   set a number to leave room for other programs. Its split may only fall at layers 8, 14 or 20 (the startup line
-  says when the benchmark's was moved). Long prompts run the decoder only near their end and their cache points
+  says when the benchmark's was moved), so it runs on at most 4 GPUs. Long prompts run the decoder only near their end and their cache points
   (RUNTIME.md 2.3): a 16K-token prompt's first token in 213 s instead of 343 s (`FB_DSF_FULL_PREFILL=1` runs every
   layer; same output hash; 4090 + 3090, 5950X, `--mode bench --streams 1 --gen 16 --promote 0 --preload wait`).
   Prefill is bound by the CPU experts: a 256-token step routes to nearly every expert of every layer, so each step
@@ -99,9 +99,12 @@ python tool\load.py --n 16                                        the same throu
   for KV memory at very long contexts. It is a per-model setting (RUNTIME.md 10): the best split follows the
   model's layers and, for QFN, its expert cache. Sweep it at 1 and 16 streams, and pin it per model for repeatable
   runs (the automatic one can move by a layer or two between starts).
-- **Waves**: two per GPU when CPU legs leave gaps, one otherwise. More waves add weight reads; a count that is not a
-  multiple of the GPUs convoys. `stage0_waves` bounds how many enter the first GPU at once. Sweep both on new
-  hardware.
+- **Waves**: two per GPU when CPU legs leave gaps, one otherwise; DSF four in all, for one stream: on four 4090s (Q2),
+  four waves decode one stream at 9.0 tok/s and eight at 7.3 (each wave's workspaces cost resident experts), while
+  eight carry 8 streams at 54 tok/s and four at 39 (32 streams: 133 and 127). `--waves 8` there for parallel agents;
+  on two GPUs four beat two at 8 streams (14 and 9 tok/s) and tie at one. More waves add weight reads; a count that
+  is not a multiple of the GPUs convoys. `stage0_waves` bounds how many enter the first GPU at once. Sweep both on
+  new hardware.
 - **MTP**: drafts pay while the GPUs have slack (light load) and cost VRAM (the layer, the draft head, second state
   buffers). `mtp_streams` sets the cutoff; `--mtp 0` for throughput-only serving. A dense model's automatic cutoff
   is 6 or 64, by its 8-row / 4-row GEMV time ratio against 1.15; near that ratio neither is clearly right, so measure
