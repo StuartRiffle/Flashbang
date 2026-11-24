@@ -10,8 +10,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SOURCES = json.loads((HERE / "model_sources.json").read_text())
 CATALOG = ROOT / "fe/catalog.json"
-REPOS = {"qfn": "Qwen3.8-Flash-Next-Flashbang", "27b": "Qwen3.8-27B-Flashbang", "9b": "Qwen3.5-9B-Flashbang"}
-BASE = {"qfn": "Qwen/Qwen3.8-Flash-Next", "27b": "Qwen/Qwen3.8-27B", "9b": "Qwen/Qwen3.5-9B"}
+REPOS = {"qfn": "Qwen3.8-Flash-Next-Flashbang", "27b": "Qwen3.8-27B-Flashbang", "9b": "Qwen3.5-9B-Flashbang",
+         "dsf": "DeepSeek-V4.1-Flash-1017-Flashbang"}
+BASE = {"qfn": "Qwen/Qwen3.8-Flash-Next", "27b": "Qwen/Qwen3.8-27B", "9b": "Qwen/Qwen3.5-9B", "dsf": "deepseek-ai/DeepSeek-V4.1-Flash-1017"}
 PIECE = 16 << 20   # torrent piece length
 
 
@@ -50,7 +51,7 @@ def source(recipe):   # the GGUF a package repackages: its repo and file (withou
 
 
 def card(model, recipes, ns):
-    lic = {"qfn": "license: other\nlicense_name: qwen-community-1.0\nlicense_link: LICENSE", }.get(model, "license: apache-2.0")
+    lic = {"qfn": "license: other\nlicense_name: qwen-community-1.0\nlicense_link: LICENSE", "dsf": "license: mit"}.get(model, "license: apache-2.0")
     link = lambda r: "[{0}](https://huggingface.co/{0}) {1}".format(*source(r).split(" ", 1))
     rows = "\n".join(f"| {r['quant']} | `{r['name']}.flashbang.zip` | {link(r)} |" for r in recipes)
     return f"""---
@@ -61,8 +62,9 @@ tags: [flashbang]
 # {REPOS[model].removesuffix('-Flashbang')} for Flashbang
 
 Packages of [{BASE[model]}](https://huggingface.co/{BASE[model]}) for the Flashbang inference engine: each is one
-uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer, the vision encoder, the tokenizer and the
-chat template. The Flashbang app downloads them; a `.torrent` beside each uses this repository as its web seed.
+uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer (DeepSeek's: its DSpark drafter, not run
+yet), the vision encoder, the tokenizer and the chat template. The Flashbang app downloads them; a `.torrent` beside
+each uses this repository as its web seed.
 
 | quant | package | repackages |
 |---|---|---|

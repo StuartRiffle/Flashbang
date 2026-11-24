@@ -83,15 +83,16 @@ def entry(z, name, size):
     return z.open(info, "w", force_zip64=True)
 
 
-def add_group(z, paths, group, hashes, prefix=""):
-    # prefix: before every tensor name of the group (DSF's DSpark drafter, whose names are its own blk.0 .. blk.2)
+def add_group(z, paths, group, hashes, prefix="", borrowed=()):
+    # prefix: before every tensor name of the group (DSF's DSpark drafter, whose names are its own blk.0 .. blk.2);
+    # borrowed: shards of another set standing in for one of this set's (a source's "replaces")
     lines = ["root ."]
     names = set()
     template = None
     for index, path in enumerate(paths):
         source, tensors, stamp = inspect_file(path)
         meta = source["metadata"]
-        if group == "text" and meta.get("split.count", {}).get("value", 1) != len(paths):
+        if group == "text" and path not in borrowed and meta.get("split.count", {}).get("value", 1) != len(paths):
             raise ValueError("incomplete GGUF shard set")
         if index == 0:
             template = meta.get("tokenizer.chat_template", {}).get("value")
@@ -152,6 +153,7 @@ def build(key, args):
     work = args.out / ".downloads" / key
     work.mkdir(parents=True, exist_ok=True)
     groups = {}
+    borrowed = set()
     for group in ("text", "mtp", "vision"):
         if group not in recipe:
             continue
@@ -163,6 +165,8 @@ def build(key, args):
                 dest = work / source["name"]
                 path = mtp_gguf(dest, source) if group == "mtp" else download(source, dest)
             groups[group].append(path)
+            if "replaces" in source:
+                borrowed.add(path)
     # the front end's assets: the shared ones, or the recipe's own (an asset with "content" is that JSON, written as it is)
     asset_list = recipe.get("assets", SOURCES["assets"])
     assets = {s["name"]: (json.dumps(s["content"], indent=2) + "\n").encode() if "content" in s else
@@ -178,7 +182,7 @@ def build(key, args):
         hashes = {}
         with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
             for group, paths in groups.items():
-                template = add_group(z, paths, group, hashes, recipe[group].get("prefix", "") if group == "mtp" else "")
+                template = add_group(z, paths, group, hashes, recipe[group].get("prefix", "") if group == "mtp" else "", borrowed)
                 if group == "text" and recipe.get("gguf_template"):
                     if not template:
                         raise ValueError("GGUF has no chat template")
