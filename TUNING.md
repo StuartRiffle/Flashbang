@@ -85,7 +85,7 @@ python tool\load.py --n 16                                        the same throu
   while serving and at the end of a bench) decide what the GPUs and the cache hold: a first start without them
   preloads arbitrary experts. `expert_dram_mib -1` (its default) takes what the RAM available at the start allows;
   set a number to leave room for other programs. Its split may only fall at layers 8, 14 or 20 (the startup line
-  says when the benchmark's was moved). Long prompts run the decoder only near their end and their cache points
+  says when the benchmark's was moved), so it runs on at most 4 GPUs. Long prompts run the decoder only near their end and their cache points
   (RUNTIME.md 2.3): a 16K-token prompt's first token in 213 s instead of 343 s (`FB_DSF_FULL_PREFILL=1` runs every
   layer; same output hash; 4090 + 3090, 5950X, `--mode bench --streams 1 --gen 16 --promote 0 --preload wait`).
   Prefill is bound by the CPU experts: a 256-token step routes to nearly every expert of every layer, so each step

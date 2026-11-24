@@ -1,4 +1,5 @@
 import argparse, hashlib, json, os, shutil, struct, subprocess, sys, tempfile, urllib.request, zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from export_gguf import digest_range, inspect_file
 import histograms
@@ -126,19 +127,24 @@ def verify(path, required):
         for name in required:
             z.getinfo(name)
         hashes = json.loads(z.read("sha256sums.json"))
-        with path.open("rb") as raw:
-            for name, want in hashes.items():
-                info = z.getinfo(name)
+
+        def check(item):   # one tensor, on its own handles (the tensors in parallel: hashing binds)
+            name, want = item
+            with zipfile.ZipFile(path) as zt, path.open("rb") as raw:
+                info = zt.getinfo(name)
                 raw.seek(info.header_offset + 26)
                 nl, xl = struct.unpack("<HH", raw.read(4))
                 if (info.header_offset + 30 + nl + xl) % 4096:
                     raise ValueError(f"unaligned tensor: {name}")
                 h = hashlib.sha256()
-                with z.open(info) as f:
+                with zt.open(info) as f:
                     for b in iter(lambda: f.read(CHUNK), b""):
                         h.update(b)
                 if h.hexdigest() != want:
                     raise ValueError(f"archive checksum mismatch: {name}")
+
+        with ThreadPoolExecutor(8) as ex:
+            list(ex.map(check, hashes.items()))
         for info in z.infolist():
             if info.filename not in hashes:
                 z.read(info)  # ZIP CRC checks the small assets and manifests too.
@@ -159,8 +165,9 @@ def build(key, args):
             continue
         sources = recipe[group] if group != "mtp" else [recipe[group]]
         groups[group] = []
-        for source in sources:
-            path = find_local(source, args.gguf_dir)
+        with ThreadPoolExecutor(8) as ex:   # each local GGUF's check is a whole SHA-256 read: the shards in parallel
+            local = list(ex.map(lambda s: find_local(s, args.gguf_dir), sources))
+        for source, path in zip(sources, local):
             if path is None:
                 dest = work / source["name"]
                 path = mtp_gguf(dest, source) if group == "mtp" else download(source, dest)

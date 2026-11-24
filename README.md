@@ -94,7 +94,7 @@ for the current user in `%LOCALAPPDATA%\Programs\Flashbang`, without administrat
 and optionally a start at sign-in. Settings, logs and models live in `%LOCALAPPDATA%\Flashbang` (models anywhere:
 Model page, Storage), and updates and uninstalls leave them alone. On its first start the status window suggests the
 Qwen3.8 Flash Next quant for the PC, whose expert cache starts from routing statistics the installer ships
-(`installer/expert-stats.bin`); the app updates itself from the GitHub repository's releases (`update_repo` in
+(`installer/expert-stats.bin`, and DeepSeek's `installer/expert-stats-dsf.bin`); the app updates itself from the GitHub repository's releases (`update_repo` in
 `desktop.json`, `StuartRiffle/Flashbang` by default). To release: raise `version` in `fe/Cargo.toml`, run
 `installer\build.bat`, then `gh release create v<version> dist\Flashbang-Setup-<version>.exe`.
 

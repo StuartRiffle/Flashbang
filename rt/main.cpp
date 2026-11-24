@@ -957,6 +957,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (info->arch == Arch::DSF && ndev > 4) {   // its stages may only start at layers 8, 14 and 20 (DsfArch::cut_ok)
+        printf("gpus: DSF runs on 4 of %d GPUs (a KV source and the layers reading it share a GPU)\n", ndev);
+        if (cfg.i("waves") <= 0)
+            waves = 8;
+        ndev = 4;
+    }
+
     if (cfg.model != info->id)
         printf("settings: %s is not named as %s's packages (%s-<quant>.flashbang.zip), so its section of the file does not apply%s\n",
                package.c_str(), info->id, info->stem, cfg.model.empty() ? "" : (" (" + cfg.model + "'s does)").c_str());
@@ -1348,11 +1355,16 @@ int main(int argc, char** argv) {
         set_bounds(A::NL, hl);
         if constexpr (!A::qfn) {   // DSF: each stage boundary where no later layer reads an earlier stage's latents or picks
             typename A::Model probe(tc, nullptr, nullptr, &xc, 0, A::NL, 1);
-            for (size_t d = 1; d + 1 < bnd.size(); d++) {
+            vector<int> cuts;   // the boundaries allowed
+            for (int c = 1; c < A::NL; c++)
+                if (A::cut_ok(probe, c))
+                    cuts.push_back(c);
+            for (size_t d = 1; d + 1 < bnd.size(); d++) {   // the nearest that leaves one for each later boundary
+                const size_t later = bnd.size() - 2 - d;
                 int best = -1;
-                for (int c = bnd[d - 1] + 1; c < A::NL; c++)
-                    if (A::cut_ok(probe, c) && (best < 0 || std::abs(c - bnd[d]) < std::abs(best - bnd[d])))
-                        best = c;
+                for (size_t i = 0; i + later < cuts.size(); i++)
+                    if (cuts[i] > bnd[d - 1] && (best < 0 || std::abs(cuts[i] - bnd[d]) < std::abs(best - bnd[d])))
+                        best = cuts[i];
                 if (best != bnd[d])
                     printf("split: GPU%zu from layer %d, not %d (a KV source and the layers reading it share a GPU)\n", d, best, bnd[d]);
                 bnd[d] = best;
