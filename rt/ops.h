@@ -123,6 +123,9 @@ void op_idx_select(const float* q, const float* Ic, int* sel, int T, const Meta*
                    int ctx = 4096);
 // x += y (n floats): a residual
 void op_add(float* x, const float* y, size_t n, cudaStream_t st);
+// x = y (n floats) as a kernel: a copy inside a graphed function (rt/graphs.h replays kernels only, a cudaMemcpyAsync
+// there would run once, while recording, and never again)
+void op_copy(float* x, const float* y, size_t n, cudaStream_t st);
 // y *= silu(z): the gated norm's gate of llama.cpp's qwen35 GDN (QFN's is a sigmoid, op_sigmul)
 void op_silumul(float* y, const float* z, size_t n, cudaStream_t st);
 // transfer formats between devices: f32 <-> f16 (bf = 0) or bf16 (bf = 1)

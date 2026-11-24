@@ -1460,6 +1460,16 @@ void op_add(float* x, const float* y, size_t n, cudaStream_t st) {
     cu_launch(k_add, blocks(n, 256), 256, 0, st, x, y, n);
 }
 
+__global__ void k_copy(float* x, const float* y, size_t n) {
+    size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (i < n)
+        x[i] = y[i];
+}
+
+void op_copy(float* x, const float* y, size_t n, cudaStream_t st) {
+    cu_launch(k_copy, blocks(n, 256), 256, 0, st, x, y, n);
+}
+
 __global__ void k_silumul(float* y, const float* z, size_t n) {
     size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i < n)

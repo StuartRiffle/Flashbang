@@ -348,7 +348,7 @@ loop:
   each time, up to `mtp_depth` drafts; each draft after the first runs only while the draft head's probability is at
   least `mtp_min_p`. A level whose position its sequence's pages (or the step's attention) do not reach runs at
   position 0 of a trash page of the MTP KV cache and its draft is dropped. Not with presence or frequency penalties or
-  a reasoning budget that may force a token. Measured slower than one draft (TUNING.md 2.1).
+  a reasoning budget that may force a token. Faster for one stream, slower under load (TUNING.md 2.1).
 - **Lighter MTP** (QFN, opt-in, output unchanged: drafts are verified): `mtp_q8` uses Q8_0 copies of the MTP layer's
   bf16 matrices (not the K = 320 hyper-connection ones), `mtp_head_q4` a Q4_0 copy of the draft head, both made at load
   from the package. The draft argmax over the vocabulary runs in many blocks a row (`ARGMAX_SCRATCH`).
@@ -481,7 +481,9 @@ tokens.
 - **CUDA graphs** (`rt/graphs.h`, `cuda/launch.h`): at startup (and after a drain) every GPU job of up to `graphs`
   tokens records its launch plan per (job, T, wave) and is instantiated and uploaded; admission then closes.
   Unprepared shapes launch directly. Plans sharing a kernel sequence share an executable, updating only changed
-  nodes. Below 128 MiB free VRAM no executable is created.
+  nodes. Below 128 MiB free VRAM no executable is created. A plan holds kernels only (`cu_launch` records them): a
+  `cudaMemcpyAsync` or `cudaMemsetAsync` inside a graphed function runs once, while it records, and never again, so
+  such a copy is a kernel (`op_copy`).
 
 ## 9. Front end
 

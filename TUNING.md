@@ -111,9 +111,13 @@ python tool\load.py --n 16                                        the same throu
 - **MTP**: drafts pay while the GPUs have slack (light load) and cost VRAM (the layer, the draft head, second state
   buffers). `mtp_streams` sets the cutoff; `--mtp 0` for throughput-only serving. A dense model's automatic cutoff
   is 6 or 64, by its 8-row / 4-row GEMV time ratio against 1.15; near that ratio neither is clearly right, so measure
-  4, 8 and 16 streams and pin `mtp_streams` in the model's section. `mtp_depth` 2-4 chains more drafts a step: on 4x
-  RTX 4090 (QFN Q3, greedy, one stream) tokens per step rose from 1.65 to 1.83-1.94 but each further verified row cost
-  about 2 ms a step (the experts it routes to), so 123.5 tok/s fell to 117-119 (`mtp_min_p` 0.5 to 0.85).
+  4, 8 and 16 streams and pin `mtp_streams` in the model's section. `mtp_depth` 2-4 chains more drafts a step. Until
+  its copies became kernels (graphs replay kernels only) the chain ran on stale rows (65% of its drafts kept, against
+  85% after): QFN Q3 on a 4090 + 3090, one stream, greedy, `bench --streams 1 --gen 1024 --preload wait` over the
+  goldens, two runs each: depth 1 92 / 104 tok/s, 2 115 / 118, 3 129 / 133, 4 133 / 132; at 8 streams (`--gen 512`)
+  depth 1 247 / 231 tok/s aggregate and depth 3 225 / 218 (its state buffers and draft embeddings cost resident
+  experts, its rows verify drafts that do not pay under load). Older numbers (4x RTX 4090, before the fix): 123.5
+  tok/s fell to 117-119.
   `mtp_q8` / `mtp_head_q4` cut the MTP pass about a fifth (0.72 -> 0.57 ms on a 3090, one row) without changing the
   output; the Q4_0 head may draft slightly worse.
 - **DSpark** (DSF): `tool/dspark_ref.py` over a dump of six greedy chats (Q2 target, the package's MXFP4 drafter):

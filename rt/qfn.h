@@ -1210,7 +1210,7 @@ struct Model {
             return;
 
         for (int lv = 1; lv < depth; lv++) {
-            CK(cudaMemcpyAsync(Rm, Rc, (size_t)nf * DR * 4, cudaMemcpyDeviceToDevice, st));
+            op_copy(Rm, Rc, (size_t)nf * DR, st);   // (graphed: a kernel, not a cudaMemcpyAsync)
             op_embed_rows(embT, einv, dids + (lv - 1) * LMAX, nf, D, e, st);
             mtp_pass(nf, nf, mc + lv - 1, dids + lv * LMAX, dprob + lv * LMAX, lv + 1 < depth, st);
         }
@@ -1265,7 +1265,7 @@ struct Model {
         // the draft rows through the mixer and the lm head (or the draft head's subset of it)
         op_gather_rows(Rm, DR, nf, Rg, m, st);
         if (keep)
-            CK(cudaMemcpyAsync(Rc, Rg, (size_t)nf * DR * 4, cudaMemcpyDeviceToDevice, st));
+            op_copy(Rc, Rg, (size_t)nf * DR, st);
         gr_read(mtp.mix, Rg, nf, x, nullptr, st);
         if (dvoc.empty()) {
             gemm(out, x, logits, nf, st);
