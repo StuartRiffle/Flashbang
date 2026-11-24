@@ -120,14 +120,16 @@ python tool\load.py --n 16                                        the same throu
   tok/s fell to 117-119.
   `mtp_q8` / `mtp_head_q4` cut the MTP pass about a fifth (0.72 -> 0.57 ms on a 3090, one row) without changing the
   output; the Q4_0 head may draft slightly worse.
-- **DSpark** (DSF): `tool/dspark_ref.py` over a dump of six greedy chats (Q2 target, the package's MXFP4 drafter):
+- **DSpark** (DSF): `tool/dspark_ref.py` over a dump of six greedy chats (Q2 target, Unsloth's MXFP4 drafter):
   the first draft stands 71% of the time, a whole block keeps 2.1 of 5, and the confidence head is calibrated (its
   chances 0.77 / 0.55 / 0.38 / 0.26 / 0.18 against 0.71 / 0.53 / 0.39 / 0.28 / 0.20 measured). What a block buys
   depends on what its rows cost (RUNTIME.md 5: the verify length follows a fit of step time on rows). On a 4090 +
   3090 with Q2's experts beyond the RAM (misses read NVMe) a verified row cost about a third of a step and the draft
   pass (three blocks with their CPU legs, 1 GiB of their experts on the GPU) about a tenth: before the finer CPU
   legs above, one stream went from 8.2 to 9.6 tok/s with drafts; after them 12.0 without and 11.7 with
-  (`--preload wait`, 3 x 300 tokens).
+  (`--preload wait`, 3 x 300 tokens). sirfyyn's Q2_K drafter (the packages', 5.2 GB against 8.0) keeps 2.62 tokens a
+  step against 2.67 over the same dump; in the engine 92 of its experts fit the 1 GiB instead of 57, its DRAM copy
+  takes 4.2 GiB instead of 6.7, and one stream ran 12.2 tok/s against 12.4.
 - **Prefill**: a chunk touches nearly every expert of a layer, so single-stream prefill is bound by the CPU experts
   under the cpu policy. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to hurt.
 - **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own

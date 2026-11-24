@@ -46,8 +46,8 @@ Three quants of each model, which the app's Model page (or its status window) do
 | DeepSeek V4.1 Flash 1017 (`dsf`) | ISTA-DASLab GSQ-RCO IQ2_XXS, 258 GB | Unsloth UD-IQ3_S, 433 GB | Unsloth UD-Q4_K_XL, 468 GB |
 
 DeepSeek's packages hold the backbone, an Engram table (Q2: ISTA-DASLab's IQ4_NL; Q3 and Q4: Unsloth's Q6_K, the
-UD-IQ3_S one, as the engine does not read UD-Q4_K_XL's own), the vision encoder, Unsloth's DSpark drafter (MXFP4
-experts, as DeepSeek's), and DeepSeek's own tokenizer and chat template (DSML tool calls).
+UD-IQ3_S one, as the engine does not read UD-Q4_K_XL's own), the vision encoder, sirfyyn's Q2_K DSpark drafter
+(5.2 GB), and DeepSeek's own tokenizer and chat template (DSML tool calls).
 
 They are on the Hub at [StuartRiffle/Qwen3.8-Flash-Next-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang),
 [StuartRiffle/Qwen3.8-27B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang),

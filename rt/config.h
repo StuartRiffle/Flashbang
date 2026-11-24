@@ -138,11 +138,9 @@ struct Config {
         add("mtp_min_p", "0.5", "restart", "Model and server", "str", "",
             "the draft head's probability a chained MTP draft needs to run (mtp_depth above 1); DSF: the chance, by DSpark's "
             "confidence head, that a draft and every one before it stand, for it to run");
-        add("mtp_gguf", "", "restart", "Model and server", "str", "",
-            "DSF, development: a DSpark drafter GGUF (llama.cpp's dflash tensors) to run instead of the package's");
         add("mtp_expert_mib", "1024", "restart", "Model and server", "int", "",
             "DSF: VRAM on the last GPU for the DSpark drafter's hottest experts (the rest compute on the CPU from a DRAM copy of all "
-            "of them, 7.2 GiB; -1: every one on the GPU)");
+            "of them, 4.2 GiB; -1: every one on the GPU)");
         add("mtp_q8", "0", "restart", "Model and server", "bool", "",
             "QFN: the MTP layer's bf16 matrices as Q8_0 copies (half their bytes; the drafts may change, the output does not: "
             "every draft is verified)");
