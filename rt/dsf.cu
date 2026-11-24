@@ -10,6 +10,7 @@ constexpr int D = 5120, NB = 4, MIX = 24;                         // copy width,
 constexpr int AH = 64, AD = 512, WIN = 128, RING = DSF_RING;      // heads, latent, window, ring rows
 constexpr int IH = 32, ID = 128, ITOP = 512, CBS = 8, CTOP = 2048;   // indexer heads, size, kept; candidate blocks
 constexpr int NE = 384, MK = 6, FF = 2304;                        // experts, experts a token, expert FFN width
+constexpr int SNE = DSF_SNE, SMK = DSF_SMK;                       // DSpark's
 
 __device__ __forceinline__ float sigm(float x) {
     return 1.f / (1.f + expf(-x));
@@ -246,9 +247,10 @@ __global__ void k_compress(const float* kv, const float* sc, int ratio, const fl
     if (ratio == 2 && !(p & 1))
         return;
 
-    const bool row = t > m->s0[m->tseg[t]];   // the group's first token is the row before (else the slot's tail)
-    const float* pk = row ? kv + (size_t)(t - 1) * AD : tail + (size_t)m->slot[t] * tstride;
-    const float* ps = row ? sc + (size_t)(t - 1) * AD : tail + (size_t)m->slot[t] * tstride + AD;
+    const bool row = t > m->s0[m->tseg[t]];   // the group's first token is the row before (else the slot's tail of the group)
+    const float* tl = tail + (size_t)m->slot[t] * tstride + (size_t)((p >> 1) % DSF_TG) * 2 * AD;
+    const float* pk = row ? kv + (size_t)(t - 1) * AD : tl;
+    const float* ps = row ? sc + (size_t)(t - 1) * AD : tl + AD;
     float v[AD / 256], ss = 0;
 #pragma unroll
     for (int k = 0; k < AD / 256; k++) {
@@ -276,14 +278,15 @@ __global__ void k_tail(const float* kv, const float* sc, float* tail, size_t tst
     if (s >= m->nseg || m->sn[s] <= 0)
         return;
 
-    const int t = m->s0[s] + m->sn[s] - 1;
-    if (m->pos[t] & 1)
-        return;
+    for (int t = max(m->s0[s], m->s0[s] + m->sn[s] - 2 * DSF_TG); t < m->s0[s] + m->sn[s]; t++) {
+        if (m->pos[t] & 1)
+            continue;
 
-    float* o = tail + (size_t)m->sslot[s] * tstride;
-    for (int d = threadIdx.x; d < AD; d += blockDim.x) {
-        o[d] = kv[(size_t)t * AD + d];
-        o[AD + d] = sc[(size_t)t * AD + d];
+        float* o = tail + (size_t)m->sslot[s] * tstride + (size_t)((m->pos[t] >> 1) % DSF_TG) * 2 * AD;
+        for (int d = threadIdx.x; d < AD; d += blockDim.x) {
+            o[d] = kv[(size_t)t * AD + d];
+            o[AD + d] = sc[(size_t)t * AD + d];
+        }
     }
 }
 
@@ -592,26 +595,28 @@ __global__ void k_group_cat(const float* x, float* out, int T, int n) {
 
 // ---- MoE
 
+// the best MK_ of NE_ (the model's 6 of 384, DSpark's 3 of 128)
+template <int NE_ = NE, int MK_ = MK>
 __global__ void k_topk(const float* lg, const float* b, const float* bv, float scale, int T, int* ids, float* wts, const Meta* m) {
     const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (t >= T)
         return;
 
     const float* bias = bv && m->rp[t][1] ? bv : b;
-    float s[NE / 32], v[NE / 32];
-    for (int j = 0; j < NE / 32; j++) {
+    float s[NE_ / 32], v[NE_ / 32];
+    for (int j = 0; j < NE_ / 32; j++) {
         const int e = j * 32 + lane;
-        const float x = lg[(size_t)t * NE + e];
+        const float x = lg[(size_t)t * NE_ + e];
         s[j] = sqrtf(x > 20.f ? x : log1pf(expf(x)));
         v[j] = s[j] + bias[e];
     }
 
-    float top[MK];
-    int ix[MK];
-    for (int k = 0; k < MK; k++) {
+    float top[MK_];
+    int ix[MK_];
+    for (int k = 0; k < MK_; k++) {
         float bvv = -INFINITY, bs = 0;
         int bi = 1 << 30;
-        for (int j = 0; j < NE / 32; j++)
+        for (int j = 0; j < NE_ / 32; j++)
             if (v[j] > bvv) {
                 bvv = v[j];
                 bs = s[j];
@@ -635,24 +640,25 @@ __global__ void k_topk(const float* lg, const float* b, const float* bv, float s
 
     if (!lane) {
         float sum = 0;
-        for (int k = 0; k < MK; k++)
+        for (int k = 0; k < MK_; k++)
             sum += top[k];
-        for (int k = 0; k < MK; k++) {
-            ids[t * MK + k] = ix[k];
-            wts[t * MK + k] = top[k] / (sum + 1e-20f) * scale;
+        for (int k = 0; k < MK_; k++) {
+            ids[t * MK_ + k] = ix[k];
+            wts[t * MK_ + k] = top[k] / (sum + 1e-20f) * scale;
         }
     }
 }
 
-// as rt/ops.cu's moe_plan: one block of NE threads, groups of resident experts (ascending id), their rows, pos per assignment
+// as rt/ops.cu's moe_plan: one block of NE_ threads, groups of resident experts (ascending id), their rows, pos per assignment
+template <int NE_ = NE, int MK_ = MK>
 __global__ void k_moe_plan(const int* ids, const int* slot, int n, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss) {
-    __shared__ int cnt[NE], sc[NE], base[NE], miss;
+    __shared__ int cnt[NE_], sc[NE_], base[NE_], miss;
     const int e = threadIdx.x;
     cnt[e] = 0;
     if (!e)
         miss = 0;
     __syncthreads();
-    for (int i = e; i < n; i += NE) {
+    for (int i = e; i < n; i += NE_) {
         if (slot[ids[i]] >= 0)
             atomicAdd(&cnt[ids[i]], 1);
         else
@@ -664,7 +670,7 @@ __global__ void k_moe_plan(const int* ids, const int* slot, int n, int* ng, int*
         *nmiss = miss;
     sc[e] = cnt[e] * 1024 + (cnt[e] > 0);   // inclusive scan of (rows, groups) packed
     __syncthreads();
-    for (int o = 1; o < NE; o <<= 1) {
+    for (int o = 1; o < NE_; o <<= 1) {
         const int v = e >= o ? sc[e - o] : 0;
         __syncthreads();
         sc[e] += v;
@@ -678,17 +684,17 @@ __global__ void k_moe_plan(const int* ids, const int* slot, int n, int* ng, int*
         off[g] = o;
     }
 
-    if (e == NE - 1) {
+    if (e == NE_ - 1) {
         *ng = sc[e] & 1023;
         off[sc[e] & 1023] = sc[e] >> 10;
     }
 
     __syncthreads();
-    for (int i = e; i < n; i += NE) {
+    for (int i = e; i < n; i += NE_) {
         const int x = ids[i];
         if (slot[x] >= 0) {
             const int p = atomicAdd(&base[x], 1);
-            rows[p] = i / MK;
+            rows[p] = i / MK_;
             pos[i] = p;
         } else {
             pos[i] = -1;
@@ -714,20 +720,137 @@ __global__ void k_swiglu(float* g, const float* u, size_t n, float c) {
         g[i] = swiglu(g[i], u[i], c);
 }
 
-__global__ void k_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T) {
+template <int MK_ = MK> __global__ void k_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T) {
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)T * D)
         return;
 
     const int t = (int)(i / D), d = (int)(i % D);
     float s = 0;
-    for (int k = 0; k < MK; k++) {
-        const int p = pos[t * MK + k];
+    for (int k = 0; k < MK_; k++) {
+        const int p = pos[t * MK_ + k];
         if (p >= 0)
-            s += wts[t * MK + k] * yd[(size_t)p * D + d];
+            s += wts[t * MK_ + k] * yd[(size_t)p * D + d];
     }
 
     yg[i] = s;
+}
+
+// ---- DSpark
+
+constexpr int SBS = DSF_SBS, SMR = DSF_SMR;   // a draft block's rows, the Markov head's rank
+
+__global__ void k_hc_mean(const float* R, float* out, int ldo) {
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    const float* r = R + (size_t)t * NB * D;
+    out[(size_t)t * ldo + i] = 0.25f * (r[i] + r[D + i] + r[2 * D + i] + r[3 * D + i]);
+}
+
+// row t of a drafting segment's block (rows s0 .. s0 + SBS - 1 at positions s + 1 .. s + SBS), head blockIdx.y: over the
+// segment's window of target latents (positions max(0, s - 127) .. s of the slot's ring) and the block's own rows kb
+__global__ void k_spark_attn(const float* q, const void* ring, size_t sstride, int kvt, const float* kb, const float* sink, float* out,
+                             int T, const Meta* m) {
+    __shared__ float qs[AD], sc[WIN + SBS];
+    const int t = blockIdx.x, h = blockIdx.y, t0 = m->s0[m->tseg[t]], s = m->pos[t0] - 1;
+    const int w0 = max(0, s - WIN + 1), nw = s - w0 + 1, nk = nw + SBS;
+    const size_t rb = (size_t)m->slot[t] * sstride;
+    for (int d = threadIdx.x; d < AD; d += blockDim.x)
+        qs[d] = q[(size_t)t * AH * AD + (size_t)h * AD + d];
+    __syncthreads();
+
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, nwp = blockDim.x >> 5;
+    for (int j = wp; j < nk; j += nwp) {
+        float a = 0;
+        if (j < nw) {
+            const size_t b = rb + (size_t)((w0 + j) % RING) * AD;
+            for (int d = lane; d < AD; d += 32)
+                a += qs[d] * ldk(ring, b + d, kvt);
+        } else {
+            const float* k = kb + (size_t)(t0 + j - nw) * AD;
+            for (int d = lane; d < AD; d += 32)
+                a += qs[d] * k[d];
+        }
+        a = warp_sum(a);
+        if (!lane)
+            sc[j] = a * rsqrtf((float)AD);
+    }
+    __syncthreads();
+
+    float mx = sink[h];
+    for (int j = 0; j < nk; j++)
+        mx = fmaxf(mx, sc[j]);
+    __syncthreads();
+    for (int j = threadIdx.x; j < nk; j += blockDim.x)
+        sc[j] = expf(sc[j] - mx);
+    __syncthreads();
+    float sum = expf(sink[h] - mx);
+    for (int j = 0; j < nk; j++)
+        sum += sc[j];
+
+    float* o = out + ((size_t)(h / 8) * T + t) * 8 * AD + (size_t)(h % 8) * AD;
+    for (int d = threadIdx.x; d < AD; d += blockDim.x) {
+        float a = 0;
+        for (int j = 0; j < nw; j++)
+            a += sc[j] * ldk(ring, rb + (size_t)((w0 + j) % RING) * AD + d, kvt);
+        for (int j = nw; j < nk; j++)
+            a += sc[j] * kb[(size_t)(t0 + j - nw) * AD + d];
+        o[d] = a / sum;
+    }
+}
+
+// the Markov head's input at step i of drafting segment g: its token ids[g][i]'s row of m1 (bf16, SMR wide)
+__global__ void k_spark_embed(const __nv_bfloat16* m1, const int* ids, int i, float* e) {
+    const int g = blockIdx.x, tk = ids[g * (SBS + 1) + i];
+    for (int d = threadIdx.x; d < SMR; d += blockDim.x)
+        e[(size_t)g * SMR + d] = __bfloat162float(m1[(size_t)tk * SMR + d]);
+}
+
+// the draft after it: the argmax of logits row g * SBS + i plus the Markov bias row g (the first on ties) into
+// ids[g][i + 1], and its confidence sigmoid(conf . [xc row | e row]) into cf[g][i]
+__global__ void k_spark_pick(const float* logits, const float* bias, const float* xc, const float* e, const float* conf, int i, int* ids,
+                             float* cf, int nv) {
+    __shared__ float bvs[32];
+    __shared__ int bis[32];
+    const int g = blockIdx.x, r = g * SBS + i;
+    const float *lr = logits + (size_t)r * nv, *br = bias + (size_t)g * nv;
+    float bv = -INFINITY;
+    int bi = 1 << 30;
+    for (int v = threadIdx.x; v < nv; v += blockDim.x) {
+        const float x = lr[v] + br[v];
+        if (x > bv) {
+            bv = x;
+            bi = v;
+        }
+    }
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    if (!lane) {
+        bvs[w] = bv;
+        bis[w] = bi;
+    }
+
+    float c = 0;
+    for (int d = threadIdx.x; d < D; d += blockDim.x)
+        c += conf[d] * xc[(size_t)r * D + d];
+    for (int d = threadIdx.x; d < SMR; d += blockDim.x)
+        c += conf[D + d] * e[(size_t)g * SMR + d];
+    c = block_sum(c);   // (its barriers also publish bvs)
+    if (!threadIdx.x) {
+        for (int k = 1; k < nw; k++)
+            if (bvs[k] > bvs[0] || (bvs[k] == bvs[0] && bis[k] < bis[0])) {
+                bvs[0] = bvs[k];
+                bis[0] = bis[k];
+            }
+        ids[g * (SBS + 1) + i + 1] = bis[0];
+        cf[g * SBS + i] = sigm(c);
+    }
 }
 
 // ---- Engram
@@ -944,8 +1067,14 @@ void dsf_group_cat(const float* x, float* out, int T, int n, cudaStream_t st) {
 
 void dsf_route(const float* lg, const float* b, const float* bv, float scale, int T, int* ids, float* wts, const int* slot, int* ng,
                int* gslot, int* off, int* rows, int* pos, int* nmiss, const Meta* m, cudaStream_t st) {
-    cu_launch(k_topk, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, bv, scale, T, ids, wts, m);
-    cu_launch(k_moe_plan, 1, NE, 0, st, ids, slot, T * MK, ng, gslot, off, rows, pos, nmiss);
+    cu_launch(k_topk<>, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, bv, scale, T, ids, wts, m);
+    cu_launch(k_moe_plan<>, 1, NE, 0, st, ids, slot, T * MK, ng, gslot, off, rows, pos, nmiss);
+}
+
+void dsf_spark_route(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off,
+                     int* rows, int* pos, int* nmiss, const Meta* m, cudaStream_t st) {
+    cu_launch(k_topk<SNE, SMK>, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, nullptr, scale, T, ids, wts, m);
+    cu_launch(k_moe_plan<SNE, SMK>, 1, SNE, 0, st, ids, slot, T * SMK, ng, gslot, off, rows, pos, nmiss);
 }
 
 void dsf_swiglu_rows(const float* gu, float* h, int rows, float c, cudaStream_t st) {
@@ -957,7 +1086,29 @@ void dsf_swiglu(float* g, const float* u, size_t n, float c, cudaStream_t st) {
 }
 
 void dsf_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st) {
-    cu_launch(k_moe_gather, blocks((size_t)T * D, 256), 256, 0, st, yd, pos, wts, yg, T);
+    cu_launch(k_moe_gather<>, blocks((size_t)T * D, 256), 256, 0, st, yd, pos, wts, yg, T);
+}
+
+void dsf_spark_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st) {
+    cu_launch(k_moe_gather<SMK>, blocks((size_t)T * D, 256), 256, 0, st, yd, pos, wts, yg, T);
+}
+
+void dsf_hc_mean(const float* R, float* out, int ldo, int T, cudaStream_t st) {
+    cu_launch(k_hc_mean, dim3(D / 256, T), 256, 0, st, R, out, ldo);
+}
+
+void dsf_spark_attn(const float* q, const void* ring, size_t sstride, int kvt, const float* kb, const float* sink, float* out, int T,
+                    const Meta* m, cudaStream_t st) {
+    cu_launch(k_spark_attn, dim3(T, AH), 128, 0, st, q, ring, sstride, kvt, kb, sink, out, T, m);
+}
+
+void dsf_spark_embed(const void* m1, const int* ids, int i, float* e, int n, cudaStream_t st) {
+    cu_launch(k_spark_embed, n, SMR, 0, st, (const __nv_bfloat16*)m1, ids, i, e);
+}
+
+void dsf_spark_pick(const float* logits, const float* bias, const float* xc, const float* e, const float* conf, int i, int* ids, float* cf,
+                    int nv, int n, cudaStream_t st) {
+    cu_launch(k_spark_pick, n, 512, 0, st, logits, bias, xc, e, conf, i, ids, cf, nv);
 }
 
 void dsf_engram(float* R, const float* kv, const float* g, float eps, int T, const Meta* m, cudaStream_t st) {

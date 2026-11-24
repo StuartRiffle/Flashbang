@@ -125,16 +125,22 @@ struct Config {
             "the .flashbang.zip model package (one of model/models.h; a file name alone is looked for in FLASHBANG_MODEL_PATH, "
             "else .cache/flashbang/models in the home folder); a loose manifest.txt also works");
         add("mtp", "1", "restart", "Model and server", "bool", "",
-            "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth), verified in the next step");
+            "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth) or DeepSeek's DSpark drafter (a block "
+            "of up to 5 a step), verified in the next step");
         add("mtp_streams", "0", "drain", "Model and server", "int", "",
             "drafts only while at most this many streams run (MTP pays at light load; under load the GPUs are better used without), and "
-            "that many slots keep a second state buffer (0: auto; 8, a dense model 6 or 64 from a startup GEMV benchmark)");
+            "that many slots keep a second state buffer (DSF: every slot may draft; 0: auto; 8, a dense model 6 or 64 from a startup "
+            "GEMV benchmark)");
         add("mtp_depth", "1", "restart", "Model and server", "int", "",
             "MTP drafts a step at most (QFN with a draft vocabulary, up to 4): the MTP layer runs again on its own output for each "
             "further draft, which runs while the draft head is at least mtp_min_p sure of it; a drafting slot keeps a state buffer "
             "more per draft, the last GPU the draft vocabulary's embeddings (545 MiB)");
         add("mtp_min_p", "0.5", "restart", "Model and server", "str", "",
-            "the draft head's probability a chained MTP draft needs to run (mtp_depth above 1)");
+            "the draft head's probability a chained MTP draft needs to run (mtp_depth above 1); DSF: the chance, by DSpark's "
+            "confidence head, that a draft and every one before it stand, for it to run");
+        add("mtp_expert_mib", "1024", "restart", "Model and server", "int", "",
+            "DSF: VRAM on the last GPU for the DSpark drafter's hottest experts (the rest compute on the CPU from a DRAM copy of all "
+            "of them, 7.2 GiB; -1: every one on the GPU)");
         add("mtp_q8", "0", "restart", "Model and server", "bool", "",
             "QFN: the MTP layer's bf16 matrices as Q8_0 copies (half their bytes; the drafts may change, the output does not: "
             "every draft is verified)");

@@ -90,7 +90,10 @@ python tool\load.py --n 16                                        the same throu
   layer; same output hash; 4090 + 3090, 5950X, `--mode bench --streams 1 --gen 16 --promote 0 --preload wait`).
   Prefill is bound by the CPU experts: a 256-token step routes to nearly every expert of every layer, so each step
   streams most of the CPU-side experts from DRAM. The stats line's `prefill_s` is a 250 ms sample; time long
-  prompts with bench's first-token time.
+  prompts with bench's first-token time. One stream's token waits on a CPU leg in every layer (2-3 misses each):
+  each miss splits over up to 16 workers in panel ranges (as QFN's 10), not the 4 equal chunks its widths allow,
+  and Q2 decoded one stream at 12.0 tok/s instead of 8.2 (4090 + 3090, 5950X, chat completions of 3 x 300 tokens,
+  greedy, `--mtp 0 --preload wait`; the same goldens bit for bit); `trace.py layers --decode` shows the wait.
 - **Expert policy**: `cpu` (default) is best for decode. `upload` moves long prefills to the GPU at the cost of
   transfers and changing residency; `hybrid` uploads only for steps with long prompt segments;
   `expert_host_copies` avoids eviction copies at a RAM cost. Measure decode and prefill separately when changing it.
@@ -113,6 +116,14 @@ python tool\load.py --n 16                                        the same throu
   about 2 ms a step (the experts it routes to), so 123.5 tok/s fell to 117-119 (`mtp_min_p` 0.5 to 0.85).
   `mtp_q8` / `mtp_head_q4` cut the MTP pass about a fifth (0.72 -> 0.57 ms on a 3090, one row) without changing the
   output; the Q4_0 head may draft slightly worse.
+- **DSpark** (DSF): `tool/dspark_ref.py` over a dump of six greedy chats (Q2 target, the package's MXFP4 drafter):
+  the first draft stands 71% of the time, a whole block keeps 2.1 of 5, and the confidence head is calibrated (its
+  chances 0.77 / 0.55 / 0.38 / 0.26 / 0.18 against 0.71 / 0.53 / 0.39 / 0.28 / 0.20 measured). What a block buys
+  depends on what its rows cost (RUNTIME.md 5: the verify length follows a fit of step time on rows). On a 4090 +
+  3090 with Q2's experts beyond the RAM (misses read NVMe) a verified row cost about a third of a step and the draft
+  pass (three blocks with their CPU legs, 1 GiB of their experts on the GPU) about a tenth: before the finer CPU
+  legs above, one stream went from 8.2 to 9.6 tok/s with drafts; after them 12.0 without and 11.7 with
+  (`--preload wait`, 3 x 300 tokens).
 - **Prefill**: a chunk touches nearly every expert of a layer, so single-stream prefill is bound by the CPU experts
   under the cpu policy. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to hurt.
 - **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own

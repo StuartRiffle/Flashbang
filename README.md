@@ -19,7 +19,8 @@ This is research code: simple, measured, and changing.
 ## Features
 
 - **Engine**: pipeline stages by layer range over 1-4 GPUs, several steps in flight, continuous batching of decode
-  tokens and prompt chunks, CUDA graphs, MTP speculative decoding, NUMA-aware CPU expert workers (SSE4.2 through
+  tokens and prompt chunks, CUDA graphs, speculative decoding (QFN's MTP layer, DeepSeek's DSpark block drafter with
+  verify lengths that follow the measured cost of a row), NUMA-aware CPU expert workers (SSE4.2 through
   AVX-512 VNNI), optional demand upload of experts.
 - **Memory**: paged KV cache with timeslicing under load (streams park in host memory at page boundaries), whole-
   state prefix snapshots in DRAM and on disk that share their KV pages (free pages keep theirs in VRAM, so a tool
@@ -45,8 +46,8 @@ Three quants of each model, which the app's Model page (or its status window) do
 | DeepSeek V4.1 Flash 1017 (`dsf`) | ISTA-DASLab GSQ-RCO IQ2_XXS, 258 GB | Unsloth UD-IQ3_S, 433 GB | Unsloth UD-Q4_K_XL, 468 GB |
 
 DeepSeek's packages hold the backbone, an Engram table (Q2: ISTA-DASLab's IQ4_NL; Q3 and Q4: Unsloth's Q6_K, the
-UD-IQ3_S one, as the engine does not read UD-Q4_K_XL's own), the vision encoder, Unsloth's DSpark drafter (packaged,
-not run yet), and DeepSeek's own tokenizer and chat template (DSML tool calls).
+UD-IQ3_S one, as the engine does not read UD-Q4_K_XL's own), the vision encoder, Unsloth's DSpark drafter (MXFP4
+experts, as DeepSeek's), and DeepSeek's own tokenizer and chat template (DSML tool calls).
 
 They are on the Hub at [StuartRiffle/Qwen3.8-Flash-Next-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang),
 [StuartRiffle/Qwen3.8-27B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang),

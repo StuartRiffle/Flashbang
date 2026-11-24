@@ -197,6 +197,7 @@ struct Seq {
     bool fresh = true;                  // the slot's state is reset by the next step
     int draft = -1;                     // the MTP draft for the token after next (-1: none)
     vector<int> more;                   // further drafts after it, from the MTP chain (mtp_depth > 1)
+    vector<float> stand;                // DSpark: the chance draft, more[0] .. each stand with every one before it
     int sbuf = 0;                       // the current recurrent-state buffer (of a drafting slot)
     vector<int> pages;                  // its KV pages, in order (rt/ops.h: KP tokens each)
     bool admitted = false;              // it has had a slot (the front end knows it)
@@ -350,6 +351,7 @@ struct Seg {
     int mdraft = -1;       // the MTP's draft for the next step (-1: none)
     vector<int> outs;      // with drafts: the samples of the kept rows
     vector<int> mmore;     // the MTP chain's further drafts for the next step
+    vector<float> mstand;  // DSpark: its drafts' chances (as Seq::stand)
     int mchain = 0;        // its chain levels whose positions its pages hold
 };
 

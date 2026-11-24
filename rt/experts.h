@@ -390,9 +390,9 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         return all;
     }
 
-    void init(fbr::Model& m) {
+    void init(fbr::Model& m, const string& prefix = "") {   // prefix: of the tensor names (DSpark's "mtp.")
         for (int l = 0; l < NL; l++) {
-            const string b = "blk." + to_string(l) + ".";
+            const string b = prefix + "blk." + to_string(l) + ".";
             const fbr::Tensor& g = m.get(b + "ffn_gate_exps.weight");
             const fbr::Tensor& u = m.get(b + "ffn_up_exps.weight");
             const fbr::Tensor& d = m.get(b + "ffn_down_exps.weight");

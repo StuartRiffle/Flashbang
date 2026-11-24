@@ -6,6 +6,22 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- **DSpark** speculative decoding for DeepSeek V4.1 Flash (the drafter in its packages): blocks of up to 5 drafts,
+  each step verifying the drafts whose chance to stand (the drafter's confidence head) pays for the measured cost of
+  a row, and the draft pass only while it pays; the drafter's experts in a cache of their own (`mtp_expert_mib` of
+  them on the last GPU, the rest on the CPU).
+- `tool/dspark_ref.py`: a numpy reference of the drafter that measures its acceptance offline over the engine's
+  target rows (`FB_DSPARK_DUMP`).
+
+### Changed
+
+- DeepSeek V4.1 Flash: a stream's few CPU-side experts each split over up to 16 workers, as QFN's: one stream of Q2
+  decodes at 12.0 tok/s instead of 8.2 on a 4090 + 3090.
+- DeepSeek V4.1 Flash snapshots keep the compressor state of a few groups (and DSpark's window): older ones are
+  ignored.
+
 ## [0.1.0] - 2026-11-24
 
 The first release.

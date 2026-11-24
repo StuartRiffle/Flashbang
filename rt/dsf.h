@@ -12,8 +12,9 @@
 //   (sources 2, 8, 14, 20, 24, 28, 32, 36; the others reuse their source's picks; 24-36 only inside the 2048 blocks of
 //   8 layer 20 keeps); output through 8 grouped low-rank projections
 //   MoE: 6 of 384 experts by sqrt(softplus) scores with a bias, plus a shared expert; SwiGLU clamped at 10
-// The state of a slot: the window rings and the compressor's half-group tails (positional: a rejected token's rows are
-// overwritten when it runs again); a KV page holds each source's latents and index keys of its 128 positions.
+// The state of a slot: the window rings and the compressor's half-group tails, a few groups' (positional: a rejected
+// token's rows are overwritten when it runs again); a KV page holds each source's latents and index keys of its 128
+// positions.
 #include "qfn.h"
 #include "dsf_ops.h"
 #include "../model/deepseek-v4.1-flash.h"
@@ -28,6 +29,12 @@ using qfn::Seq;
 using qfn::Wt;
 
 using XCache = ExpertCacheT<NL, NE, FF, D>;
+
+// DSpark, the package's drafter (mtp.*): SNB blocks shaped as the model's layers (window attention only, 3 of 128
+// experts), a block of SBS drafts a pass; its experts in a cache of their own
+constexpr int SNB = 3, SBS = DSF_SBS, SNE = DSF_SNE, SMK = DSF_SMK, SMR = DSF_SMR;
+constexpr int SNOISE = 128799;   // the token of a block's rows after its first (DeepSeek's dspark_noise_token_id)
+using DCache = ExpertCacheT<SNB, SNE, FF, D>;
 
 constexpr int TMAX = MT, LMAX = MS;   // tokens, logit rows a step
 constexpr int RING = DSF_RING;        // window ring rows a slot and layer
@@ -113,12 +120,32 @@ struct Model {
     float* ctail = nullptr;   // [slot][ratio-2 source][kv AD | score AD]
     void* kvp = nullptr;      // per source: [page][KP / ratio][AD] then [KP / ratio][ID], format kvt
     int kvt = KV_F16;
-    int sfmt = 2, n2 = 0, nbuf = 2;   // (QFN's: no recurrent state, no drafts)
+    int sfmt = 2, n2 = 0, nbuf = 2;   // (QFN's: no recurrent state)
     size_t sR = 0, sT = 0;            // per slot: ring elements, tail floats
     vector<int> srcs;                 // the stage's KV source layers
     vector<size_t> soff;              // and their regions' offsets in kvp (elements)
-    bool has_mtp = false;
+    bool has_mtp = false;             // the last stage runs the DSpark drafter (the package's mtp part)
     vector<int> dvoc;
+
+    // ---- DSpark (the last stage): its input, the inputs of the target layers tl (the mean of their copies)
+    int tl[3] = { -1, -1, -1 };
+    float* sh = nullptr;   // [T][3][D]
+    struct Spark {
+        Wt fc, enc_norm;          // main_x = RMSNorm(fc . target rows)
+        Wt out_norm;              // before the model's lm head
+        Wt m1, m2, conf;          // the Markov head (token rows, bias head), the confidence head
+        Layer B[SNB];
+    } sp;
+    DCache* dxc = nullptr;        // its experts
+    void* sring = nullptr;        // each block's window latents of main_x: [slot][block][RING][AD], format kvt (as ring)
+    size_t sS = 0;                // per slot (elements)
+    Meta *smd = nullptr, *hsm = nullptr;   // the draft rows: SBS a drafting segment (device, pinned)
+    float *sbias = nullptr, *smk = nullptr;   // the Markov head's bias rows and inputs, a drafting segment each
+    float *sconf = nullptr, *hsconf = nullptr;   // [segment][SBS] confidences
+    int *sdid = nullptr, *hsdid = nullptr;       // [segment][SBS + 1]: the token after the block's position, the drafts
+    float* hnoise = nullptr;                     // the noise token's embedding
+    int *hsids = nullptr, *hspos = nullptr;      // the blocks' CPU experts: routing staging [SNB][A2]
+    float* hswts = nullptr;
 
     // ---- pinned host staging
     float* hR;    // the residual: the embedding, or the previous stage's
@@ -232,7 +259,8 @@ struct Model {
                 o += (size_t)npage * (KP / ratio[l]) * (AD + ID);
                 nt += ratio[l] == 2;
             }
-        sT = (size_t)nt * 2 * AD;
+        sT = (size_t)nt * 2 * AD * DSF_TG;
+        sS = has_mtp && l1 == NL ? (size_t)SNB * RING * AD : 0;
     }
 
     size_t page_elems() const {   // the stage's KV elements a page
@@ -251,6 +279,8 @@ struct Model {
         for (int s : srcs)
             np += (size_t)npage * (KP / ratio[s]) * (AD + ID);
         kvp = dv((np * kb + 3) / 4 + 1, "KV cache: compressed latents and index keys");
+        if (sS)
+            sring = dv((nslot * sS * kb + 3) / 4, "DSpark: window latents");
     }
 
     void share_state(const Model& w0) {
@@ -261,6 +291,7 @@ struct Model {
         ring = w0.ring;
         ctail = w0.ctail;
         kvp = w0.kvp;
+        sring = w0.sring;
     }
 
     size_t state_bytes() {
@@ -316,6 +347,14 @@ struct Model {
             cval = dv(LMAX * CCAP, "Sampling candidates");
             cidx = (int*)dv(LMAX * CCAP, "Sampling candidates");
             ccnt = (int*)dv(LMAX, "Sampling candidates");
+            if (has_mtp) {
+                sh = dv(T2 * 3 * D, "DSpark: target rows");
+                smd = (Meta*)dv(sizeof(Meta) / 4, "DSpark: draft rows");
+                sbias = dv(LMAX / SBS * (size_t)NV, "DSpark: Markov head");
+                smk = dv(LMAX / SBS * SMR, "DSpark: Markov head");
+                sconf = dv(LMAX, "DSpark: drafts");
+                sdid = (int*)dv(LMAX / SBS * (SBS + 1), "DSpark: drafts");
+            }
             if (chist) {
                 int d0 = 0;
                 CK(cudaGetDevice(&d0));
@@ -356,7 +395,7 @@ struct Model {
 
     static size_t pinned_bytes(bool last) {
         const size_t T2 = TMAX + 2;
-        const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 1) : 0;
+        const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 1) + LMAX + LMAX / SBS * (SBS + 1) + D + 3 * A2 * SNB + sizeof(Meta) / 4 : 0;
         return (T2 * (DR + NB + D * 2 + NG * NGH * ED + 3 * TOPK * NL) + head) * 4 + sizeof(Meta) + (4u << 20);
     }
 
@@ -426,6 +465,39 @@ struct Model {
             out_norm = w("output_norm.weight");
             out = w("output.weight");
         }
+        if (has_mtp && l1 == NL) {   // DSpark: its blocks as layers without compressor, indexer or Engram
+            sp.fc = w("mtp.fc.weight");
+            sp.enc_norm = w("mtp.enc.output_norm.weight");
+            sp.out_norm = w("mtp.output_norm.weight");
+            sp.m1 = w("mtp.markov_w1.weight");
+            sp.m2 = w("mtp.markov_w2.weight");
+            sp.conf = w("mtp.conf_proj.weight");
+            for (int b = 0; b < SNB; b++) {
+                const string p = "mtp.blk." + to_string(b) + ".";
+                Layer& lw = sp.B[b];
+                lw.attn_norm = w(p + "attn_norm.weight");
+                lw.ffn_norm = w(p + "ffn_norm.weight");
+                lw.hc_fn[0] = w(p + "hc_attn_fn.weight");
+                lw.hc_base[0] = w(p + "hc_attn_base.weight");
+                lw.hc_scale[0] = w(p + "hc_attn_scale.weight");
+                lw.hc_fn[1] = w(p + "hc_ffn_fn.weight");
+                lw.hc_base[1] = w(p + "hc_ffn_base.weight");
+                lw.hc_scale[1] = w(p + "hc_ffn_scale.weight");
+                lw.q_a = w(p + "attn_q_a.weight");
+                lw.q_norm = w(p + "attn_q_a_norm.weight");
+                lw.q_b = w(p + "attn_q_b.weight");
+                lw.kv = w(p + "attn_kv.weight");
+                lw.kv_norm = w(p + "attn_kv_a_norm.weight");
+                lw.o_a = w(p + "attn_output_a.weight");
+                lw.o_b = w(p + "attn_output_b.weight");
+                lw.sinks = w(p + "attn_sinks.weight");
+                lw.router = w(p + "ffn_gate_inp.weight");
+                lw.bias = w(p + "exp_probs_b.bias");
+                lw.sh_gate = w(p + "ffn_gate_shexp.weight");
+                lw.sh_up = w(p + "ffn_up_shexp.weight");
+                lw.sh_down = w(p + "ffn_down_shexp.weight");
+            }
+        }
 
         buffers(space_dv(vram));
         if (share)
@@ -440,6 +512,11 @@ struct Model {
             CK(cudaGetDevice(&d0));
             CK(cudaSetDevice(g->device));
             CK(cudaMemcpy(rf, f, sizeof f, cudaMemcpyHostToDevice));
+            if (sh) {
+                const auto& t = m.hp.at("dflash.target_layers");
+                for (int k = 0; k < 3 && k < (int)t.size(); k++)
+                    tl[k] = std::stoi(t[k]);
+            }
             CK(cudaSetDevice(d0));
         }
 
@@ -466,6 +543,17 @@ struct Model {
             hcval = hp(LMAX * CCAP, "staging: sampling candidates");
             hcidx = (int*)hp(LMAX * CCAP, "staging: sampling candidates");
             hccnt = (int*)hp(LMAX, "staging: sampling candidates");
+        }
+        if (sh) {
+            hsm = (Meta*)hp(sizeof(Meta) / 4, "staging: DSpark");
+            hsconf = hp(LMAX, "staging: DSpark");
+            hsdid = (int*)hp(LMAX / SBS * (SBS + 1), "staging: DSpark");
+            hnoise = hp(D, "staging: DSpark");
+            hswts = hp(A2 * SNB, "staging: DSpark");
+            hsids = (int*)hp(A2 * SNB, "staging: DSpark");
+            hspos = (int*)hp(A2 * SNB, "staging: DSpark");
+            const Tensor& te = m.get("token_embd.weight");
+            deq(te.type, te.row(SNOISE), D, hnoise);
         }
         hwts = hp(A2 * NL, "staging: hwts");
         hids = (int*)hp(A2 * NL, "staging: hids");
@@ -539,7 +627,7 @@ struct Model {
         size_t i = 0;
         for (int k : srcs) {
             if (k == s)
-                return ctail + i * 2 * AD;
+                return ctail + i * 2 * AD * DSF_TG;
             i += ratio[k] == 2;
         }
         return nullptr;
@@ -548,6 +636,9 @@ struct Model {
     // layer l's attention between its hyper-connection read and write
     void mixer(int l, int T, cudaStream_t st) {
         Layer& lw = L[l];
+        for (int k = 0; k < 3; k++)
+            if (sh && l == tl[k])   // DSpark's input: this layer's input, the mean of its copies (graphs: kernels only)
+                dsf_hc_mean(R, sh + (size_t)k * D, 3 * D, T, st);
         gemm(lw.hc_fn[0], R, raw, T, st);
         dsf_hc_mix(raw, R, (const float*)lw.hc_scale[0].p, (const float*)lw.hc_base[0].p, eps, heps, iters, mixa, T, st);
         dsf_hc_pre(R, P, NB, (const float*)lw.attn_norm.p, x, eps, T, st);
@@ -662,6 +753,148 @@ struct Model {
                 fwrite(h.data(), 4, h.size(), f);
                 fclose(f);
             }
+        }
+    }
+
+    // ---- DSpark (RUNTIME.md 2.3): its window latents of the step's rows, every one (a rejected row's are overwritten
+    // before any block reads them); then the blocks of drafts over spark rows (smd), each block as a layer
+    void* spark_ring(int b) const { return (uint8_t*)sring + (size_t)b * RING * AD * kv_bytes(kvt); }
+
+    void spark_seed(int T, cudaStream_t st) {
+        gemm(sp.fc, sh, x, T, st);
+        op_rms(x, D, x, D, (const float*)sp.enc_norm.p, 1, T, D, eps, st);
+        for (int b = 0; b < SNB; b++) {
+            const Layer& lw = sp.B[b];
+            gemm(lw.kv, x, kvw, T, st);
+            op_rms(kvw, AD, kvw, AD, (const float*)lw.kv_norm.p, 1, T, AD, eps, st);
+            dsf_rope(kvw, T, 1, AD, AD, rf, md, 0, false, false, st);
+            dsf_ring_put(kvw, spark_ring(b), sS, kvt, T, md, st);
+        }
+    }
+
+    // block b's attention between its hyper-connection read and write: over its window of target latents and the
+    // block's own rows
+    void spark_mixer(int b, int n, cudaStream_t st) {
+        Layer& lw = sp.B[b];
+        gemm(lw.hc_fn[0], R, raw, n, st);
+        dsf_hc_mix(raw, R, (const float*)lw.hc_scale[0].p, (const float*)lw.hc_base[0].p, eps, heps, iters, mixa, n, st);
+        dsf_hc_pre(R, P, NB, (const float*)lw.attn_norm.p, x, eps, n, st);
+        gemm(lw.q_a, x, qr, n, st);
+        op_rms(qr, QR, qr, QR, (const float*)lw.q_norm.p, 1, n, QR, eps, st);
+        gemm(lw.q_b, qr, q, n, st);
+        dsf_rope(q, n, AH, AD, (size_t)AH * AD, rf, smd, 0, false, false, st);
+        gemm(lw.kv, x, kvw, n, st);
+        op_rms(kvw, AD, kvw, AD, (const float*)lw.kv_norm.p, 1, n, AD, eps, st);
+        dsf_rope(kvw, n, 1, AD, AD, rf, smd, 0, false, false, st);
+        dsf_spark_attn(q, spark_ring(b), sS, kvt, kvw, (const float*)lw.sinks.p, o, n, smd, st);
+        dsf_rope(o, n, AH, AD, 0, rf, smd, 0, true, true, st);
+        for (int gi = 0; gi < OG; gi++) {
+            Wt wg = lw.o_a;
+            wg.p += (size_t)gi * OR * wg.ld;
+            wg.N = OR;
+            gemm(wg, o + (size_t)gi * n * OG * AD, oa + (size_t)gi * n * OR, n, st);
+        }
+        dsf_group_cat(oa, oa2, n, OR, st);
+        gemm(lw.o_b, oa2, y, n, st);
+        dsf_hc_post(R, y, mixa, nullptr, n, st);
+    }
+
+    void spark_route(int b, int n, cudaStream_t st) {
+        Layer& lw = sp.B[b];
+        gemm(lw.hc_fn[1], R, raw, n, st);
+        dsf_hc_mix(raw, R, (const float*)lw.hc_scale[1].p, (const float*)lw.hc_base[1].p, eps, heps, iters, mixf, n, st);
+        dsf_hc_pre(R, mixa, MIX, (const float*)lw.ffn_norm.p, xf, eps, n, st);
+        gemm(lw.router, xf, lg, n, st);
+        dsf_spark_route(lg, (const float*)lw.bias.p, rscale, n, ids, wts, dxc->L[b].dslot, ng, gslot, goff, rows, pos, nmiss, smd, st);
+        gemm(lw.sh_gate, xf, hg, n, st);
+        gemm(lw.sh_up, xf, hu, n, st, &lw.sh_gate);
+        dsf_swiglu(hg, hu, (size_t)n * FF, clamp, st);
+        gemm(lw.sh_down, hg, ys, n, st);
+    }
+
+    void spark_moe(int b, int n, cudaStream_t st) {
+        const DCache::Layer& xl = dxc->L[b];
+        const int A = n * SMK, gmax = std::min({ A, (int)xl.ex.size(), SNE });
+        cu_quant(xl.tg, xf, n, D, act);
+        cu_gemv_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
+        dsf_swiglu_rows(gu, hh, A, clamp, st);
+        cu_quant(xl.td, hh, A, FF, act);
+        cu_gemv_grouped(xl.td, xl.slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
+        dsf_spark_gather(yd, pos, wts, yg, n, st);
+    }
+
+    void spark_combine(int b, int n, cudaStream_t st) { dsf_combine(R, P, mixf, !dxc->L[b].ex.empty() ? yg : nullptr, hyr, nmiss, ys, n, st); }
+
+    // the blocks' collapse (xc, in y) through the drafter's norm and the model's lm head, then the Markov head's chain
+    // over the n / SBS drafting segments: their drafts and confidences in sdid, sconf
+    void spark_head(int n, cudaStream_t st) {
+        const int nd = n / SBS;
+        dsf_hc_pre(R, P, NB, nullptr, y, eps, n, st);
+        op_rms(y, D, xh, D, (const float*)sp.out_norm.p, 1, n, D, eps, st);
+        gemm(out, xh, logits, n, st);
+        for (int i = 0; i < SBS; i++) {
+            dsf_spark_embed(sp.m1.p, sdid, i, smk, nd, st);
+            gemm(sp.m2, smk, sbias, nd, st);
+            dsf_spark_pick(logits, sbias, y, smk, (const float*)sp.conf.p, i, sdid, sconf, NV, nd, st);
+        }
+    }
+
+    // the draft rows of the segments ds (each sampled; on the CPU, after sampling): a block after the segment's last
+    // kept token s, positions s + 1 .. s + SBS, the first that token's sample and the rest noise, into hsm, hR / hP and
+    // hsdid; returns the rows
+    int spark_plan(vector<Seg>& sg, const vector<int>& ds) {
+        const Tensor& te = tc.model.get("token_embd.weight");
+        Meta& M = *hsm;
+        meta_init(M);
+        int t = 0;
+        for (int g = 0; g < (int)ds.size(); g++) {
+            const Seg& sq = sg[ds[g]];
+            const int kept = sq.draft >= 0 ? sq.acc : (int)sq.tok.size();
+            const int s = sq.p0 + kept - 1, next = sq.draft >= 0 ? sq.outs.back() : sq.out;
+            M.s0[g] = t;
+            M.sn[g] = SBS;
+            M.sslot[g] = sq.sq->slot;
+            hsdid[g * (SBS + 1)] = next;
+            for (int i = 0; i < SBS; i++, t++) {
+                M.pos[t] = M.rp[t][0] = s + 1 + i;
+                M.rp[t][1] = M.rp[t][2] = 0;
+                M.slot[t] = sq.sq->slot;
+                M.tseg[t] = g;
+                float* r = hR + (size_t)t * DR;
+                if (i)
+                    memcpy(r, hnoise, D * 4);
+                else
+                    deq(te.type, te.row(next), D, r);
+                for (int c = 1; c < NB; c++)
+                    memcpy(r + c * D, r, D * 4);
+                float* p = hP + (size_t)t * NB;
+                p[0] = 1;
+                p[1] = p[2] = p[3] = 0;
+            }
+        }
+
+        M.T = t;
+        M.nseg = (int)ds.size();
+        M.maxpos = t ? M.pos[t - 1] + 1 : 0;
+        return t;
+    }
+
+    // FB_DSPARK_DUMP=<file>: each step's DSpark rows appended (int32 position, token, slot, then 3 x 5120 f32), for
+    // tool/dspark_ref.py
+    void spark_dump(const char* path, const int* tok, int T) {
+        vector<float> h((size_t)T * 3 * D);
+        int d0 = 0;
+        CK(cudaGetDevice(&d0));
+        CK(cudaSetDevice(g->device));
+        CK(cudaMemcpy(h.data(), sh, h.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaSetDevice(d0));
+        if (FILE* f = fopen(path, "ab")) {
+            for (int t = 0; t < T; t++) {
+                const int32_t r[3] = { hm->pos[t], tok[t], hm->slot[t] };
+                fwrite(r, 4, 3, f);
+                fwrite(h.data() + (size_t)t * 3 * D, 4, 3 * D, f);
+            }
+            fclose(f);
         }
     }
 
@@ -857,33 +1090,36 @@ struct Model {
         atomic<int> columns[RC]{};
     };
 
-    const uint8_t* bundle(Moe& mo, int l, int ui) {
-        if (xc->full)
-            return xc->preloaded(l, mo.used[ui]);
+    // (c: the model's cache, or DSpark's: its blocks as layers)
+    template <class C> const uint8_t* bundle(C* c, Moe& mo, int l, int ui) {
+        if (c->full)
+            return c->preloaded(l, mo.used[ui]);
         return mo.w[ui]->data();
     }
 
-    void routing(Moe& mo, int l, int T, int workers) {
-        const int* rid = hids + l * A2;
-        const int* rpos = hpos + l * A2;
-        const float* rwts = hwts + l * A2;
-        mo.rows.resize(NE);
+    void routing(Moe& mo, int l, int T, int workers) { routing(xc, mo, l, TOPK, hids + l * A2, hpos + l * A2, hwts + l * A2, T, workers); }
+
+    // layer l's routing of T tokens, K experts each (rid, rpos, rwts: from the GPU): the misses' rows by expert
+    template <class C>
+    void routing(C* c, Moe& mo, int l, int K, const int* rid, const int* rpos, const float* rwts, int T, int workers) {
+        constexpr int E = C::NE;
+        mo.rows.resize(E);
         int hit = 0;
-        for (int i = 0; i < T * TOPK; i++) {
-            xc->cnt[l * NE + rid[i]].fetch_add(1, std::memory_order_relaxed);
+        for (int i = 0; i < T * K; i++) {
+            c->cnt[l * E + rid[i]].fetch_add(1, std::memory_order_relaxed);
             if (rpos[i] < 0)
-                mo.rows[rid[i]].push_back({ i / TOPK, rwts[i] });
+                mo.rows[rid[i]].push_back({ i / K, rwts[i] });
             else
                 hit++;
         }
 
-        xc->n_hit += hit;
-        xc->n_all += T * TOPK;
-        xc->recent(l, rid, T * TOPK, T);
-        const int nd = (int)xc->dram.size();
+        c->n_hit += hit;
+        c->n_all += T * K;
+        c->recent(l, rid, T * K, T);
+        const int nd = (int)c->dram.size();
         for (int d = 0; d < nd; d++) {
             mo.u0.push_back((int)mo.used.size());
-            for (int i = d; i < NE; i += nd)
+            for (int i = d; i < E; i += nd)
                 if (!mo.rows[i].empty())
                     mo.used.push_back(i);
         }
@@ -897,11 +1133,9 @@ struct Model {
             mo.ord.push_back(k);
         std::sort(mo.ord.begin(), mo.ord.end(), [&](int i, int j) { return mo.used[i] < mo.used[j]; });
 
-        // few misses: each expert's rows in chunks over several workers (the CPU GEMM writes whole panels of 64
-        // columns: FF / C and D / C multiples of 64)
-        for (int c : { 2, 4 })
-            if (n * c <= workers)
-                mo.C = c;
+        // few misses: each expert's rows in chunks over the workers, up to 16 (whole panels of 64 columns each, as the CPU
+        // GEMM writes them: span)
+        mo.C = std::clamp(workers / std::max(n, 1), 1, 16);
 
         mo.xe.resize(n);
         mo.h.resize(n);
@@ -923,12 +1157,21 @@ struct Model {
         }
     }
 
-    void expert_gu(int l, Moe& mo, int item) {
-        const XCache::Layer& xl = xc->L[l];
+    // the first column of chunk k of C over w columns (whole panels of 64), and the chunk of column x
+    static int span(int w, int C, int k) { return (int)((int64_t)(w / 64) * k / C) * 64; }
+    static int chunk_of(int w, int C, int x) {
+        int k = 0;
+        while (k + 1 < C && span(w, C, k + 1) <= x)
+            k++;
+        return k;
+    }
+
+    template <class C> void expert_gu(C* c, int l, Moe& mo, int item) {
+        const auto& xl = c->L[l];
         const int ui = item / mo.C;
-        const int n = FF / mo.C, r0 = item % mo.C * n;
+        const int r0 = span(FF, mo.C, item % mo.C), n = span(FF, mo.C, item % mo.C + 1) - r0;
         const int M = (int)mo.rows[mo.used[ui]].size();
-        const uint8_t* b = bundle(mo, l, ui);
+        const uint8_t* b = bundle(c, mo, l, ui);
         vector<float> gate((size_t)M * n), up((size_t)M * n);
         cpu_gemm(xl.tg, b + r0 * xl.ldg, xl.ldg, mo.xe[ui], M, D, gate.data(), n);
         cpu_gemm(xl.tg, b + (FF + r0) * xl.ldg, xl.ldg, mo.xe[ui], M, D, up.data(), n);
@@ -942,12 +1185,12 @@ struct Model {
         }
     }
 
-    void expert_down(int l, Moe& mo, int item) {
-        const XCache::Layer& xl = xc->L[l];
+    template <class C> void expert_down(C* c, int l, Moe& mo, int item) {
+        const auto& xl = c->L[l];
         const int ui = item / mo.C;
-        const int n = D / mo.C, r0 = item % mo.C * n;
+        const int r0 = span(D, mo.C, item % mo.C), n = span(D, mo.C, item % mo.C + 1) - r0;
         const int M = (int)mo.rows[mo.used[ui]].size();
-        const uint8_t* b = bundle(mo, l, ui);
+        const uint8_t* b = bundle(c, mo, l, ui);
         vector<float> o((size_t)M * n);
         cpu_gemm(xl.td, b + 2 * FF * xl.ldg + r0 * xl.ldd, xl.ldd, mo.h[ui], M, FF, o.data(), n);
         for (int i = 0; i < M; i++)
@@ -967,7 +1210,7 @@ struct Model {
     }
 
     void reduce_ready(Moe& mo, int T, int item) {
-        const int c0 = (item % mo.C) * (D / mo.C), c1 = c0 + D / mo.C;
+        const int c0 = span(D, mo.C, item % mo.C), c1 = span(D, mo.C, item % mo.C + 1);
         for (int c = c0 / (D / RC); c <= (c1 - 1) / (D / RC); c++)
             if (mo.columns[c].fetch_sub(1) == 1)
                 reduce(mo, T, c);
@@ -977,7 +1220,7 @@ struct Model {
     // compressor tails; a page's latents and index keys of each source
 
     template <class Stages> static size_t snap_state(Stages& st0, int slot, uint8_t* h, vector<kvs::Piece>* ps) {
-        const size_t kb = kv_bytes(st0[0]->kvt), lr = (size_t)RING * AD * kb, tb = 2 * AD * 4;
+        const size_t kb = kv_bytes(st0[0]->kvt), lr = (size_t)RING * AD * kb, tb = 2 * AD * 4 * DSF_TG;
         int nt = 0;   // ratio-2 sources before each stage
         size_t n = NL * lr;
         for (int l = 0; l < NL; l++)
@@ -988,9 +1231,15 @@ struct Model {
                 if (m->sT)
                     ps->push_back({ m->g->device, (uint8_t*)(m->ctail + slot * m->sT), m->sT * 4, h + NL * lr + nt * tb });
             }
-            nt += (int)(m->sT / (2 * AD));
+            nt += (int)(m->sT / (2 * AD * DSF_TG));
         }
 
+        for (auto* m : st0)   // DSpark's window latents
+            if (m->sring) {
+                if (ps)
+                    ps->push_back({ m->g->device, (uint8_t*)m->sring + slot * m->sS * kb, m->sS * kb, h + n });
+                n += m->sS * kb;
+            }
         return n;
     }
 
@@ -1023,10 +1272,12 @@ struct Pipe {
 
     Model& last() { return *stages.back(); }
 
-    // the CPU experts of layer l, as qfn::Pipe::cpu_experts
-    Job* cpu_experts(Step* s, Model* m, const shared_ptr<Model::Moe>& mo, int l, int T, Job* ready, function<void()> route) {
-        auto* xc = m->xc;
-        Job* sum = add_job(s, m->cpu, K_COMBINE, l);
+    // the CPU experts of layer l of cache xc (the model's, or DSpark's: its jobs tagged as layer tag), as
+    // qfn::Pipe::cpu_experts
+    template <class C>
+    Job* cpu_experts(Step* s, Model* m, C* xc, const shared_ptr<Model::Moe>& mo, int l, int T, Job* ready, function<void()> route, int tag) {
+        constexpr int NE = C::NE;
+        Job* sum = add_job(s, m->cpu, K_COMBINE, tag);
         sum->prep = [mo](Job& j) {
             mo->w.clear();
             j.items = mo->used.empty() || mo->C > 1 ? 0 : Model::RC;
@@ -1034,7 +1285,7 @@ struct Pipe {
 
         sum->cpu = [m, mo, T](Job&, int i) { m->reduce(*mo, T, i); };
         for (int d = 0; d < (int)xc->lane.size(); d++) {
-            Job* rd = add_job(s, xc->io, K_LOAD, l);
+            Job* rd = add_job(s, xc->io, K_LOAD, tag);
             rd->prep = [=](Job& j) {
                 std::call_once(mo->once, [&] {
                     route();
@@ -1043,7 +1294,7 @@ struct Pipe {
                         xc->n_miss += mo->used.size();
                         if (g_tel.xrow >= 0)
                             g_tel.emit({ t, t, s->id, (uint32_t)mo->used.size(), (uint16_t)g_tel.xrow, K_EXPERTS, (uint8_t)s->wave,
-                                         (int16_t)l, 0 });
+                                         (int16_t)tag, 0 });
                     }
 
                     if (mo->C == 1 || mo->used.empty())
@@ -1051,17 +1302,17 @@ struct Pipe {
 
                     mo->down.resize(mo->used.size());
                     for (int c = 0; c < Model::RC; c++) {
-                        const int first = c * (D / Model::RC) / (D / mo->C);
-                        const int lastc = ((c + 1) * (D / Model::RC) - 1) / (D / mo->C);
+                        const int first = Model::chunk_of(D, mo->C, c * (D / Model::RC));
+                        const int lastc = Model::chunk_of(D, mo->C, (c + 1) * (D / Model::RC) - 1);
                         mo->columns[c] = (int)mo->used.size() * (lastc - first + 1);
                     }
 
                     for (int dom = 0; dom < (int)xc->lane.size(); dom++) {
                         for (int ui = mo->u0[dom]; ui < mo->u0[dom + 1]; ui++) {
-                            Job* down = mo->down[ui] = add_job(s, xc->lane[dom], K_EXPERTS, l);
+                            Job* down = mo->down[ui] = add_job(s, xc->lane[dom], K_EXPERTS, tag);
                             down->items = down->wait = mo->C;
                             down->cpu = [=](Job&, int i) {
-                                m->expert_down(l, *mo, ui * mo->C + i);
+                                m->expert_down(xc, l, *mo, ui * mo->C + i);
                                 m->reduce_ready(*mo, T, i);
                             };
 
@@ -1096,13 +1347,13 @@ struct Pipe {
             };
 
             edge(ready, rd);
-            Job* gu = add_job(s, xc->lane[d], K_EXPERTS, l);
+            Job* gu = add_job(s, xc->lane[d], K_EXPERTS, tag);
             gu->prep = [mo, d](Job& j) { j.items = (mo->u0[d + 1] - mo->u0[d]) * mo->C; };
-            gu->cpu = [m, mo, l, d](Job&, int i) {
+            gu->cpu = [m, xc, mo, l, d](Job&, int i) {
                 const int item = mo->u0[d] * mo->C + i;
-                m->expert_gu(l, *mo, item);
+                m->expert_gu(xc, l, *mo, item);
                 if (mo->C == 1)
-                    m->expert_down(l, *mo, item);
+                    m->expert_down(xc, l, *mo, item);
                 else
                     release(mo->down[item / mo->C]);
             };
@@ -1111,7 +1362,7 @@ struct Pipe {
             edge(gu, sum);
         }
 
-        Job* done = add_job(s, m->cpu, K_COMBINE, l);
+        Job* done = add_job(s, m->cpu, K_COMBINE, tag);
         done->prep = [mo](Job& j) {
             j.items = 0;
             mo->buf.release();
@@ -1121,8 +1372,8 @@ struct Pipe {
         return sum;
     }
 
-    // One step of this wave, as qfn::Pipe::plan's (CPU expert policy, no drafts)
-    Step* plan(shared_ptr<vector<Seg>> segs, uint32_t id, bool = false, shared_ptr<Chain> after = {}, shared_ptr<Chain> sig = {}) {
+    // One step of this wave, as qfn::Pipe::plan's (CPU expert policy); with mtp, DSpark's drafts for its sampled segments
+    Step* plan(shared_ptr<vector<Seg>> segs, uint32_t id, bool mtp = false, shared_ptr<Chain> after = {}, shared_ptr<Chain> sig = {}) {
         heap::Scope scope(heap::Scheduler);
         auto* s = new Step;
         s->id = id;
@@ -1222,10 +1473,8 @@ struct Pipe {
             after->after(NL + 1, gate);
         }
 
-        if (sig) {   // no MTP pass, no Engram history: nothing waits on those
-            sig->signal(NL);
+        if (sig)   // no Engram history: nothing waits on it (NL: DSpark's window latents, below)
             sig->signal(NL + 2);
-        }
 
         auto copy = [&](Model& m, Copy what, int l, int dir, void* dst, const void* src, size_t n) {
             Job* j = add_job(s, m.g, K_COPY, l, dir);
@@ -1397,7 +1646,7 @@ struct Pipe {
                 int nw = 0;
                 for (CpuLane* c : m->xc->lane)
                     nw += c->workers;
-                cpu_sum = cpu_experts(s, m, mo, l, T, to_cpu, [=] { m->routing(*mo, l, T, nw); });
+                cpu_sum = cpu_experts(s, m, m->xc, mo, l, T, to_cpu, [=] { m->routing(*mo, l, T, nw); }, l);
             }
 
             Job* gx = nullptr;
@@ -1413,8 +1662,25 @@ struct Pipe {
             prev = cb;
         }
 
-        // the head, its logits (or each row's candidates) to the CPU, then sampling
+        // DSpark's window latents of the step's rows, after the previous prompt chunk's (a later chunk's blocks read both)
         Model* h = &last();
+        if (h->sring && !skip) {
+            Job* sj = gpu(*h, K_MTP, -1, [h, T](cudaStream_t q) { h->run(NL * 8 + 7, T, q, [=](cudaStream_t sq) { h->spark_seed(T, sq); }); });
+            edge(prev, sj);
+            chained(sj, NL);
+            prev = sj;
+        } else if (sig) {
+            sig->signal(NL);
+        }
+
+        static const char* sdump = getenv("FB_DSPARK_DUMP");
+        if (sdump && h->sh && !skip) {
+            Job* dj = cpu1(K_HEAD, -1, [h, tok, T] { h->spark_dump(sdump, tok->data(), T); });
+            edge(prev, dj);
+            prev = dj;
+        }
+
+        // the head, its logits (or each row's candidates) to the CPU, then sampling
         bool cand = qfn::sample_cands && nsample > 0;
         for (Seg& g : sg)
             cand &= !g.sample || g.sq->plain(Model::CAND_K);
@@ -1464,12 +1730,124 @@ struct Pipe {
                 return cand ? h->sample_cand(g.lrow0 + k, g.sq->smp, g.sq->rng) : Model::sample(ban(at(k), k), g.sq->smp, g.sq->rng);
             };
 
-            g.out = draw(g.nlog - 1);
+            if (g.draft >= 0) {   // DSpark's drafts after the first token, as qfn::Pipe::plan's: each kept while it comes out
+                g.out = draw(0);
+                g.outs.assign(1, g.out);
+                for (int k = 1; k < (int)g.tok.size() && g.outs[k - 1] == g.tok[k]; k++)
+                    g.outs.push_back(draw(k));
+                g.acc = (int)g.outs.size();
+            } else {
+                g.out = draw(g.nlog - 1);
+            }
         };
 
         edge(prev, smp);
         if (gate)
             edge(gate, smp);
+
+        // DSpark: a block of drafts after each sampled segment's last kept token (up to LMAX / SBS segments whose blocks
+        // stay inside the context), its blocks as layers with their CPU experts, the head and the Markov chain; a
+        // segment's drafts are those whose confidences' product (the chance all before stood) is mtp_min_p or more
+        auto ds = make_shared<vector<int>>();
+        for (int i = 0; i < (int)sg.size() && h->sring && mtp; i++)
+            if (sg[i].sample && sg[i].sq->mtp_ok && sg[i].p0 + (int)sg[i].tok.size() + SBS < CTX && (int)ds->size() < LMAX / SBS)
+                ds->push_back(i);
+        if (ds->empty())
+            return s;
+
+        const int n = (int)ds->size() * SBS;
+        Job* sin = add_job(s, stages[0]->cpu, K_MTP, -1);
+        sin->cpu = [h, segs, ds, s](Job&, int) {
+            s->mtp_t0 = now_ns();
+            h->spark_plan(*segs, *ds);
+        };
+        edge(smp, sin);
+        Job* sup = add_job(s, h->g, K_COPY, -1, 1);
+        sup->what = C_MTP;
+        sup->aux = (uint32_t)(meta_bytes(M) + (size_t)n * (DR + NB) * 4);
+        sup->gpu = [h, n](Job&, void* q) {
+            const auto st = (cudaStream_t)q;
+            CK(cudaMemcpyAsync(h->smd, h->hsm, meta_bytes(*h->hsm), cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(h->R, h->hR, (size_t)n * DR * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(h->P, h->hP, (size_t)n * NB * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(h->sdid, h->hsdid, (size_t)n / SBS * (SBS + 1) * 4, cudaMemcpyHostToDevice, st));
+        };
+
+        edge(sin, sup);
+        prev = sup;
+        int nw = 0;
+        for (CpuLane* c : h->dxc->lane)
+            nw += c->workers;
+        for (int b = 0; b < SNB; b++) {
+            const int tag = NL + b;
+            Job* mix = gpu(*h, K_MTP, tag, [h, b, n](cudaStream_t q) { h->run(4096 + b * 8, n, q, [=](cudaStream_t sq) { h->spark_mixer(b, n, sq); }); });
+            edge(prev, mix);
+            Job* rt = gpu(*h, K_ROUTE, tag, [h, b, n](cudaStream_t q) { h->run(4096 + b * 8 + 1, n, q, [=](cudaStream_t sq) { h->spark_route(b, n, sq); }); });
+            edge(mix, rt);
+            Job* cpu_sum = nullptr;
+            if ((int)h->dxc->L[b].ex.size() != SNE) {
+                Job* to_cpu = add_job(s, h->g, K_COPY, tag, 2);
+                to_cpu->what = C_TO_CPU;
+                to_cpu->gpu = [h, b, n](Job&, void* st) {
+                    const size_t A = (size_t)n * SMK, o = b * Model::A2;
+                    CK(cudaMemcpyAsync(h->hsids + o, h->ids, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                    CK(cudaMemcpyAsync(h->hswts + o, h->wts, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                    CK(cudaMemcpyAsync(h->hspos + o, h->pos, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                    CK(cudaMemcpyAsync(h->hxf, h->xf, (size_t)n * D * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                };
+
+                to_cpu->aux = (uint32_t)((size_t)n * (3 * SMK * 4 + D * 4));
+                edge(rt, to_cpu);
+                auto mo = make_shared<Model::Moe>();
+                const size_t o = b * Model::A2;
+                cpu_sum = cpu_experts(s, h, h->dxc, mo, b, n, to_cpu,
+                                      [=] { h->routing(h->dxc, *mo, b, SMK, h->hsids + o, h->hspos + o, h->hswts + o, n, nw); }, tag);
+            }
+
+            Job* gx = nullptr;
+            if (!h->dxc->L[b].ex.empty()) {
+                gx = gpu(*h, K_EXPERTS, tag, [h, b, n](cudaStream_t q) { h->run(4096 + b * 8 + 2, n, q, [=](cudaStream_t sq) { h->spark_moe(b, n, sq); }); });
+                edge(rt, gx);
+            }
+
+            Job* cb = gpu(*h, K_COMBINE, tag, [h, b, n](cudaStream_t q) { h->run(4096 + b * 8 + 3, n, q, [=](cudaStream_t sq) { h->spark_combine(b, n, sq); }); });
+            edge(gx ? gx : rt, cb);
+            if (cpu_sum)
+                edge(cpu_sum, cb);
+            prev = cb;
+        }
+
+        Job* shd = gpu(*h, K_MTP, -1, [h, n](cudaStream_t q) { h->run(4096 + SNB * 8, n, q, [=](cudaStream_t sq) { h->spark_head(n, sq); }); });
+        edge(prev, shd);
+        Job* drafts = add_job(s, h->g, K_COPY, -1, 2);
+        drafts->what = C_DRAFTS;
+        drafts->gpu = [h, n](Job&, void* q) {
+            CK(cudaMemcpyAsync(h->hsdid, h->sdid, (size_t)n / SBS * (SBS + 1) * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+            CK(cudaMemcpyAsync(h->hsconf, h->sconf, (size_t)n * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+        };
+
+        edge(shd, drafts);
+        Job* to_segs = add_job(s, stages[0]->cpu, K_MTP, -1);
+        to_segs->cpu = [h, segs, ds, s](Job&, int) {
+            s->mtp_ns = now_ns() - s->mtp_t0;
+            for (int g = 0; g < (int)ds->size(); g++) {
+                Seg& sq = (*segs)[(*ds)[g]];
+                const int* id = h->hsdid + g * (SBS + 1);
+                double stand = 1;
+                sq.mdraft = -1;
+                sq.mmore.clear();
+                sq.mstand.clear();
+                for (int i = 0; i < SBS && (stand *= h->hsconf[g * SBS + i]) >= qfn::mtp_min_p; i++) {
+                    if (i)
+                        sq.mmore.push_back(id[i + 1]);
+                    else
+                        sq.mdraft = id[1];
+                    sq.mstand.push_back((float)stand);
+                }
+            }
+        };
+
+        edge(drafts, to_segs);
         return s;
     }
 };

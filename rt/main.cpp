@@ -80,10 +80,12 @@ struct DsfArch {
     static constexpr const char* kind = "dsf";
     static constexpr int NL = dsf::NL, NE = dsf::NE, TOPK = dsf::TOPK, NV = dsf::NV, D = dsf::D;
     // a token's latents and index keys over the KV sources (layers 2, 8, 14 at 2:1, 20 at 1:1); a slot's window rings
-    // and compressor tails
+    // (DSpark's too) and compressor tails
     static size_t token_bytes(int kvt) { return (size_t)(3 * (dsf::AD + dsf::ID) / 2 + dsf::AD + dsf::ID) * kv_bytes(kvt); }
     static size_t page_extra() { return 0; }
-    static size_t slot_bytes(int, int kvt) { return (size_t)dsf::NL * dsf::RING * dsf::AD * kv_bytes(kvt) + 3 * 2 * dsf::AD * 4; }
+    static size_t slot_bytes(int, int kvt) {
+        return (size_t)(dsf::NL + dsf::SNB) * dsf::RING * dsf::AD * kv_bytes(kvt) + 3 * 2 * dsf::AD * 4 * DSF_TG;
+    }
     static size_t slot_auto(int sfmt, int kvt, int ndev) { return (slot_bytes(sfmt, kvt) + 12 * KP * token_bytes(kvt)) / ndev; }
     // a stage boundary at layer b: no layer from b on reads the latents, picks or candidate blocks of a layer before it
     static bool cut_ok(const Model& m, int b) {
@@ -987,8 +989,11 @@ int main(int argc, char** argv) {
     // the MTP draft layer: its tensors join the model's (on the last GPU, beside the head)
     bool has_mtp = false;
     vector<int> dvoc;   // its draft head's token subset
-    if (!A::qfn && cfg.b("mtp"))
-        printf("MTP: the package's DSpark drafter is not run yet, drafts off\n");
+    if (!A::qfn && cfg.b("mtp")) {   // DeepSeek's DSpark drafter: its dense weights on the last GPU
+        const string mp = fbr::model_part(manifest, "mtp");
+        has_mtp = tc.model.load(mp, false, direct) && tc.model.hp.count("dflash.target_layers");
+        printf("DSpark: %s\n", has_mtp ? mp.c_str() : ("no manifest at " + mp + ", drafts off").c_str());
+    }
     if (cfg.b("mtp") && mode != "kbench" && A::qfn) {
         if (dense) {   // the model's own nextn layer
             const string nx = "blk." + to_string(dn::NL);
@@ -1089,7 +1094,7 @@ int main(int argc, char** argv) {
     int n2 = 0;   // slots with a second state buffer: the ones that may draft (set once the slot count is known)
     int mtp_auto_n = 8;   // mtp_streams 0 (auto): 8, a dense model's from a GEMV benchmark below
     auto mtp_streams = [&] { return cfg.i("mtp_streams") > 0 ? cfg.i("mtp_streams") : mtp_auto_n; };
-    auto set_n2 = [&] { n2 = has_mtp ? std::min(slots, mtp_streams()) : 0; };
+    auto set_n2 = [&] { n2 = has_mtp ? A::qfn ? std::min(slots, mtp_streams()) : slots : 0; };   // (DSF: no state buffers)
 
     // At least one full context, including when sizing the slots and expert cache.
     auto pages_per = [&](int ns) { return std::max(cfg.i("kv_pages") > 0 ? cfg.i("kv_pages") : 12 * ns, (context_tokens + KP - 1) / KP); };
@@ -1110,6 +1115,34 @@ int main(int argc, char** argv) {
     xc.min_rows = std::max(1, cfg.i("expert_upload_rows"));
     xc.min_prefill = std::max(1, cfg.i("expert_upload_min"));
     xc.prefill_rows = std::max(0, cfg.i("expert_prefill_rows"));
+    // DSpark's experts (DSF): a cache of their own, the hottest within mtp_expert_mib on the last GPU (-1: all), every
+    // one preloaded in DRAM for the CPU to compute the rest; its residency stays as filled (no spares, no promotions)
+    dsf::DCache dxc;
+    dxc.full = dxc.upload = true;
+    const bool spark = has_mtp && !A::qfn;
+    size_t spark_gpu = 0;   // its VRAM
+    auto spark_bytes = [&] {
+        size_t n = 0;
+        for (auto& y : dxc.L)
+            n += (size_t)dsf::SNE * y.bytes;
+        return n;
+    };
+    auto spark_fill = [&] {
+        for (auto& flag : dxc.on_gpu)
+            flag = false;
+        for (auto& y : dxc.L) {
+            std::fill(y.slot.begin(), y.slot.end(), -1);
+            y.ex.clear();
+            y.slab = nullptr;
+            y.dslot = nullptr;
+            y.spares.clear();
+            y.gpu = ndev - 1;
+        }
+        vector<size_t> c(ndev, 0);
+        c[ndev - 1] = spark_gpu;
+        if (spark)
+            dxc.fill(vector<int>(dsf::SNB, ndev - 1), c, true);
+    };
     vector<size_t> cap(ndev, 0);           // per GPU: its expert cache
     vector<size_t> freeb(ndev);            // per GPU: its free VRAM
     vector<size_t> dl(A::NL + 1, 0);     // QFN: dense bytes per layer, [NL]: the head
@@ -1292,6 +1325,11 @@ int main(int argc, char** argv) {
         if (stats.empty())
             stats = manifest.substr(0, manifest.find_last_of("/\\") + 1) + (A::qfn ? "expert-stats.bin" : "expert-stats-" + string(info->id) + ".bin");
         xc.load(stats);
+        if (spark) {
+            dxc.init(tc.model, "mtp.");
+            dxc.load(stats.substr(0, stats.size() - 4) + "-dspark.bin");
+            spark_gpu = cfg.i("mtp_expert_mib") < 0 ? spark_bytes() : std::min(spark_bytes(), (size_t)std::max(0, cfg.i("mtp_expert_mib")) << 20);
+        }
         for (int d = 0; d < ndev; d++) {
             size_t tot;
             CK(cudaSetDevice(d));
@@ -1320,8 +1358,8 @@ int main(int argc, char** argv) {
                 qm.n2 = n2;
                 qm.has_mtp = has_mtp && b == A::NL;
                 qm.dvoc = dvoc;
-                size_t used = waves * qm.vram_bytes() + qm.state_bytes() + (d == ndev - 1 ? dl[A::NL] : 0) + (size_t)A::NL * 4096 +
-                              (d == venc.dev ? vis_bytes : 0);
+                size_t used = waves * qm.vram_bytes() + qm.state_bytes() + (d == ndev - 1 ? dl[A::NL] + spark_gpu + dsf::SNB * 4096 : 0) +
+                              (size_t)A::NL * 4096 + (d == venc.dev ? vis_bytes : 0);
                 for (int l = a; l < b; l++)
                     used += dl[l];
                 const size_t rsv = (size_t)per_gpu(reserve_mib, d, 0) << 20;
@@ -1410,8 +1448,13 @@ int main(int argc, char** argv) {
         // the residency: the hottest experts that fit
         cap = caps();
         xc.fill(gpu_of(), cap, true);
+        spark_fill();
         for (int l = 0; l < A::NL; l++)
             xc.L[l].gpu = stage_of(l);
+        if (spark)
+            printf("DSpark: %d of %d experts on GPU%d (%.2f GiB, mtp_expert_mib %d), the rest on the CPU from DRAM (%.2f GiB)\n",
+                   dxc.resident(), dsf::SNB * dsf::SNE, ndev - 1, dxc.bytes_on(ndev - 1) / 1073741824.0, cfg.i("mtp_expert_mib"),
+                   spark_bytes() / 1073741824.0);
         const uint64_t tot = xc.total();
         uint64_t hit = 0;
         for (int l = 0; l < A::NL; l++)
@@ -1462,7 +1505,7 @@ int main(int argc, char** argv) {
         vram.push_back(spaces.add("GPU" + to_string(d) + " VRAM", d, weights + work));
         ss.push_back(spaces.add("GPU" + to_string(d) + " state", d, state_bytes(d)));
         if (!dense)
-            xs.push_back(spaces.add("GPU" + to_string(d) + " experts", d, xc.bytes_on(d) + (size_t)A::NL * 4096));
+            xs.push_back(spaces.add("GPU" + to_string(d) + " experts", d, xc.bytes_on(d) + (size_t)A::NL * 4096 + (spark ? dxc.bytes_on(d) + dsf::SNB * 4096 : 0)));
         graph_memory[d].space = spaces.add("GPU" + to_string(d) + " graphs/driver", d, 0);
     }
 
@@ -1472,14 +1515,19 @@ int main(int argc, char** argv) {
     const size_t stage_pinned = dense ? waves * ((ndev - 1) * dn::Model::pinned_bytes(false) + dn::Model::pinned_bytes(true))
                                       : waves * ((ndev - 1) * A::Model::pinned_bytes(false) + A::Model::pinned_bytes(true));
     Space* pinned = spaces.add("pinned host", -1, stage_pinned);
-    // the load staging ring: K chunks a GPU, each at least an expert bundle (DSF's are larger than TensorCache::CH)
+    // the load staging ring: K chunks a GPU, each at least an expert bundle (DSF's are larger than TensorCache::CH, DSpark's
+    // larger still)
     size_t ring_ch = TensorCache::CH;
     for (auto& y : xc.L)
         ring_ch = std::max(ring_ch, (y.bytes + 4095) / 4096 * 4096);
+    for (auto& y : dxc.L)
+        ring_ch = std::max(ring_ch, spark ? (y.bytes + 4095) / 4096 * 4096 : 0);
     Space* loading = spaces.add("model load staging", -1, ndev * TensorCache::K * ring_ch);
     tc.place(vram);
     if (!dense) {
         xc.place(xs);
+        if (spark)
+            dxc.place(xs);
         size_t mb = 0;
         for (auto& y : xc.L)
             mb = std::max(mb, (y.bytes + 4095) / 4096 * 4096);
@@ -1559,7 +1607,7 @@ int main(int argc, char** argv) {
         size_t cpu = 0;   // the non-resident experts' bundles
         for (int l = 0; l < A::NL; l++)
             cpu += (size_t)(A::NE - xc.resident_of(l)) * xc.L[l].bytes;
-        const size_t other = ((size_t)std::max(0, cfg.i("ngram_dram_mib")) + std::max(0, cfg.i("kv_dram_mib"))) << 20;
+        const size_t other = (((size_t)std::max(0, cfg.i("ngram_dram_mib")) + std::max(0, cfg.i("kv_dram_mib"))) << 20) + (spark ? spark_bytes() : 0);
         const size_t room = ram_avail > ram_reserve(ram_total) + other ? ram_avail - ram_reserve(ram_total) - other : 0;
         return std::max<size_t>(std::min(cpu, room), 2ull << 30);
     };
@@ -1569,6 +1617,7 @@ int main(int argc, char** argv) {
         for (auto& l : dlanes)
             v.push_back(l.get());
         xc.domains(v, expert_dram());
+        dxc.domains(v, 0);
         if (cfg.i("expert_dram_mib") < 0 && !xc.full)
             printf("expert DRAM cache (auto): %.1f GiB of %.1f GiB available RAM (%.0f GiB in all, %.0f GiB kept free)\n",
                    expert_dram() / 1073741824.0, ram_avail / 1073741824.0, ram_total / 1073741824.0, ram_reserve(ram_total) / 1073741824.0);
@@ -1576,6 +1625,7 @@ int main(int argc, char** argv) {
 
     CpuLane io(ndev + 1, "IO", cfg.i("io_workers") > 0 ? cfg.i("io_workers") : workers);
     xc.io = &io;
+    dxc.io = &io;
     pump.pool = &cpool;
     name_thread("conductor");
     pump.xc = &xc;
@@ -1841,6 +1891,12 @@ int main(int argc, char** argv) {
         printf("preloaded all experts: %.2f GiB in %.2f s; no expert DRAM cache\n", xc.dram_bytes() / 1073741824.0, (now_ns() - t0) / 1e9);
         pump.note(F_MEM, spaces.json());
     }
+    if (spark) {   // DSpark's experts: every one in DRAM
+        const uint64_t t0 = now_ns();
+        const uint32_t id = next_id++;
+        pump.during([&] { dxc.preload_all(spaces, dcpus, id, io.pool->row0, io.workers); });
+        printf("DSpark: preloaded its experts, %.2f GiB in %.2f s\n", dxc.dram_bytes() / 1073741824.0, (now_ns() - t0) / 1e9);
+    }
 
     // the resident experts: from preloaded DRAM or their files through the ring
     if (!dense) {
@@ -1858,6 +1914,16 @@ int main(int argc, char** argv) {
             n += xc.bytes_on(d);
         printf("uploaded %d experts, %.2f GiB in %.2f s (%.2f GB/s), verify %s\n", xc.resident(), n / 1073741824.0, sec,
                sec ? n / sec / 1e9 : 0, xc.verify() ? "FAILED" : "ok");
+        if (spark) {
+            Step* sd = dxc.plan_load(&io, gpu, ring, next_id++, ring_ch);
+            if (!sd->jobs.empty()) {
+                submit(sd);
+                pump.wait_for(sd);
+                pump.account(sd);
+            }
+
+            delete sd;
+        }
         for (int d = 0; d < ndev; d++)
             printf("  GPU%d: %.2f GiB of experts (cap %.2f GiB)\n", d, xc.bytes_on(d) / 1073741824.0, cap[d] / 1073741824.0);
     }
@@ -1940,6 +2006,8 @@ int main(int argc, char** argv) {
                 m.n2 = n2;
                 m.has_mtp = has_mtp;
                 m.dvoc = dvoc;
+                if constexpr (!A::qfn)
+                    m.dxc = &dxc;
                 m.init(vram[d], ss[d], pinned, w ? pipes[0].stages[d] : nullptr);
                 if constexpr (A::qfn)
                     if (xc.upload) {
@@ -2034,7 +2102,7 @@ int main(int argc, char** argv) {
     };
 
     auto kv_fp = [&] {   // what a snapshot must match: the model, the state and KV formats, the MTP layer, the layout
-        const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : "dsf") + "|" + cfg.s("kv_format") + "|" + cfg.s("state_format") +
+        const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : "dsf+tails4") + "|" + cfg.s("kv_format") + "|" + cfg.s("state_format") +
                          "|" + (has_mtp ? "mtp-prefill" : "") + "|yarn:" + to_string(yarn_factor) + ":" + to_string(yarn_original) +
                          "|pages";
         uint64_t h = 1469598103934665603ull;
@@ -2161,6 +2229,41 @@ int main(int argc, char** argv) {
 
     // ---- planning and launching steps
 
+    // decode steps' latency (plan to finish) as a + b rows: least squares over the last hundred or so (decayed); until the
+    // rows have varied, b is a fifth of a row's share (drafts get tried, and measured)
+    struct Fit {
+        double n = 0, x = 0, y = 0, xx = 0, xy = 0;
+        void add(double r, double t) {
+            const double k = 0.99;
+            n = n * k + 1;
+            x = x * k + r;
+            y = y * k + t;
+            xx = xx * k + r * r;
+            xy = xy * k + r * t;
+        }
+        double det() const { return n * xx - x * x; }
+        double b() const { return n < 1 ? 0 : det() > 0.05 * n * n ? std::max(0.0, (n * xy - x * y) / det()) : 0.2 * y / std::max(x, 1.0); }
+        double a() const { return n < 1 ? 1 : std::max(0.0, (y - b() * x) / n); }
+    } vcost;
+
+    // whether DSpark's draft pass pays (DSF): per decoding sequence, g the chance-weighted drafts a step verifies (what
+    // it expects to keep) and k their number, averaged; d the pass's time. A wave of n runs it while (n + n g) /
+    // (a + b n (1 + k) + d) > n / (a + b n); when it does not, one pass in 64 refreshes g and k
+    struct SparkGate {
+        double g = 1, k = 1, d = 0;
+        uint64_t off = 0;
+    } sgate;
+    auto spark_pays = [&](int n) {
+        if (A::qfn || !n)
+            return true;
+        const double a = vcost.a(), b = vcost.b();
+        if (n * (1 + sgate.g) / (a + b * n * (1 + sgate.k) + sgate.d) > n / (a + b * n)) {
+            sgate.off = 0;
+            return true;
+        }
+        return ++sgate.off % 64 == 0;
+    };
+
     // the next step of wave w: one token per decoding sequence, then prompt chunks, up to TMAX tokens; with decoding
     // sequences in the step, at most prefill_budget prompt tokens (a long prompt then does not stall them, nor through
     // the stage-0 gate the other wave). Only positions its KV pages hold: a sequence with its pages full is at a page
@@ -2175,21 +2278,56 @@ int main(int argc, char** argv) {
             q->fresh = false;
         };
 
+        auto decodes = [&](const qfn::Seq* q) {
+            return q->wave == w && !q->fly && !q->kv && !q->vis_wait() && q->pending.empty() && q->next >= 0;
+        };
+
+        // DSpark's drafts (each with its chance to stand): the wave's, in order of that chance, each while it raises the
+        // expected tokens a second of a step that costs a + b rows (vcost)
+        std::unordered_map<const qfn::Seq*, int> verify;
+        if (sample && !A::qfn) {
+            vector<pair<float, const qfn::Seq*>> cand;
+            double tok = 0;
+            for (const qfn::Seq* q : act)
+                if (decodes(q)) {
+                    tok++;
+                    if (q->draft >= 0)
+                        for (float p : q->stand)
+                            cand.push_back({ p, q });
+                }
+            std::stable_sort(cand.begin(), cand.end(), [](auto& x, auto& y) { return x.first > y.first; });
+            const double a = vcost.a(), b = vcost.b(), n = tok;
+            double rows = tok;
+            for (auto& [p, q] : cand) {
+                if (p * (a + b * rows) <= b * tok)
+                    break;
+                verify[q]++;
+                tok += p;
+                rows++;
+            }
+            if (!cand.empty() && n > 0) {   // what this step's drafts are worth (SparkGate)
+                sgate.g = 0.9 * sgate.g + 0.1 * (tok - n) / n;
+                sgate.k = 0.9 * sgate.k + 0.1 * (rows - n) / n;
+            }
+        }
+
         for (qfn::Seq* q : act) {
-            if (q->wave != w || q->fly || q->kv || q->vis_wait() || !q->pending.empty() || q->next < 0 || T + 2 > qfn::TMAX ||
-                nl + 2 > qfn::LMAX)
+            if (!decodes(q) || T + 2 > qfn::TMAX || nl + 2 > qfn::LMAX)
                 continue;
 
             const size_t room = q->pages.size() * KP;   // the positions its pages hold
             if (q->toks.size() >= room)
                 continue;
 
-            const bool draft = sample && q->draft >= 0 && q->mtp_ok && q->slot < n2 && (int)act.size() <= mtp_streams() &&
+            const int nv = q->stand.empty() ? 1 + (int)q->more.size() : verify.count(q) ? verify[q] : 0;   // drafts to verify
+            const bool draft = sample && q->draft >= 0 && nv > 0 && q->mtp_ok && q->slot < n2 && (int)act.size() <= mtp_streams() &&
                                q->toks.size() + 3 <= (size_t)qfn::CTX && q->toks.size() + 2 <= room;
             if (draft) {
                 vector<int> tk{ q->next, q->draft };
                 for (int d : q->more) {   // the chain's further drafts, while the step, the pages and the context hold them
                     const size_t n = tk.size() + 1;
+                    if ((int)tk.size() > nv)
+                        break;
                     if (T + (int)n > qfn::TMAX || nl + (int)n > qfn::LMAX || q->toks.size() + n > room || q->toks.size() + n + 1 > (size_t)qfn::CTX)
                         break;
                     tk.push_back(d);
@@ -2247,9 +2385,13 @@ int main(int argc, char** argv) {
             q->chain = can ? sig = make_shared<qfn::Chain>() : nullptr;
         }
 
-        // the MTP pass only while drafting pays (light load); a sequence that misses one never drafts again
-        const bool mtp = has_mtp && pump.active <= mtp_streams();
-        if (!mtp) {
+        // the MTP pass only while drafting pays (light load); a QFN sequence that misses one never drafts again (DSF's
+        // window latents run in every step)
+        int ndec = 0;
+        for (auto& g : *segs)
+            ndec += g.sample && !g.prompt;
+        const bool mtp = has_mtp && pump.active <= mtp_streams() && spark_pays(ndec);
+        if (!mtp && A::qfn) {
             for (auto& g : *segs)
                 g.sq->mtp_ok = false;
         }
@@ -2326,6 +2468,10 @@ int main(int argc, char** argv) {
     uint32_t promo_fence = 0;  // their freed slots wait for the steps up to this id
     auto finish = [&](Step* s, bool defer = false) {
         const int w = s->wave;
+        if (!s->prefill && s->tokens > 0)
+            vcost.add(s->tokens, (now_ns() - s->t0 - s->mtp_ns) / 1e6);
+        if (s->mtp_ns)
+            sgate.d = sgate.d ? 0.9 * sgate.d + 0.1 * s->mtp_ns / 1e6 : s->mtp_ns / 1e6;
         pump.account(s);
         if (defer)
             retired.push_back(s);
@@ -2913,6 +3059,7 @@ int main(int argc, char** argv) {
             }
 
             xc.fill(gpu_of(), cap, true);
+            spark_fill();
             bool ok = true;
             for (int d = 0; d < ndev; d++) {
                 if (!ss[d]->base && !ss[d]->reserve(state_bytes(d))) {
@@ -2920,7 +3067,7 @@ int main(int argc, char** argv) {
                     std::_Exit(1);
                 }
 
-                if (!xs[d]->reserve(xc.bytes_on(d) + (size_t)A::NL * 4096)) {
+                if (!xs[d]->reserve(xc.bytes_on(d) + (size_t)A::NL * 4096 + (spark ? dxc.bytes_on(d) + dsf::SNB * 4096 : 0))) {
                     ok = false;
                     cap[d] = cap[d] > (1ull << 30) ? cap[d] - (1ull << 30) : 0;
                 }
@@ -2938,6 +3085,8 @@ int main(int argc, char** argv) {
         }
 
         xc.place(xs);
+        if (spark)
+            dxc.place(xs);
         if (!loading->reserve(ndev * TensorCache::K * ring_ch)) {
             fprintf(stderr, "cannot reserve model load staging\n");
             std::_Exit(1);
@@ -2945,14 +3094,16 @@ int main(int argc, char** argv) {
 
         for (int d = 0; d < ndev; d++)
             ring.push_back(loading->alloc(TensorCache::K * ring_ch, "load staging ring", 4096));
-        Step* up = xc.plan_load(&io, gpu, ring, next_id++, ring_ch);
-        if (!up->jobs.empty()) {
-            submit(up);
-            pump.wait_for(up);
-            pump.account(up);
-        }
+        for (int k = 0; k < 1 + spark; k++) {   // the model's resident experts, then DSpark's
+            Step* up = k ? dxc.plan_load(&io, gpu, ring, next_id++, ring_ch) : xc.plan_load(&io, gpu, ring, next_id++, ring_ch);
+            if (!up->jobs.empty()) {
+                submit(up);
+                pump.wait_for(up);
+                pump.account(up);
+            }
 
-        delete up;
+            delete up;
+        }
         loading->release();
         ring.clear();
 
@@ -3007,6 +3158,7 @@ int main(int argc, char** argv) {
         // housekeeping
         if (now_ns() - t_save > 30000000000ull) {   // routing counts
             xc.save();
+            dxc.save();
             t_save = now_ns();
         }
 
@@ -3148,8 +3300,10 @@ int main(int argc, char** argv) {
                 printf("bench: profile of %llu samples -> %s\n", (unsigned long long)prof.total, getenv("FB_PROF"));
             }
 #endif
-            if (!dense)
+            if (!dense) {
                 xc.save();
+                dxc.save();
+            }
             fflush(stdout);
             std::_Exit(0);
         }
@@ -3594,6 +3748,7 @@ int main(int argc, char** argv) {
                     q->more.clear();
                     if (q->draft >= 0 && q->think < 0 && q->close.empty() && !q->smp.presence && !q->smp.frequency)
                         q->more = g.mmore;
+                    q->stand.assign(g.mstand.begin(), g.mstand.begin() + std::min(g.mstand.size(), 1 + q->more.size()));
                 }
                 // the end of its prompt, unless a cache point is a few tokens before it (a chat's generation prompt:
                 // running them again costs a step, a snapshot another copy of the slot's state)

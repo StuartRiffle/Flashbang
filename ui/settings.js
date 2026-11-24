@@ -277,9 +277,9 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
         "Prepared at startup for steps of up to this many tokens; bigger steps launch kernel by kernel. More cost startup time and VRAM. Auto: 16."],
     ]],
     ["Speculative decoding", "mtp", [
-      ["mtp", "MTP drafts", toggle, "Drafts a token per step with the model's MTP layer and checks it in the next step: faster at light load."],
+      ["mtp", "MTP drafts", toggle, "Drafts tokens with the model's MTP layer (a token per step) or DeepSeek's DSpark drafter (a block of up to 5) and checks them in the next step: faster at light load."],
       ["mtp_streams", "Draft up to", (it) => auto(it, { min: 1, max: 64, cur: h().mtp_streams || 8, fmt: (n) => `${n} streams` }),
-        "Drafting stops above this many running streams (under load the GPUs do better without), and that many slots keep a second state buffer. Auto: 8; dense models measure it at startup.",
+        "Drafting stops above this many running streams (under load the GPUs do better without), and that many slots keep a second state buffer (DeepSeek: every slot may draft, each step checks the drafts that pay for their cost). Auto: 8; dense models measure it at startup.",
         () => val("mtp") === "1"],
     ]],
     ["Vision", "eye", [

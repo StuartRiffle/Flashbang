@@ -140,9 +140,31 @@ MoE(x):  6 of 384 by sqrt(softplus(W_r x)) + bias (image tokens: the vision bias
 ```
 
 State: a slot holds each layer's window ring (`DSF_RING` positions of its latents, f16) and the 2:1 compressors'
-half-group tails; a KV page holds each source's latents and index keys of its 128 positions (about 3.2 KB a token in
-f16). Both are positional, so a rejected draft or a reconfiguration needs no rollback buffers. A stage boundary may only
-fall where no later layer reads an earlier stage's latents or picks (`DsfArch::cut_ok`: layers 8, 14 or 20).
+tails (the first row of each of the last `DSF_TG` groups: a step's drafts may be rejected, so the next step may start
+in any of its groups); a KV page holds each source's latents and index keys of its 128 positions (about 3.2 KB a token
+in f16). Both are positional, so a rejected draft or a reconfiguration needs no rollback buffers. A stage boundary may
+only fall where no later layer reads an earlier stage's latents or picks (`DsfArch::cut_ok`: layers 8, 14 or 20).
+
+DSpark, the drafter (the package's `mtp.*`, `Model::spark_*`): three blocks shaped as the model's layers
+(hyper-connections, window-only attention, 3 of 128 experts) draft a block of 5 tokens a pass:
+
+```
+main_x = RMSNorm(W_fc [mean_c R_c at the inputs of layers 37, 38, 39])     every row of every step, after layer 39
+  block b's window ring: RMSNorm(W_kv,b main_x) rotated at the row's position (theta 1e4, no YaRN), per slot
+after sampling, for each sampled segment (s: its last kept token's position, t: the token sampled after it):
+  R_c = E[t, n, n, n, n] at positions s+1 .. s+5 (n: token 128799), P = (1, 0, 0, 0)
+  3 blocks as the model's layers: attention over the block's ring (positions s-127 .. s) and the block's own 5 rows
+  (each row sees all 5), a sink per head; MoE 3 of 128 by the same scores (no image bias), plus a shared expert
+  xc = sum_c P_c R_c;  logits = W_out RMSNorm(xc)  (the model's lm head after the drafter's own norm)
+  for i in 0..4: d_i+1 = argmax(logits_i + W_m2 W_m1[d_i]), d_0 = t      the Markov head, one draft at a time
+                 c_i = sigmoid(w_conf . [xc_i | W_m1[d_i]])               the chance d_i+1 stands if those before do
+```
+
+The next step verifies `[t, d_1 .. d_k]` (section 5: how many). The rings are positional as the model's (a rejected
+row's are overwritten before a block reads them) and in the snapshots. The drafter's experts have a cache of their own
+(`dsf::DCache`): `mtp_expert_mib` of the hottest on the last GPU, the rest computed on the CPU from a DRAM copy of all
+of them, through the same CPU legs as the model's layers. `FB_DSPARK_DUMP` writes the target rows for
+`tool/dspark_ref.py`, a numpy reference of the drafter that measures acceptance offline.
 
 Prefill skips the decoder where it can (`Pipe::plan`): layers from 20 on read only layer 20's latents and their own
 windows, so a prompt chunk ending at least 22 pages before both its prompt's end and its next cache point runs layer
@@ -151,7 +173,7 @@ windows, so a prompt chunk ending at least 22 pages before both its prompt's end
 
 Vision (`rt/dsf_vision.h`): a ViT of 32 blocks of 1024 over 14 x 14 patches (RMSNorm, 2-D rotary embedding, SwiGLU),
 a 3 x 3 merge and a GELU MLP to 5120; an image's tokens are `[start] ([image] x w [newline]) x h [end]`, the whole block
-in the vision task's embeddings. Not run yet: the DSpark drafter (packaged as `mtp.*`).
+in the vision task's embeddings.
 
 ### 2.4 Packages
 
@@ -311,6 +333,16 @@ loop:
   each drafted step's tokens but its last to the next buffers in turn, and a step that keeps acc of its n tokens
   continues from buffer (sbuf + acc) % that count, so a rejected draft falls back to the state before it. Sampling each
   row normally and keeping its draft only if it comes out is exact for any sampling.
+- **DSpark** (DSF): every slot may draft, and the drafter's window latents run in every step, so a sequence never
+  loses drafting. Its drafts come with their chances to stand (the confidence head's products; below `mtp_min_p` none
+  is made). A wave's step verifies them in order of that chance across its sequences, each while it raises the
+  expected tokens a second of a step that costs a + b rows: with t tokens expected and r rows so far, a draft of chance
+  p joins while p (a + b r) > b t. a and b are a least-squares fit of decode steps' latency (plan to finish) over the
+  last hundred or so; until the rows have varied, b is a fifth of a row's share, so drafts get tried and measured.
+  Cheap rows (latency-bound steps) verify long blocks, dear ones (CPU experts reading DRAM) short or none. The draft
+  pass itself costs d (its time is measured and kept out of the fit): a wave of n decoding sequences runs it while
+  n (1 + g) / (a + b n (1 + k) + d) > n / (a + b n), with g the chance-weighted drafts a step verifies per sequence
+  (what it expects to keep) and k their number, averaged; when it does not pay, one pass in 64 refreshes g and k.
 - **MTP chain** (QFN, `mtp_depth` > 1, opt-in): the MTP pass runs the layer again on its own draft rows' residual and
   their drafts' embeddings (the draft vocabulary's rows of `token_embd` in bf16 on the last GPU), one position further
   each time, up to `mtp_depth` drafts; each draft after the first runs only while the draft head's probability is at
