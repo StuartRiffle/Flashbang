@@ -990,8 +990,9 @@ int main(int argc, char** argv) {
     bool has_mtp = false;
     vector<int> dvoc;   // its draft head's token subset
     if (!A::qfn && cfg.b("mtp")) {   // DeepSeek's DSpark drafter: its dense weights on the last GPU
-        const string mp = fbr::model_part(manifest, "mtp");
-        has_mtp = tc.model.load(mp, false, direct) && tc.model.hp.count("dflash.target_layers");
+        const string mp = cfg.s("mtp_gguf").empty() ? fbr::model_part(manifest, "mtp") : cfg.s("mtp_gguf");
+        has_mtp = (mp.ends_with(".gguf") ? tc.model.load_gguf(mp, direct, "mtp.") : tc.model.load(mp, false, direct)) &&
+                  tc.model.hp.count("dflash.target_layers");
         printf("DSpark: %s\n", has_mtp ? mp.c_str() : ("no manifest at " + mp + ", drafts off").c_str());
     }
     if (cfg.b("mtp") && mode != "kbench" && A::qfn) {

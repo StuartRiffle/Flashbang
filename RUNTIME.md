@@ -164,7 +164,9 @@ The next step verifies `[t, d_1 .. d_k]` (section 5: how many). The rings are po
 row's are overwritten before a block reads them) and in the snapshots. The drafter's experts have a cache of their own
 (`dsf::DCache`): `mtp_expert_mib` of the hottest on the last GPU, the rest computed on the CPU from a DRAM copy of all
 of them, through the same CPU legs as the model's layers. `FB_DSPARK_DUMP` writes the target rows for
-`tool/dspark_ref.py`, a numpy reference of the drafter that measures acceptance offline.
+`tool/dspark_ref.py`, a numpy reference of the drafter that measures acceptance offline. `mtp_gguf` (development)
+runs a drafter GGUF with llama.cpp's dflash tensors instead of the package's (its tensors load as `mtp.*`; the Markov
+rows may be bf16 or f16).
 
 Prefill skips the decoder where it can (`Pipe::plan`): layers from 20 on read only layer 20's latents and their own
 windows, so a prompt chunk ending at least 22 pages before both its prompt's end and its next cache point runs layer

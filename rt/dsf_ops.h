@@ -83,9 +83,9 @@ void dsf_hc_mean(const float* R, float* out, int ldo, int T, cudaStream_t st);
 void dsf_spark_attn(const float* q, const void* ring, size_t sstride, int kvt, const float* kb, const float* sink, float* out, int T,
                     const Meta* m, cudaStream_t st);
 // the Markov head's step i over n drafting segments (ids rows of DSF_SBS + 1: the token after the block's position, then
-// the drafts): e[g] = m1 row (bf16, 256) of ids[g][i]; then with bias[g] = m2 . e[g]: ids[g][i + 1] = argmax of logits
+// the drafts): e[g] = m1 row (bf16, or f16 if f16; 256) of ids[g][i]; then with bias[g] = m2 . e[g]: ids[g][i + 1] = argmax of logits
 // row g * DSF_SBS + i plus bias[g] (the first on ties), cf[g][i] = sigmoid(conf . [xc row | e[g]])
-void dsf_spark_embed(const void* m1, const int* ids, int i, float* e, int n, cudaStream_t st);
+void dsf_spark_embed(const void* m1, int f16, const int* ids, int i, float* e, int n, cudaStream_t st);
 void dsf_spark_pick(const float* logits, const float* bias, const float* xc, const float* e, const float* conf, int i, int* ids, float* cf,
                     int nv, int n, cudaStream_t st);
 // Engram: kv rows of [key 4 x 5120 | value 5120]; per copy c a gate sigmoid(signed sqrt(RMSNorm(R_c) . RMSNorm(key_c) .

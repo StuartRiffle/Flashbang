@@ -833,7 +833,7 @@ struct Model {
         op_rms(y, D, xh, D, (const float*)sp.out_norm.p, 1, n, D, eps, st);
         gemm(out, xh, logits, n, st);
         for (int i = 0; i < SBS; i++) {
-            dsf_spark_embed(sp.m1.p, sdid, i, smk, nd, st);
+            dsf_spark_embed(sp.m1.p, sp.m1.type == fb::T_F16, sdid, i, smk, nd, st);
             gemm(sp.m2, smk, sbias, nd, st);
             dsf_spark_pick(logits, sbias, y, smk, (const float*)sp.conf.p, i, sdid, sconf, NV, nd, st);
         }

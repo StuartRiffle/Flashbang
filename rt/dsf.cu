@@ -798,11 +798,13 @@ __global__ void k_spark_attn(const float* q, const void* ring, size_t sstride, i
     }
 }
 
-// the Markov head's input at step i of drafting segment g: its token ids[g][i]'s row of m1 (bf16, SMR wide)
-__global__ void k_spark_embed(const __nv_bfloat16* m1, const int* ids, int i, float* e) {
+// the Markov head's input at step i of drafting segment g: its token ids[g][i]'s row of m1 (bf16 or f16, SMR wide)
+__global__ void k_spark_embed(const void* m1, int f16, const int* ids, int i, float* e) {
     const int g = blockIdx.x, tk = ids[g * (SBS + 1) + i];
-    for (int d = threadIdx.x; d < SMR; d += blockDim.x)
-        e[(size_t)g * SMR + d] = __bfloat162float(m1[(size_t)tk * SMR + d]);
+    for (int d = threadIdx.x; d < SMR; d += blockDim.x) {
+        const size_t k = (size_t)tk * SMR + d;
+        e[(size_t)g * SMR + d] = f16 ? __half2float(((const __half*)m1)[k]) : __bfloat162float(((const __nv_bfloat16*)m1)[k]);
+    }
 }
 
 // the draft after it: the argmax of logits row g * SBS + i plus the Markov bias row g (the first on ties) into
@@ -1102,8 +1104,8 @@ void dsf_spark_attn(const float* q, const void* ring, size_t sstride, int kvt, c
     cu_launch(k_spark_attn, dim3(T, AH), 128, 0, st, q, ring, sstride, kvt, kb, sink, out, T, m);
 }
 
-void dsf_spark_embed(const void* m1, const int* ids, int i, float* e, int n, cudaStream_t st) {
-    cu_launch(k_spark_embed, n, SMR, 0, st, (const __nv_bfloat16*)m1, ids, i, e);
+void dsf_spark_embed(const void* m1, int f16, const int* ids, int i, float* e, int n, cudaStream_t st) {
+    cu_launch(k_spark_embed, n, SMR, 0, st, m1, f16, ids, i, e);
 }
 
 void dsf_spark_pick(const float* logits, const float* bias, const float* xc, const float* e, const float* conf, int i, int* ids, float* cf,
