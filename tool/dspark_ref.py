@@ -133,7 +133,7 @@ print(f"{len(rows)} rows, {len(seqs)} sequences: " + ", ".join(str(len(s["tok"])
 fc, enc = W("mtp.fc.weight"), W("mtp.enc.output_norm.weight")
 emb_noise = W("token_embd.weight", np.array([NOISE]))[0]
 out, onorm = W("output.weight"), W("mtp.output_norm.weight")
-m1, m2, conf = W("mtp.markov_w1.weight"), W("mtp.markov_w2.weight"), W("mtp.conf_proj.weight")[0]
+m1, m2, conf = W("mtp.markov_w1.weight"), W("mtp.markov_w2.weight"), W("mtp.conf_proj.weight").reshape(-1)
 blocks = [f"mtp.blk.{b}." for b in range(3)]
 Wb = [{k: W(b + k + ".weight") for k in ("attn_norm", "ffn_norm", "attn_q_a", "attn_q_a_norm", "attn_q_b", "attn_kv", "attn_kv_a_norm",
                                          "attn_output_a", "attn_output_b", "attn_sinks", "ffn_gate_inp", "ffn_gate_shexp",
