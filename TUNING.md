@@ -99,10 +99,12 @@ python tool\load.py --n 16                                        the same throu
   for KV memory at very long contexts. It is a per-model setting (RUNTIME.md 10): the best split follows the
   model's layers and, for QFN, its expert cache. Sweep it at 1 and 16 streams, and pin it per model for repeatable
   runs (the automatic one can move by a layer or two between starts).
-- **Waves**: two per GPU when CPU legs leave gaps, one otherwise; DSF four in all (on four 4090s, four beat eight at 1,
-  8 and 32 streams: each wave's workspaces cost experts). More waves add weight reads; a count that is not a
-  multiple of the GPUs convoys. `stage0_waves` bounds how many enter the first GPU at once. Sweep both on new
-  hardware.
+- **Waves**: two per GPU when CPU legs leave gaps, one otherwise; DSF four in all, for one stream: on four 4090s (Q2),
+  four waves decode one stream at 9.0 tok/s and eight at 7.3 (each wave's workspaces cost resident experts), while
+  eight carry 8 streams at 54 tok/s and four at 39 (32 streams: 133 and 127). `--waves 8` there for parallel agents;
+  on two GPUs four beat two at 8 streams (14 and 9 tok/s) and tie at one. More waves add weight reads; a count that
+  is not a multiple of the GPUs convoys. `stage0_waves` bounds how many enter the first GPU at once. Sweep both on
+  new hardware.
 - **MTP**: drafts pay while the GPUs have slack (light load) and cost VRAM (the layer, the draft head, second state
   buffers). `mtp_streams` sets the cutoff; `--mtp 0` for throughput-only serving. A dense model's automatic cutoff
   is 6 or 64, by its 8-row / 4-row GEMV time ratio against 1.15; near that ratio neither is clearly right, so measure
