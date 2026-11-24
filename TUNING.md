@@ -80,6 +80,17 @@ python tool\load.py --n 16                                        the same throu
   proportionally more: QFN Q3 on two 24 GB GPUs leaves about 23 GiB of its 47 GiB of experts on the CPU side, more
   than the default 16 GiB cache holds, and both prefill and decode slow down steadily as the cache shrinks below
   that. `cpu_domains` partitions the cache by NUMA node or L3.
+- **DSF** (DeepSeek V4.1 Flash): its 134 GB of experts (8 - 10 MB bundles) exceed RAM and VRAM together, so the DRAM
+  cache never holds every CPU expert and the routing statistics (`expert-stats-dsf.bin` beside the package, saved
+  while serving and at the end of a bench) decide what the GPUs and the cache hold: a first start without them
+  preloads arbitrary experts. `expert_dram_mib -1` (its default) takes what the RAM available at the start allows;
+  set a number to leave room for other programs. Its split may only fall at layers 8, 14 or 20 (the startup line
+  says when the benchmark's was moved). Long prompts run the decoder only near their end and their cache points
+  (RUNTIME.md 2.3): a 16K-token prompt's first token in 213 s instead of 343 s (`FB_DSF_FULL_PREFILL=1` runs every
+  layer; same output hash; 4090 + 3090, 5950X, `--mode bench --streams 1 --gen 16 --promote 0 --preload wait`).
+  Prefill is bound by the CPU experts: a 256-token step routes to nearly every expert of every layer, so each step
+  streams most of the CPU-side experts from DRAM. The stats line's `prefill_s` is a 250 ms sample; time long
+  prompts with bench's first-token time.
 - **Expert policy**: `cpu` (default) is best for decode. `upload` moves long prefills to the GPU at the cost of
   transfers and changing residency; `hybrid` uploads only for steps with long prompt segments;
   `expert_host_copies` avoids eviction copies at a RAM cost. Measure decode and prefill separately when changing it.

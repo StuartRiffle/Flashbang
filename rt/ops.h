@@ -188,5 +188,5 @@ void op_vis_patches(const uint8_t* img, int h, int w, void* out, cudaStream_t st
 // X += the learned position embeddings (a side x side grid of rows of n) resized bilinearly (corners aligned) to the
 // py x px patch grid, in merge order
 void op_vis_pos(const float* table, int side, int py, int px, float* X, int n, cudaStream_t st);
-// full attention of every patch over every patch, per head (f16 tensor cores): out rows of heads x hd (16 x 72)
+// full attention of every patch over every patch, per head (f16 tensor cores): out rows of heads x hd (16 x 72, or 16 x 64)
 void op_vis_attn(const void* qkv, void* out, int n, int heads, int hd, cudaStream_t st);

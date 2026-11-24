@@ -2,8 +2,10 @@
 
 Flashbang is an LLM inference engine for running large models on a workstation: consumer GPUs plus the CPU. It runs
 Qwen3.8 Flash Next (a 125B hybrid MoE with 6B active parameters and a 51B n-gram embedding) with its non-resident
-experts on the CPU, and dense Qwen hybrids (Qwen3.8 27B, Qwen3.5 9B) on the same machinery. It serves an
-OpenAI-compatible API with images and code completion, and a live dashboard that shows every job of every step.
+experts on the CPU, dense Qwen hybrids (Qwen3.8 27B, Qwen3.5 9B) on the same machinery, and DeepSeek V4.1 Flash 1017
+(a 552B MoE with 197B of Engram n-gram tables, larger than RAM and VRAM together: its experts stream through a DRAM
+cache). It serves an OpenAI-compatible API with images and code completion, and a live dashboard that shows every job
+of every step.
 
 - `rt/`: the engine, C++20 and CUDA
 - `fe/`: the front end, Rust: HTTP API, tokenizer and chat template, tray app
@@ -40,6 +42,10 @@ Three quants of each model, which the app's Model page (or its status window) do
 | Qwen3.8 Flash Next (`qfn`) | ISTA-DASLab GSQ-RCO Q2_0, 69 GB | ISTA-DASLab GSQ-RCO IQ3_S, 86 GB | Unsloth UD-Q4_K_XL, 114 GB |
 | Qwen3.8 27B (`27b`) | ISTA-DASLab GSQ-RCO IQ2_S, 11 GB | ISTA-DASLab GSQ-RCO IQ3_S, 13 GB | LM Studio Q4_K_M, 18 GB |
 | Qwen3.5 9B (`9b`) | Unsloth UD-Q2_K_XL, 5.4 GB | Unsloth Q3_K_M, 5.8 GB | Unsloth Q4_K_M, 6.8 GB |
+| DeepSeek V4.1 Flash 1017 (`dsf`) | ISTA-DASLab GSQ-RCO IQ2_XXS, 258 GB (local build, not published yet) | | |
+
+DeepSeek's package holds the IQ2_XXS backbone, ISTA-DASLab's shared IQ4_NL Engram file, its vision encoder, Unsloth's
+DSpark drafter (packaged, not run yet), and DeepSeek's own tokenizer and chat template (DSML tool calls).
 
 They are on the Hub at [StuartRiffle/Qwen3.8-Flash-Next-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang),
 [StuartRiffle/Qwen3.8-27B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang) and
@@ -62,7 +68,10 @@ Downloads go to `models/.downloads/` and are deleted after the package verifies 
 
 QFN keeps its non-resident experts and n-gram rows in DRAM caches in front of the package (`expert_dram_mib`,
 16 GiB, and `ngram_dram_mib`, 4 GiB, by default); a fast NVMe drive and more RAM both help. The dense models must
-fit in VRAM.
+fit in VRAM. DeepSeek's defaults (`model/deepseek-v4.1-flash.h`) size its expert cache to the machine
+(`expert_dram_mib -1`: what the RAM available at the start allows beside the other caches, keeping an eighth of RAM
+and at least 16 GiB free) with an 8 GiB Engram row cache; a full preload falls back to the cache when the experts do
+not fit. Developed on a 4090 + 3090 with 128 GB of RAM and the package on NVMe.
 
 ## Build
 

@@ -59,6 +59,8 @@ def find_local(source, folders):
 def mtp_gguf(dest, recipe):
     if matches(dest, recipe):
         return dest
+    if "url" in recipe:   # a published drafter GGUF (DSF's DSpark), packed as it is
+        return download(recipe, dest)
     src = dest.parent / "mtp-source"
     mtp = SOURCES["qfn_mtp"]
     for t in mtp["tensors"]:
@@ -81,7 +83,8 @@ def entry(z, name, size):
     return z.open(info, "w", force_zip64=True)
 
 
-def add_group(z, paths, group, hashes):
+def add_group(z, paths, group, hashes, prefix=""):
+    # prefix: before every tensor name of the group (DSF's DSpark drafter, whose names are its own blk.0 .. blk.2)
     lines = ["root ."]
     names = set()
     template = None
@@ -99,13 +102,13 @@ def add_group(z, paths, group, hashes):
                     lines.append(f"hp {k} " + " ".join(str(int(x) if isinstance(x, bool) else x) for x in vals))
         print("pack", path, len(tensors), "tensors", flush=True)
         for t in tensors:
-            name = group + "/" + t["file"]
-            if t["name"] in names:
-                raise ValueError(f"duplicate tensor: {t['name']}")
-            names.add(t["name"])
+            name, tn = group + "/" + t["file"], prefix + t["name"]
+            if tn in names:
+                raise ValueError(f"duplicate tensor: {tn}")
+            names.add(tn)
             with entry(z, name, t["size_bytes"]) as out:
                 hashes[name] = digest_range(path, t["source_offset"], t["size_bytes"], out)
-            lines.append(f"t {t['name']} {t['extension']} {' '.join(map(str, t['shape']))} {name}")
+            lines.append(f"t {tn} {t['extension']} {' '.join(map(str, t['shape']))} {name}")
         if stamp != (path.stat().st_size, path.stat().st_mtime_ns):
             raise ValueError(f"GGUF changed while packing: {path}")
     if group == "text" and not any("nextn.eh_proj.weight" in n for n in names) and "per_layer_token_embd.weight" not in names:
@@ -115,12 +118,11 @@ def add_group(z, paths, group, hashes):
     return template
 
 
-def verify(path):
+def verify(path, required):
     with zipfile.ZipFile(path) as z:
         if len(z.namelist()) != len(set(z.namelist())) or any(i.compress_type != zipfile.ZIP_STORED for i in z.infolist()):
             raise ValueError("archive must have unique, uncompressed entries")
-        for name in ("manifest.txt", "vision.manifest.txt", "tokenizer.json", "generation_config.json", "chat_template.jinja", "draft_vocab.bin",
-                     "LICENSE"):
+        for name in required:
             z.getinfo(name)
         hashes = json.loads(z.read("sha256sums.json"))
         with path.open("rb") as raw:
@@ -161,7 +163,11 @@ def build(key, args):
                 dest = work / source["name"]
                 path = mtp_gguf(dest, source) if group == "mtp" else download(source, dest)
             groups[group].append(path)
-    assets = {s["name"]: download(s, args.out / ".downloads" / "assets" / s["name"]) for s in SOURCES["assets"]}
+    # the front end's assets: the shared ones, or the recipe's own (an asset with "content" is that JSON, written as it is)
+    asset_list = recipe.get("assets", SOURCES["assets"])
+    assets = {s["name"]: (json.dumps(s["content"], indent=2) + "\n").encode() if "content" in s else
+              download(s, args.out / ".downloads" / "assets" / (recipe["model"] if "assets" in recipe else "") / s["name"])
+              for s in asset_list}
     assets["LICENSE"] = download(recipe["license"], args.out / ".downloads" / "assets" / recipe["model"] / "LICENSE")   # the model's
     need = sum(p.stat().st_size for ps in groups.values() for p in ps) + (128 << 20)
     if shutil.disk_usage(args.out).free < need:
@@ -172,21 +178,21 @@ def build(key, args):
         hashes = {}
         with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
             for group, paths in groups.items():
-                template = add_group(z, paths, group, hashes)
+                template = add_group(z, paths, group, hashes, recipe[group].get("prefix", "") if group == "mtp" else "")
                 if group == "text" and recipe.get("gguf_template"):
                     if not template:
                         raise ValueError("GGUF has no chat template")
                     z.writestr("chat_template.jinja", template)
             for name, path in assets.items():
                 if name != "chat_template.jinja" or not recipe.get("gguf_template"):
-                    z.writestr(name, path.read_bytes())
-            provenance = dict(model=recipe, assets=SOURCES["assets"])
+                    z.writestr(name, path if isinstance(path, bytes) else path.read_bytes())
+            provenance = dict(model=recipe, assets=asset_list)
             if recipe["model"] == "qfn":
                 provenance["qfn_mtp"] = SOURCES["qfn_mtp"]
             z.writestr("sources.json", json.dumps(provenance, indent=2) + "\n")
             z.writestr("sha256sums.json", json.dumps(hashes, indent=2) + "\n")
         histograms.add(temp)
-        verify(temp)
+        verify(temp, ["manifest.txt", *(g + ".manifest.txt" for g in groups if g != "text"), "chat_template.jinja", *assets])
         temp.rename(out)
     finally:
         temp.unlink(missing_ok=True)

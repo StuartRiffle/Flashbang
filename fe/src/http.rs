@@ -300,14 +300,15 @@ async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response
                         "messages",
                     ));
                 }
-                pictures.push(vision::prepare(part, maximum).await.map_err(|e| {
+                pictures.push(vision::prepare(part, maximum, session.tokens.dsml).await.map_err(|e| {
                     ApiError::bad(format!("cannot read an image: {e}"), "messages")
                 })?);
             }
         }
     }
+    let pad = if session.tokens.dsml { vision::DEEPSEEK_IMAGE } else { vision::IMAGE_PAD };
     if !pictures.is_empty() {
-        if ids.iter().filter(|&&n| n == vision::IMAGE_PAD).count() != pictures.len() {
+        if ids.iter().filter(|&&n| n == pad).count() != pictures.len() {
             return Err(ApiError::bad(
                 "image pads in the prompt do not match the images",
                 "messages",
@@ -316,7 +317,7 @@ async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response
         let mut expanded = Vec::new();
         let mut next = pictures.iter_mut();
         for token in ids {
-            if token == vision::IMAGE_PAD {
+            if token == pad {
                 let picture = next.next().unwrap();
                 picture.position = expanded.len();
                 expanded.extend(std::iter::repeat_n(
@@ -350,7 +351,7 @@ async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response
         item.and_then(|s| s["value"].as_str()).unwrap_or("")
     });
     let think = match session.tokens.tokenizer.token_to_id("</think>") {
-        Some(end) if prompt.ends_with("<think>\n") => {
+        Some(end) if crate::tokenizer::Tokens::opens_thinking(&prompt) => {
             api::reasoning_budget(&request, setting, &effort, maximum)?.map(|budget| Think {
                 budget: budget as u32,
                 end,
@@ -379,9 +380,9 @@ async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response
             &uuid::Uuid::new_v4().simple().to_string()[..24]
         );
         let created = crate::unix_nanos() / 1_000_000_000;
-        let mut detok = Detokenizer::new(session.tokens.clone(), prompt.ends_with("<think>\n"));
+        let mut detok = Detokenizer::new(session.tokens.clone(), crate::tokenizer::Tokens::opens_thinking(&prompt));
         let mut stopper = StopText::new(stops);
-        let mut output = ToolText::new(options.tools);
+        let mut output = ToolText::new(options.tools, session.tokens.dsml);
         let (mut count, mut reasoning_tokens) = (0, 0);
         let mut finish = "stop";
         yield chat_chunk(

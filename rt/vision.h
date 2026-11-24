@@ -59,6 +59,9 @@ struct Encoder {
     void* M1;       // the merger's hidden rows (4 D)
     float* Y;       // its output (nout)
 
+    // a request's image: nx x ny tokens of 2 x 2 patches of a w x h image
+    bool valid(int nx, int ny, int w, int h) const { return nx * ny <= max_tok && w == nx * 32 && h == ny * 32; }
+
     bool load(const string& manifest, bool direct) {
         if (!m.load(manifest, false, direct))
             return false;

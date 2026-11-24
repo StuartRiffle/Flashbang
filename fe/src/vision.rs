@@ -4,15 +4,79 @@ use image::RgbImage;
 use serde_json::Value;
 
 pub const IMAGE_PAD: u32 = 248056;
+// DeepSeek's <｜deepseek_image｜>: an image's whole block of tokens ([start] rows and newlines [end])
+pub const DEEPSEEK_IMAGE: u32 = 129264;
 
+// an image's tokens in the prompt from position on: nx x ny (DeepSeek: nx, ny 1), for a w x h RGB image
 pub struct Picture {
     pub position: usize,
     pub nx: u32,
     pub ny: u32,
+    pub w: u32,
+    pub h: u32,
     pub rgb: Vec<u8>,
 }
 
-pub async fn prepare(part: &Value, maximum: usize) -> Result<Picture> {
+// DeepSeek V4.1's plan (its inference/image_processor.py, llama.cpp's deepseek41v): at least 544 x 544 pixels, sides
+// rounded up to 14, shrunk until [start] (lw [image] [newline]) x lh [end] fits in maximum tokens (lw, lh: the 3 x 3
+// patch merge's grid); the image resized to fit inside and centered on gray 127
+fn deepseek_plan(image: &RgbImage, maximum: usize) -> Picture {
+    const P: f64 = 14.;
+    const R: f64 = 3.;
+    let tokens = |bh: u32, bw: u32| {
+        let (lh, lw) = (((bh / 14) as f64 / R).ceil() as u32, ((bw / 14) as f64 / R).ceil() as u32);
+        lh * (lw + 1) + 2
+    };
+    let (mut w, mut h) = (image.width() as f64, image.height() as f64);
+    let min_pixels = 295936.;
+    if w * h < min_pixels {
+        let ratio = (min_pixels / (w * h)).sqrt();
+        w = (w * ratio).floor();
+        h = (h * ratio).floor();
+    }
+    let (mut bw, mut bh) = (((w / P).ceil() * P) as u32, ((h / P).ceil() * P) as u32);
+    let maximum = maximum as f64;
+    if tokens(bh, bw) as f64 > maximum {
+        let ratio = h / w;
+        let max_w = ((maximum - 2.) / ratio + 0.25).sqrt() - 0.5;
+        let max_h = max_w * ratio;
+        let cell = P * R;
+        if max_w < 1. {
+            (bh, bw) = ((((maximum - 2.) / 2.).floor() * cell) as u32, cell as u32);
+        } else if max_h < 1. {
+            (bh, bw) = (cell as u32, ((maximum - 3.) * cell) as u32);
+        } else {
+            let beta = (max_w.floor() * cell / w).min(max_h.floor() * cell / h);
+            (bh, bw) = (((h * beta / P).floor() * P) as u32, ((w * beta / P).floor() * P) as u32);
+        }
+    }
+    // PIL's ImageOps.pad: the image contained (round half to even), pasted centered
+    let (iw, ih) = (image.width() as f64, image.height() as f64);
+    let (mut nw, mut nh) = (bw, bh);
+    if iw / ih > bw as f64 / bh as f64 {
+        nh = (ih / iw * bw as f64).round_ties_even() as u32;
+    } else if iw / ih < bw as f64 / bh as f64 {
+        nw = (iw / ih * bh as f64).round_ties_even() as u32;
+    }
+    let inner = resize(image, nw.max(1), nh.max(1));
+    let (ox, oy) = (((bw - nw.max(1)) as f64 * 0.5).round_ties_even() as usize, ((bh - nh.max(1)) as f64 * 0.5).round_ties_even() as usize);
+    let mut rgb = vec![127u8; bw as usize * bh as usize * 3];
+    for y in 0..nh.max(1) as usize {
+        let row = &inner[y * nw.max(1) as usize * 3..(y + 1) * nw.max(1) as usize * 3];
+        let at = ((y + oy) * bw as usize + ox) * 3;
+        rgb[at..at + row.len()].copy_from_slice(row);
+    }
+    Picture {
+        position: 0,
+        nx: tokens(bh, bw),
+        ny: 1,
+        w: bw,
+        h: bh,
+        rgb,
+    }
+}
+
+pub async fn prepare(part: &Value, maximum: usize, deepseek: bool) -> Result<Picture> {
     let url = part
         .get("image_url")
         .or_else(|| part.get("image"))
@@ -48,6 +112,9 @@ pub async fn prepare(part: &Value, maximum: usize) -> Result<Picture> {
             w > 0 && h > 0 && maximum >= 8,
             "Invalid image dimensions or token limit"
         );
+        if deepseek {
+            return Ok(deepseek_plan(&image, maximum));
+        }
         let (w, h) = (w as f64, h as f64);
         let (mut wb, mut hb) = (
             ((w / 32. + 0.5).floor() as u32).max(1) * 32,
@@ -66,6 +133,8 @@ pub async fn prepare(part: &Value, maximum: usize) -> Result<Picture> {
             position: 0,
             nx: wb / 32,
             ny: hb / 32,
+            w: wb,
+            h: hb,
             rgb: resize(&image, wb, hb),
         })
     })

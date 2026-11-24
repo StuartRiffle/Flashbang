@@ -507,8 +507,8 @@ impl Backend {
                 picture.position as u32,
                 picture.nx,
                 picture.ny,
-                picture.nx * 32,
-                picture.ny * 32,
+                picture.w,
+                picture.h,
             ] {
                 body.extend_from_slice(&word.to_le_bytes());
             }

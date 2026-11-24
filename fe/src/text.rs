@@ -125,17 +125,168 @@ pub struct ToolText {
     active: Option<Value>,
     pub content: String,
     pub calls: Vec<Value>,
+    // DeepSeek's DSML: a <｜DSML｜ calls> block of invokes, each call's arguments streamed as they come
+    dsml: bool,
+    in_block: bool,
 }
 
+// DSML's tags (encoding/encoding.py in DeepSeek's model repositories)
+const DSML_START: &str = "<｜DSML｜ calls>";
+const DSML_END: &str = "</｜DSML｜ calls>";
+const DSML_INVOKE: &str = "<｜DSML｜ invoke name=\"";
+const DSML_INVOKE_END: &str = "</｜DSML｜ invoke>";
+const DSML_PARAM: &str = "<｜DSML｜ parameter name=\"";
+const DSML_PARAM_END: &str = "</｜DSML｜ parameter>";
+
 impl ToolText {
-    pub fn new(tools: Vec<Value>) -> Self {
+    pub fn new(tools: Vec<Value>, dsml: bool) -> Self {
         Self {
             tools,
             pending: String::new(),
             active: None,
             content: String::new(),
             calls: Vec::new(),
+            dsml,
+            in_block: false,
         }
+    }
+
+    // one DSML invoke, from after `name="` to before its end tag: the call (arguments: string="true" values as strings,
+    // the others as JSON)
+    fn parse_dsml(&self, body: &str) -> Result<(String, String)> {
+        let invalid = || ApiError::model("Model emitted an invalid tool call");
+        let (name, mut rest) = body.split_once("\">").ok_or_else(invalid)?;
+        let schema = self
+            .tools
+            .iter()
+            .find(|t| t["function"]["name"] == name)
+            .map(|t| &t["function"]["parameters"]["properties"]);
+        let mut args = Map::new();
+        while let Some(p) = rest.trim_start().strip_prefix(DSML_PARAM) {
+            let (key, p) = p.split_once("\" string=\"").ok_or_else(invalid)?;
+            let (string, p) = p.split_once("\">").ok_or_else(invalid)?;
+            let (raw, p) = p.split_once(DSML_PARAM_END).ok_or_else(invalid)?;
+            let value = if string == "true" {
+                json!(raw)
+            } else {
+                parameter_value(schema.map(|s| &s[key]).unwrap_or(&Value::Null), raw)
+                    .map_err(|_| ApiError::model(format!("Invalid JSON for tool parameter {key}")))?
+            };
+            if args.insert(key.into(), value).is_some() {
+                return Err(ApiError::model(format!("Duplicate tool parameter {key}")));
+            }
+            rest = p;
+        }
+        if !rest.trim().is_empty() {
+            return Err(invalid());
+        }
+        Ok((name.to_owned(), Value::Object(args).to_string()))
+    }
+
+    // an unfinished invoke's call so far, a prefix of parse_dsml's: its finished parameters, then an open string one
+    // up to a possible end tag
+    fn preview_dsml(&self, body: &str) -> Option<(String, String)> {
+        let (name, mut rest) = body.split_once("\">")?;
+        let schema = self
+            .tools
+            .iter()
+            .find(|t| t["function"]["name"] == name)
+            .map(|t| &t["function"]["parameters"]["properties"]);
+        let mut args = "{".to_owned();
+        let mut count = 0;
+        while let Some(p) = rest.trim_start().strip_prefix(DSML_PARAM) {
+            let Some((key, p)) = p.split_once("\" string=\"") else {
+                break;
+            };
+            let Some((string, p)) = p.split_once("\">") else {
+                break;
+            };
+            let (value, next) = match p.split_once(DSML_PARAM_END) {
+                Some((raw, next)) if string == "true" => (json!(raw).to_string(), Some(next)),
+                Some((raw, next)) => (
+                    parameter_value(schema.map(|s| &s[key]).unwrap_or(&Value::Null), raw).ok()?.to_string(),
+                    Some(next),
+                ),
+                None if string == "true" => {
+                    let mut value = json!(&p[..p.len() - suffix_overlap(p, DSML_PARAM_END)]).to_string();
+                    value.pop();
+                    (value, None)
+                }
+                None => break,
+            };
+            if count > 0 {
+                args.push(',');
+            }
+            args.push_str(&json!(key).to_string());
+            args.push(':');
+            args.push_str(&value);
+            count += 1;
+            let Some(next) = next else {
+                break;
+            };
+            rest = next;
+        }
+        Some((name.to_owned(), args))
+    }
+
+    fn push_dsml(&mut self, final_piece: bool) -> Result<(String, Vec<Value>)> {
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        loop {
+            if !self.in_block {
+                let Some(start) = self.pending.find(DSML_START).filter(|_| !self.tools.is_empty()) else {
+                    // hold a possible start tag, and the newlines that come before it, until it is unambiguous
+                    let hold = if final_piece || self.tools.is_empty() {
+                        0
+                    } else {
+                        let tag = suffix_overlap(&self.pending, DSML_START);
+                        let body = &self.pending[..self.pending.len() - tag];
+                        tag + body.len() - body.trim_end_matches('\n').len()
+                    };
+                    let tail = self.pending.split_off(self.pending.len() - hold);
+                    content.push_str(&std::mem::replace(&mut self.pending, tail));
+                    break;
+                };
+                content.push_str(self.pending[..start].trim_end_matches('\n'));
+                self.pending.drain(..start + DSML_START.len());
+                self.in_block = true;
+            }
+            let body = self.pending.trim_start();
+            if let Some(rest) = body.strip_prefix(DSML_END) {
+                self.pending = rest.to_owned();
+                self.in_block = false;
+                continue;
+            }
+            if let Some(inner) = body.strip_prefix(DSML_INVOKE) {
+                let Some(end) = inner.find(DSML_INVOKE_END) else {
+                    if final_piece {
+                        return Err(ApiError::model("Model emitted an incomplete tool call"));
+                    }
+                    // an unknown tool is not streamed: it fails once complete
+                    if let Some((name, args)) = self
+                        .preview_dsml(inner)
+                        .filter(|(name, _)| self.tools.iter().any(|t| t["function"]["name"] == *name))
+                    {
+                        calls.extend(self.emit(&name, &args)?);
+                    }
+                    break;
+                };
+                let (name, args) = self.parse_dsml(&inner[..end])?;
+                let rest = inner[end + DSML_INVOKE_END.len()..].to_owned();
+                calls.extend(self.emit(&name, &args)?);
+                self.calls.push(self.active.take().unwrap());
+                self.pending = rest;
+                continue;
+            }
+            // not a tag yet: wait for one, unless the text can no longer become one
+            let undecided = DSML_END.starts_with(body) || DSML_INVOKE.starts_with(body);
+            if final_piece || !undecided {
+                return Err(ApiError::model("Model emitted an invalid tool call"));
+            }
+            break;
+        }
+        self.content.push_str(&content);
+        Ok((content, calls))
     }
     fn parse(&self, body: &str) -> Result<Value> {
         let invalid = || ApiError::model("Model emitted an invalid tool call");
@@ -205,6 +356,9 @@ impl ToolText {
         const START: &str = "<tool_call>";
         const END: &str = "</tool_call>";
         self.pending.push_str(text);
+        if self.dsml {
+            return self.push_dsml(final_piece);
+        }
         let mut content = String::new();
         let mut calls = Vec::new();
         while !self.pending.is_empty() {
@@ -275,7 +429,7 @@ impl ToolText {
             return self.push(text, true);
         }
         let result = self.push(text, false)?;
-        if !self.pending.starts_with("<tool_call>") {
+        if !self.pending.starts_with("<tool_call>") && !self.in_block {
             let (tail, calls) = self.push("", true)?;
             return Ok((result.0 + &tail, [result.1, calls].concat()));
         }

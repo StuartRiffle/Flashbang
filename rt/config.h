@@ -151,14 +151,16 @@ struct Config {
         add("vision_gpu", "-1", "restart", "Model and server", "int", "",
             "the GPU the vision encoder runs on, between that GPU's steps (-1: the one with the most SMs)");
         add("stats", "", "restart", "Model and server", "str", "",
-            "routing statistics for the expert cache (empty: expert-stats.bin next to the model)");
+            "routing statistics for the expert cache (empty: expert-stats.bin next to the model; other models than QFN: "
+            "expert-stats-<id>.bin)");
         add("promote", "1", "live", "Model and server", "bool", "",
             "CPU policy: swap hot experts into the GPU cache alongside the steps (off: the same residency every run, for A/B tests)");
         add("expert_policy", "cpu", "restart", "Caches", "choice", "cpu,upload,hybrid",
             "QFN experts the GPU cache misses: computed on the CPU, uploaded to the GPU on demand, or uploaded only for steps with a "
             "long prompt segment (hybrid)");
         add("expert_preload_all", "0", "restart", "Caches", "bool", "",
-            "QFN: load every expert into immutable DRAM before serving, bypassing expert_dram_mib and its cache");
+            "load every expert into immutable DRAM before serving, bypassing expert_dram_mib and its cache (off by itself when they "
+            "do not fit in RAM beside a reserve)");
         add("expert_upload_min", "128", "restart", "Caches", "int", "",
             "tokens in one prompt segment to use expert_prefill_rows when set; hybrid policy also requires this length before uploading");
         add("expert_upload_rows", "1", "restart", "Caches", "int", "",
@@ -177,7 +179,8 @@ struct Config {
         add("expert_dram_mib", "16384", "live", "Caches", "int", "",
             "DRAM cache of expert bundles, MiB in all, split evenly over CPU domains (CPU policy: a prompt's misses evict the lowest DRAM "
             "scores, decode's the least recent, and a promotion's demoted expert comes back from the GPU); expert_host_copies also retains "
-            "uploaded experts here (0: read misses from the file; ignored with expert_preload_all)");
+            "uploaded experts here (0: read misses from the file; -1: auto, every CPU expert as far as RAM allows beside the other "
+            "caches and a reserve of an eighth of RAM, at least 16 GiB: DSF's default; ignored with expert_preload_all)");
         add("ngram_dram_mib", "4096", "restart", "Caches", "int", "",
             "DRAM cache of n-gram table rows, MiB (0: read from the file every time); with a preload and room for the whole table, the "
             "table itself");
@@ -359,6 +362,18 @@ struct Config {
                 if (ok)
                     per[sec][p->key] = cv;
             }
+        }
+    }
+
+    // a model's own defaults ("key value; .."), for the settings nothing else set
+    void model_defaults(const string& list) {
+        std::istringstream in(list);
+        for (string item; std::getline(in, item, ';');) {
+            std::istringstream kv(item);
+            string k, v;
+            kv >> k >> v;
+            if (Setting* p = find(k); p && p->src == "default")
+                p->val = p->def = v;
         }
     }
 

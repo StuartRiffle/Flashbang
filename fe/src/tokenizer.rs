@@ -14,6 +14,8 @@ pub struct Tokens {
     pub vocab: usize,
     // tokens that end inside a character (alone they decode to U+FFFD), ascending: a reasoning budget waits past them
     pub partial: Vec<u32>,
+    // DeepSeek's DSML tool calls (its template writes them) rather than Qwen's <tool_call> blocks
+    pub dsml: bool,
 }
 
 impl Tokens {
@@ -74,6 +76,7 @@ impl Tokens {
             },
         );
         env.add_filter("tojson", to_json);
+        let dsml = template.contains("｜DSML｜");
         env.add_template_owned("chat", template)?;
         let vocab = tokenizer.get_vocab_size(true);
         let partial = (0..vocab as u32)
@@ -85,7 +88,13 @@ impl Tokens {
             eos,
             vocab,
             partial,
+            dsml,
         })
+    }
+
+    // the prompt opens the model's reasoning: Qwen's generation prompt ends "<think>\n", DeepSeek's "<think>"
+    pub fn opens_thinking(prompt: &str) -> bool {
+        prompt.ends_with("<think>\n") || prompt.ends_with("<think>")
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
@@ -100,7 +109,10 @@ impl Tokens {
     }
 
     pub fn chat_keeps(&self, ids: &[u32]) -> Vec<u32> {
-        let start = self.tokenizer.token_to_id("<|im_start|>");
+        let start = self
+            .tokenizer
+            .token_to_id("<|im_start|>")
+            .or_else(|| self.tokenizer.token_to_id("<｜User｜>"));
         match ids.iter().rposition(|id| Some(*id) == start) {
             Some(n) if n >= 256 => vec![n as u32, ids.len() as u32],
             _ => Vec::new(),

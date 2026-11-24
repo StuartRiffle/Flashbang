@@ -25,6 +25,8 @@
 #include "../src/profiler.h"   // FB_PROF=<file>: bench samples every thread in its timed phase
 #endif
 #include "dense.h"
+#include "dsf.h"
+#include "dsf_vision.h"
 #include "config.h"
 #include "net.h"
 #include "inspect.h"
@@ -43,6 +45,56 @@
 
 Glue g_glue = glue_base();
 
+// What the conductor's expert-model code paths need of a model: its stages' types and shape, the bytes the UI's KV
+// viewers and the automatic slot count go by, and where a layer split may fall. QFN's (the dense models go through its
+// paths with their own dn:: stages) and DSF's (rt/dsf.h).
+struct QfnArch {
+    using Model = qfn::Model;
+    using Pipe = qfn::Pipe;
+    using XC = ExpertCache;
+    using Vision = vis::Encoder;
+    static constexpr bool qfn = true;
+    static constexpr const char* kind = "qfn";
+    static constexpr int NL = qfn::NL, NE = qfn::NE, TOPK = qfn::TOPK, NV = qfn::NV, D = qfn::D;
+    // a token's K and V; a page's indexer region; a slot's recurrent state (GDN states, conv tails in f32, the n-gram history)
+    static size_t token_bytes(int kvt) { return (size_t)qfn::NATT * 2 * qfn::AKV * qfn::AD * kv_bytes(kvt); }
+    static size_t page_extra() { return (size_t)qfn::NATT * IPAGE * 4; }
+    static size_t slot_bytes(int sfmt, int) {
+        return (size_t)qfn::NGDN * qfn::GV * qfn::GD * qfn::GD * (sfmt ? 2 : 4) + ((size_t)qfn::NGDN * 3 * qfn::QKV + 9 * qfn::DR) * 4;
+    }
+    // what a slot costs over the GPUs, for the automatic slot count: its GDN state and 12 KV pages
+    static size_t slot_auto(int sfmt, int kvt, int ndev) {
+        return (size_t)qfn::NGDN * (3 * qfn::QKV * 4 + (size_t)qfn::GV * qfn::GD * qfn::GD * (sfmt ? 2 : 4)) / ndev +
+               (size_t)qfn::NATT * 12 * KP * qfn::AKV * qfn::AD * 2 * kv_bytes(kvt) / ndev;
+    }
+    static bool cut_ok(const Model&, int) { return true; }
+    static const char* gemv_weight() { return "attn_qkv"; }
+};
+
+struct DsfArch {
+    using Model = dsf::Model;
+    using Pipe = dsf::Pipe;
+    using XC = dsf::XCache;
+    using Vision = dsf::Vision;
+    static constexpr bool qfn = false;
+    static constexpr const char* kind = "dsf";
+    static constexpr int NL = dsf::NL, NE = dsf::NE, TOPK = dsf::TOPK, NV = dsf::NV, D = dsf::D;
+    // a token's latents and index keys over the KV sources (layers 2, 8, 14 at 2:1, 20 at 1:1); a slot's window rings
+    // and compressor tails
+    static size_t token_bytes(int kvt) { return (size_t)(3 * (dsf::AD + dsf::ID) / 2 + dsf::AD + dsf::ID) * kv_bytes(kvt); }
+    static size_t page_extra() { return 0; }
+    static size_t slot_bytes(int, int kvt) { return (size_t)dsf::NL * dsf::RING * dsf::AD * kv_bytes(kvt) + 3 * 2 * dsf::AD * 4; }
+    static size_t slot_auto(int sfmt, int kvt, int ndev) { return (slot_bytes(sfmt, kvt) + 12 * KP * token_bytes(kvt)) / ndev; }
+    // a stage boundary at layer b: no layer from b on reads the latents, picks or candidate blocks of a layer before it
+    static bool cut_ok(const Model& m, int b) {
+        for (int l = b; l < dsf::NL; l++)
+            if (m.ratio[l] && (m.kvsrc[l] < b || m.topsrc[l] < b || (m.cand >= 0 && m.cand < b && l > m.cand)))
+                return false;
+        return true;
+    }
+    static const char* gemv_weight() { return "attn_q_b"; }
+};
+
 // this process's CPU time, user + kernel, all threads
 static double cpu_seconds() {
 #ifdef _WIN32
@@ -56,6 +108,32 @@ static double cpu_seconds() {
     getrusage(RUSAGE_SELF, &r);
     return r.ru_utime.tv_sec + r.ru_stime.tv_sec + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) * 1e-6;
 #endif
+}
+
+// the machine's RAM: available now (free and reclaimable) and in all, bytes
+static void host_memory(size_t& avail, size_t& total) {
+#ifdef _WIN32
+    MEMORYSTATUSEX m{ sizeof(m) };
+    GlobalMemoryStatusEx(&m);
+    avail = (size_t)m.ullAvailPhys;
+    total = (size_t)m.ullTotalPhys;
+#else
+    avail = total = 0;
+    std::ifstream f("/proc/meminfo");
+    for (string k, unit; f >> k;) {
+        size_t v = 0;
+        f >> v >> unit;
+        if (k == "MemAvailable:")
+            avail = v << 10;
+        else if (k == "MemTotal:")
+            total = v << 10;
+    }
+#endif
+}
+
+// what to keep free of RAM beside the engine: an eighth of it, at least 16 GiB (the OS, the other programs, no paging)
+static size_t ram_reserve(size_t total) {
+    return std::max<size_t>(16ull << 30, total / 8);
 }
 
 // Windows (WDDM): per GPU, this process's video memory budget and usage. The OS keeps part of each GPU out of the
@@ -132,7 +210,7 @@ static string hello_json(const string& mode, const string& extra) {
 struct Pump {
     Net& net;
     CpuPool* pool = nullptr;   // the CPU workers: a hop is between a GPU lane and any of its queues
-    ExpertCache* xc = nullptr;
+    ExpertCounts* xc = nullptr;
     function<string()> cache_stats;
     function<string()> graph_stats;   // per GPU: its graph cache blocked (VRAM), kernel launches without a graph
     function<string()> wddm_stats;    // per GPU: the WDDM video memory budget and usage (Windows; empty: none)
@@ -443,6 +521,9 @@ static const ModelInfo* identify(const fbr::Model& m) {
         return find_model(Arch::DENSE, width, layers);
     }
 
+    if (m.find("blk.0.attn_q_a.weight"))
+        return find_model(Arch::DSF, width, (int)m.hpi("deepseek41.block_count"));
+
     if (m.find("blk.0.ffn_gate_exps.weight"))
         return find_model(Arch::QFN, width, (int)m.hpi("qwen4exp.block_count"));
 
@@ -489,24 +570,25 @@ static vector<Golden> read_goldens(const string& path) {
     return r;
 }
 
-// The startup GEMV benchmark on each GPU, over the qkv weights of up to 12 GDN layers (~130 MB, more than any L2): ms
-// per weight matrix at 4 rows (the GEMV or the MMA, as the engine picks) and with the GEMV at 8 rows
-static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, vector<double>& gemv8_ms) {
+// The startup GEMV benchmark on each GPU, over the qkv weights of up to 12 GDN layers (~130 MB, more than any L2; DSF:
+// the q_b weights, ~350 MB): ms per weight matrix at 4 rows (the GEMV or the MMA, as the engine picks) and with the GEMV
+// at 8 rows
+static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, vector<double>& gemv8_ms, const string& name = "attn_qkv") {
     // of one format: the first layer's (a Q4_K_M file mixes q4_K and q6_K layers), or with fewer than 12 layers of it
     // the most common (a mixed-precision file varies it more)
     map<int, vector<const fbr::Tensor*>> by;
     for (int l = 0;; l++) {
-        if (l % 4 == 3)
-            continue;
+        if (name == "attn_qkv" && l % 4 == 3)
+            continue;   // an attention layer
 
-        const fbr::Tensor* q = tc.model.find("blk." + to_string(l) + ".attn_qkv.weight");
+        const fbr::Tensor* q = tc.model.find("blk." + to_string(l) + "." + name + ".weight");
         if (!q)
             break;
 
         by[q->type].push_back(q);
     }
 
-    vector<const fbr::Tensor*> ts = by[tc.model.get("blk.0.attn_qkv.weight").type];
+    vector<const fbr::Tensor*> ts = by[tc.model.get("blk.0." + name + ".weight").type];
     if (ts.size() < 12)
         ts = std::max_element(by.begin(), by.end(), [](auto& x, auto& y) { return x.second.size() < y.second.size(); })->second;
     ts.resize(std::min<size_t>(ts.size(), 12));
@@ -685,8 +767,10 @@ int main(int argc, char** argv) {
     // once it is open)
     const string package = cfg.s("model").substr(cfg.s("model").find_last_of("/\\") + 1);
     for (const ModelInfo* m : kModels)
-        if (package.rfind(string(m->stem) + "-", 0) == 0 && package.ends_with(".flashbang.zip"))
+        if (package.rfind(string(m->stem) + "-", 0) == 0 && package.ends_with(".flashbang.zip")) {
+            cfg.model_defaults(m->defaults);
             cfg.use_model(m->id);
+        }
     if (!had_file)
         cfg.save();
     string own;   // the section's settings in force
@@ -876,11 +960,14 @@ int main(int argc, char** argv) {
     if (cfg.model != info->id)
         printf("settings: %s is not named as %s's packages (%s-<quant>.flashbang.zip), so its section of the file does not apply%s\n",
                package.c_str(), info->id, info->stem, cfg.model.empty() ? "" : (" (" + cfg.model + "'s does)").c_str());
+    // the rest is the same code for every model: the expert models' own parts come from their arch (QfnArch, DsfArch)
+    auto run = [&](auto arch) -> int {
+    using A = decltype(arch);
     const bool dense = info->arch == Arch::DENSE;
     if (dense)
         dn::shape(info->shape);
     printf("model: %s, %d layers of %d\n", info->name, info->shape.layers, info->shape.width);
-    if (dense && mode == "kbench") {
+    if ((dense || !A::qfn) && mode == "kbench") {
         fprintf(stderr, "%s: QFN only\n", mode.c_str());
         return 1;
     }
@@ -891,7 +978,9 @@ int main(int argc, char** argv) {
     // the MTP draft layer: its tensors join the model's (on the last GPU, beside the head)
     bool has_mtp = false;
     vector<int> dvoc;   // its draft head's token subset
-    if (cfg.b("mtp") && mode != "kbench") {
+    if (!A::qfn && cfg.b("mtp"))
+        printf("MTP: the package's DSpark drafter is not run yet, drafts off\n");
+    if (cfg.b("mtp") && mode != "kbench" && A::qfn) {
         if (dense) {   // the model's own nextn layer
             const string nx = "blk." + to_string(dn::NL);
             has_mtp = tc.model.find(nx + ".nextn.eh_proj.weight") != nullptr;
@@ -929,7 +1018,7 @@ int main(int argc, char** argv) {
     const int nbuf = dense ? 2 : qfn::mtp_depth + 1;   // a drafting slot's recurrent-state buffers
 
     // The vision encoder in the archive (or beside a loose manifest); its projection must match the model's width.
-    vis::Encoder venc;
+    typename A::Vision venc;
     size_t vis_bytes = 0;   // its weights and workspace (0: no vision)
     if ((mode == "serve" || mode == "vision") && cfg.b("vision")) {
         const string vp = fbr::model_part(manifest, "vision");
@@ -953,8 +1042,8 @@ int main(int argc, char** argv) {
         venc.max_tok = std::max(8, cfg.i("vision_max_tokens"));
         if (venc.load(vp, direct))
             vis_bytes = venc.bytes();
-        if (vis_bytes && venc.nout != (dense ? dn::D : qfn::D)) {
-            printf("vision: %s projects to %d, the model is %d wide\n", vp.c_str(), venc.nout, dense ? dn::D : qfn::D);
+        if (vis_bytes && venc.nout != (dense ? dn::D : A::D)) {
+            printf("vision: %s projects to %d, the model is %d wide\n", vp.c_str(), venc.nout, dense ? dn::D : A::D);
             vis_bytes = 0;
         }
 
@@ -1000,17 +1089,21 @@ int main(int argc, char** argv) {
     // ---- layer split and expert residency: the free VRAM of each GPU, less its reserve, dense weights and stage
     // buffers, holds experts. Default split: layers in proportion to each GPU's speed on a decode-sized GEMV over real
     // weights.
-    ExpertCache xc;
+    typename A::XC xc;
     xc.full = cfg.b("expert_preload_all");
     xc.upload = cfg.s("expert_policy") == "upload" || cfg.s("expert_policy") == "hybrid";
     xc.hybrid = cfg.s("expert_policy") == "hybrid";
+    if (!A::qfn && xc.upload) {
+        printf("expert_policy %s: DSF runs the cpu policy\n", cfg.s("expert_policy").c_str());
+        xc.upload = xc.hybrid = false;
+    }
     xc.keep_host = xc.upload && cfg.b("expert_host_copies");
     xc.min_rows = std::max(1, cfg.i("expert_upload_rows"));
     xc.min_prefill = std::max(1, cfg.i("expert_upload_min"));
     xc.prefill_rows = std::max(0, cfg.i("expert_prefill_rows"));
     vector<size_t> cap(ndev, 0);           // per GPU: its expert cache
     vector<size_t> freeb(ndev);            // per GPU: its free VRAM
-    vector<size_t> dl(qfn::NL + 1, 0);     // QFN: dense bytes per layer, [NL]: the head
+    vector<size_t> dl(A::NL + 1, 0);     // QFN: dense bytes per layer, [NL]: the head
     function<vector<size_t>()> caps;       // QFN: each GPU's expert cache under the current settings
     function<vector<int>()> gpu_of;        // QFN: each layer's GPU
     function<void()> grow_slots = [] {};   // QFN, auto slots: more when every expert fits
@@ -1020,8 +1113,7 @@ int main(int argc, char** argv) {
     // about 1/8 of the smallest GPU's free VRAM (or its limit), at most 32: 8 a wave at 4 waves, one GEMV pass (16 slots
     // made 4-token steps; 32 measured 22% more tokens/s under load, 48 less: two passes, fewer resident experts)
     auto auto_slots = [&] {
-        const size_t per = (size_t)qfn::NGDN * (3 * qfn::QKV * 4 + (size_t)qfn::GV * qfn::GD * qfn::GD * (sfmt ? 2 : 4)) / ndev +
-                           (size_t)qfn::NATT * 12 * KP * qfn::AKV * qfn::AD * 2 * kv_bytes(kvt) / ndev;
+        const size_t per = A::slot_auto(sfmt, kvt, ndev);
         size_t f = SIZE_MAX;
         for (int d = 0; d < ndev; d++) {
             const int lim = per_gpu(vram_limit, d, 0);
@@ -1081,7 +1173,7 @@ int main(int argc, char** argv) {
 
     const bool mtp_auto = dense && cfg.i("mtp_streams") <= 0;
     if ((ndev > 1 && auto_split) || mtp_auto)
-        bench_gemv(tc, ndev, gemv_ms, gemv8_ms);
+        bench_gemv(tc, ndev, gemv_ms, gemv8_ms, A::gemv_weight());
     if (mtp_auto) {
         // a dense model's drafts pay at every load unless a GPU's 8-row GEMV is compute bound (a power-capped GPU: there
         // drafts pay only up to about 6 streams)
@@ -1167,6 +1259,18 @@ int main(int argc, char** argv) {
 
     if (!dense) {
         xc.init(tc.model);
+        if (xc.full) {   // every expert in DRAM only when they fit beside the reserve
+            size_t avail, total, all = 0;
+            host_memory(avail, total);
+            for (auto& y : xc.L)
+                all += (size_t)A::NE * y.bytes;
+            if (all + ram_reserve(total) > avail) {
+                xc.full = false;
+                printf("expert_preload_all: %.1f GiB of experts do not fit in %.1f GiB of available RAM beside a %.0f GiB reserve; "
+                       "a DRAM cache instead\n",
+                       all / 1073741824.0, avail / 1073741824.0, ram_reserve(total) / 1073741824.0);
+            }
+        }
         {   // the n-gram rows: the whole table when the cache holds it and it is preloaded, else an LRU of rows
             const fbr::Tensor& tab = tc.model.get("per_layer_token_embd.weight");
             const size_t ncap = (size_t)std::max(0, cfg.i("ngram_dram_mib")) << 20;
@@ -1177,7 +1281,7 @@ int main(int argc, char** argv) {
         }
 
         if (stats.empty())
-            stats = manifest.substr(0, manifest.find_last_of("/\\") + 1) + "expert-stats.bin";
+            stats = manifest.substr(0, manifest.find_last_of("/\\") + 1) + (A::qfn ? "expert-stats.bin" : "expert-stats-" + string(info->id) + ".bin");
         xc.load(stats);
         for (int d = 0; d < ndev; d++) {
             size_t tot;
@@ -1192,7 +1296,7 @@ int main(int argc, char** argv) {
         set_n2();
         for (auto& [name, t] : tc.model.t)
             if (TensorCache::dense(name))
-                dl[name.rfind("blk.", 0) == 0 ? atoi(name.c_str() + 4) : qfn::NL] += (t.size + 255) / 256 * 256 + 64;
+                dl[name.rfind("blk.", 0) == 0 ? atoi(name.c_str() + 4) : A::NL] += (t.size + 255) / 256 * 256 + 64;
 
         // the expert cache per GPU: what is free less the reserve, the dense weights, workspaces and state; within the
         // GPU's VRAM limit and expert cap
@@ -1200,14 +1304,14 @@ int main(int argc, char** argv) {
             vector<size_t> c(ndev);
             for (int d = 0; d < ndev; d++) {
                 const int a = bnd[d], b = bnd[d + 1];
-                qfn::Model qm(tc, nullptr, nullptr, &xc, a, b, slots);
+                typename A::Model qm(tc, nullptr, nullptr, &xc, a, b, slots);
                 qm.npage = pages_for(slots);
                 qm.kvt = kvt;
                 qm.sfmt = sfmt;
                 qm.n2 = n2;
-                qm.has_mtp = has_mtp && b == qfn::NL;
+                qm.has_mtp = has_mtp && b == A::NL;
                 qm.dvoc = dvoc;
-                size_t used = waves * qm.vram_bytes() + qm.state_bytes() + (d == ndev - 1 ? dl[qfn::NL] : 0) + (size_t)qfn::NL * 4096 +
+                size_t used = waves * qm.vram_bytes() + qm.state_bytes() + (d == ndev - 1 ? dl[A::NL] : 0) + (size_t)A::NL * 4096 +
                               (d == venc.dev ? vis_bytes : 0);
                 for (int l = a; l < b; l++)
                     used += dl[l];
@@ -1224,8 +1328,8 @@ int main(int argc, char** argv) {
         };
 
         gpu_of = [&] {
-            vector<int> g(qfn::NL);
-            for (int l = 0; l < qfn::NL; l++)
+            vector<int> g(A::NL);
+            for (int l = 0; l < A::NL; l++)
                 g[l] = stage_of(l);
             return g;
         };
@@ -1235,19 +1339,31 @@ int main(int argc, char** argv) {
         double hl = 0;
         if (ndev > 1 && auto_split) {
             double lb = 0;
-            for (int l = 0; l < qfn::NL; l++)
-                lb += dl[l] + qfn::NE * (1 - std::pow(1 - (double)qfn::TOPK / qfn::NE, 16)) * xc.L[l].bytes;
-            hl = (double)tc.model.get("output.weight").size * qfn::NL / lb;
+            for (int l = 0; l < A::NL; l++)
+                lb += dl[l] + A::NE * (1 - std::pow(1 - (double)A::TOPK / A::NE, 16)) * xc.L[l].bytes;
+            hl = (double)tc.model.get("output.weight").size * A::NL / lb;
             printf("decode GEMV (attn_qkv of 12 layers, 4 rows): %s; the head as %.1f layers\n", gemv_str().c_str(), hl);
         }
 
-        set_bounds(qfn::NL, hl);
+        set_bounds(A::NL, hl);
+        if constexpr (!A::qfn) {   // DSF: each stage boundary where no later layer reads an earlier stage's latents or picks
+            typename A::Model probe(tc, nullptr, nullptr, &xc, 0, A::NL, 1);
+            for (size_t d = 1; d + 1 < bnd.size(); d++) {
+                int best = -1;
+                for (int c = bnd[d - 1] + 1; c < A::NL; c++)
+                    if (A::cut_ok(probe, c) && (best < 0 || std::abs(c - bnd[d]) < std::abs(best - bnd[d])))
+                        best = c;
+                if (best != bnd[d])
+                    printf("split: GPU%zu from layer %d, not %d (a KV source and the layers reading it share a GPU)\n", d, best, bnd[d]);
+                bnd[d] = best;
+            }
+        }
 
         // every expert of GPU d's layers, and 1 GB
         auto need = [&xc, &bnd](int d) {
-            size_t n = (size_t)qfn::NL * 4096 + (1ull << 30);
+            size_t n = (size_t)A::NL * 4096 + (1ull << 30);
             for (int l = bnd[d]; l < bnd[d + 1]; l++)
-                n += (size_t)qfn::NE * xc.L[l].bytes;
+                n += (size_t)A::NE * xc.L[l].bytes;
             return n;
         };
 
@@ -1280,16 +1396,16 @@ int main(int argc, char** argv) {
         // the residency: the hottest experts that fit
         cap = caps();
         xc.fill(gpu_of(), cap, true);
-        for (int l = 0; l < qfn::NL; l++)
+        for (int l = 0; l < A::NL; l++)
             xc.L[l].gpu = stage_of(l);
         const uint64_t tot = xc.total();
         uint64_t hit = 0;
-        for (int l = 0; l < qfn::NL; l++)
+        for (int l = 0; l < A::NL; l++)
             for (int e : xc.L[l].ex)
                 if (e >= 0)
-                    hit += xc.cnt[l * qfn::NE + e];
+                    hit += xc.cnt[l * A::NE + e];
         printf("layers %s; %d waves, %d slots, %d of %d experts resident, %.1f%% of %llu counted routings (%s)\n", ranges().c_str(), waves,
-               slots, xc.resident(), qfn::NL * qfn::NE, tot ? 100.0 * hit / tot : 0.0, (unsigned long long)tot, stats.c_str());
+               slots, xc.resident(), A::NL * A::NE, tot ? 100.0 * hit / tot : 0.0, (unsigned long long)tot, stats.c_str());
     }
 
     tc.assign(bnd);
@@ -1310,7 +1426,7 @@ int main(int argc, char** argv) {
             return dm.state_bytes();
         }
 
-        qfn::Model qm(tc, nullptr, nullptr, &xc, bnd[d], bnd[d + 1], slots);
+        typename A::Model qm(tc, nullptr, nullptr, &xc, bnd[d], bnd[d + 1], slots);
         qm.npage = pages_for(slots);
         qm.kvt = kvt;
         qm.sfmt = sfmt;
@@ -1322,8 +1438,8 @@ int main(int argc, char** argv) {
 
     for (int d = 0; d < ndev; d++) {
         const int a = bnd[d], b = bnd[d + 1];
-        qfn::Model qm(tc, nullptr, nullptr, &xc, a, b, slots);   // their workspaces' sizes
-        qm.has_mtp = has_mtp && b == qfn::NL;
+        typename A::Model qm(tc, nullptr, nullptr, &xc, a, b, slots);   // their workspaces' sizes
+        qm.has_mtp = has_mtp && b == A::NL;
         qm.dvoc = dvoc;
         dn::Model dm(tc, nullptr, nullptr, a, b, slots);
         dm.has_mtp = has_mtp && d == ndev - 1;
@@ -1332,7 +1448,7 @@ int main(int argc, char** argv) {
         vram.push_back(spaces.add("GPU" + to_string(d) + " VRAM", d, weights + work));
         ss.push_back(spaces.add("GPU" + to_string(d) + " state", d, state_bytes(d)));
         if (!dense)
-            xs.push_back(spaces.add("GPU" + to_string(d) + " experts", d, xc.bytes_on(d) + (size_t)qfn::NL * 4096));
+            xs.push_back(spaces.add("GPU" + to_string(d) + " experts", d, xc.bytes_on(d) + (size_t)A::NL * 4096));
         graph_memory[d].space = spaces.add("GPU" + to_string(d) + " graphs/driver", d, 0);
     }
 
@@ -1340,19 +1456,23 @@ int main(int argc, char** argv) {
         venc.place(spaces.add("GPU" + to_string(venc.dev) + " vision", venc.dev, vis_bytes));
     CK(cudaSetDevice(0));
     const size_t stage_pinned = dense ? waves * ((ndev - 1) * dn::Model::pinned_bytes(false) + dn::Model::pinned_bytes(true))
-                                      : waves * ((ndev - 1) * qfn::Model::pinned_bytes(false) + qfn::Model::pinned_bytes(true));
+                                      : waves * ((ndev - 1) * A::Model::pinned_bytes(false) + A::Model::pinned_bytes(true));
     Space* pinned = spaces.add("pinned host", -1, stage_pinned);
-    Space* loading = spaces.add("model load staging", -1, ndev * TensorCache::K * TensorCache::CH);
+    // the load staging ring: K chunks a GPU, each at least an expert bundle (DSF's are larger than TensorCache::CH)
+    size_t ring_ch = TensorCache::CH;
+    for (auto& y : xc.L)
+        ring_ch = std::max(ring_ch, (y.bytes + 4095) / 4096 * 4096);
+    Space* loading = spaces.add("model load staging", -1, ndev * TensorCache::K * ring_ch);
     tc.place(vram);
     if (!dense) {
         xc.place(xs);
         size_t mb = 0;
         for (auto& y : xc.L)
             mb = std::max(mb, (y.bytes + 4095) / 4096 * 4096);
-        const size_t pb = (size_t)ExpertCache::PB * 32;   // per GPU: 2 * PB pairs of int64
-        const size_t back = xc.full ? 0 : ExpertCache::BACK * mb;
-        Space* ps = spaces.add("expert promotion staging", -1, ExpertCache::RING * mb + back + ndev * (pb + 4096));
-        xc.ring = ps->alloc(ExpertCache::RING * mb, "promotion staging", 4096);
+        const size_t pb = (size_t)A::XC::PB * 32;   // per GPU: 2 * PB pairs of int64
+        const size_t back = xc.full ? 0 : A::XC::BACK * mb;
+        Space* ps = spaces.add("expert promotion staging", -1, A::XC::RING * mb + back + ndev * (pb + 4096));
+        xc.ring = ps->alloc(A::XC::RING * mb, "promotion staging", 4096);
         if (back)
             xc.back = ps->alloc(back, "demotion staging", 4096);
         for (int d = 0; d < ndev; d++)
@@ -1361,7 +1481,7 @@ int main(int argc, char** argv) {
 
     vector<uint8_t*> ring;   // per GPU: the load staging ring
     for (int d = 0; d < ndev; d++)
-        ring.push_back(loading->alloc(TensorCache::K * TensorCache::CH, "load staging ring", 4096));
+        ring.push_back(loading->alloc(TensorCache::K * ring_ch, "load staging ring", 4096));
 
     // ---- telemetry and the lanes
     Net net;
@@ -1415,11 +1535,29 @@ int main(int argc, char** argv) {
     vector<unique_ptr<CpuLane>> dlanes;   // per CPU domain: its queue
     for (size_t d = 0; d < dcpus.size(); d++)
         dlanes.push_back(make_unique<CpuLane>(ndev + 2 + (int)d, "CPU d" + to_string(d), &cpool, 1 + (int)d, dworkers[d]));
+    // the expert DRAM cache: expert_dram_mib, or (-1) every CPU expert as far as the RAM available at the start allows
+    // beside the n-gram and snapshot caches (which fill as they go) and the reserve
+    size_t ram_avail = 0, ram_total = 0;
+    host_memory(ram_avail, ram_total);
+    auto expert_dram = [&]() -> size_t {
+        if (cfg.i("expert_dram_mib") >= 0)
+            return (size_t)cfg.i("expert_dram_mib") << 20;
+        size_t cpu = 0;   // the non-resident experts' bundles
+        for (int l = 0; l < A::NL; l++)
+            cpu += (size_t)(A::NE - xc.resident_of(l)) * xc.L[l].bytes;
+        const size_t other = ((size_t)std::max(0, cfg.i("ngram_dram_mib")) + std::max(0, cfg.i("kv_dram_mib"))) << 20;
+        const size_t room = ram_avail > ram_reserve(ram_total) + other ? ram_avail - ram_reserve(ram_total) - other : 0;
+        return std::max<size_t>(std::min(cpu, room), 2ull << 30);
+    };
+
     if (!dense) {
         vector<CpuLane*> v;
         for (auto& l : dlanes)
             v.push_back(l.get());
-        xc.domains(v, (size_t)std::max(0, cfg.i("expert_dram_mib")) << 20);
+        xc.domains(v, expert_dram());
+        if (cfg.i("expert_dram_mib") < 0 && !xc.full)
+            printf("expert DRAM cache (auto): %.1f GiB of %.1f GiB available RAM (%.0f GiB in all, %.0f GiB kept free)\n",
+                   expert_dram() / 1073741824.0, ram_avail / 1073741824.0, ram_total / 1073741824.0, ram_reserve(ram_total) / 1073741824.0);
     }
 
     CpuLane io(ndev + 1, "IO", cfg.i("io_workers") > 0 ? cfg.i("io_workers") : workers);
@@ -1513,14 +1651,14 @@ int main(int argc, char** argv) {
                     float b;
                     memcpy(&t, p.data() + o, 4);
                     memcpy(&b, p.data() + o + 4, 4);
-                    if (t >= 0 && t < qfn::NV && std::isfinite(b))
+                    if (t >= 0 && t < A::NV && std::isfinite(b))
                         r.bias.push_back({ t, b });
                 }
             }
 
             if (p.size() >= o + 16) {   // then a reasoning budget: its tokens, the token that ends reasoning, the close, the
                 const uint32_t* h = (const uint32_t*)(p.data() + o);   // tokens that end inside a character
-                if (p.size() >= o + 16 + ((size_t)h[2] + h[3]) * 4 && h[1] < (uint32_t)qfn::NV) {
+                if (p.size() >= o + 16 + ((size_t)h[2] + h[3]) * 4 && h[1] < (uint32_t)A::NV) {
                     r.think = (int)h[0];
                     r.think_end = (int)h[1];
                     r.close.assign(h + 4, h + 4 + h[2]);
@@ -1539,7 +1677,7 @@ int main(int argc, char** argv) {
     };
 
     net.on_disconnect = [] { g_inbox.wake(); };
-    string memory_info = ",\"memory\":{\"kind\":\"" + string(dense ? "dense" : "qfn") + "\",\"devices\":[";
+    string memory_info = ",\"memory\":{\"kind\":\"" + string(dense ? "dense" : A::kind) + "\",\"devices\":[";
     for (int d = 0; d < ndev; d++) {
         cudaDeviceProp prop;
         char bus[32] = {};
@@ -1552,8 +1690,8 @@ int main(int argc, char** argv) {
 
     size_t expert_bytes = 0;
     if (!dense)
-        for (int l = 0; l < qfn::NL; l++)
-            expert_bytes += xc.L[l].bytes * qfn::NE;
+        for (int l = 0; l < A::NL; l++)
+            expert_bytes += xc.L[l].bytes * A::NE;
     const auto* ng_table = tc.model.find("per_layer_token_embd.weight");
     memory_info += "],\"expert_bytes\":" + to_string(expert_bytes) + ",\"ngram_bytes\":" + to_string(ng_table ? ng_table->size : 0) + "}";
     fio::BlobLru* snapshot_cache = nullptr;
@@ -1586,20 +1724,20 @@ int main(int argc, char** argv) {
             ex_cap += cache->cap;
         }
 
-        int host[qfn::NL] = {}, device[qfn::NL] = {};
-        for (int i = 0; i < qfn::NL * qfn::NE; i++)
-            device[i / qfn::NE] += xc.on_gpu[i].load();
+        int host[A::NL] = {}, device[A::NL] = {};
+        for (int i = 0; i < A::NL * A::NE; i++)
+            device[i / A::NE] += xc.on_gpu[i].load();
         for (auto& cache : xc.dram) {
             lock_guard l(cache->mu);
             for (auto& [key, value] : cache->lru)
-                host[key / qfn::NE] += !xc.on_gpu[key].load();
+                host[key / A::NE] += !xc.on_gpu[key].load();
         }
 
         string residency = "[";
         if (!dense)
-            for (int l = 0; l < qfn::NL; l++)
+            for (int l = 0; l < A::NL; l++)
                 residency += (l ? "," : "") + string("[") + to_string(device[l]) + "," +
-                             to_string(xc.full ? qfn::NE - device[l] : std::min(host[l], qfn::NE - device[l])) + "]";
+                             to_string(xc.full ? A::NE - device[l] : std::min(host[l], A::NE - device[l])) + "]";
         residency += "]";
         return "{\"expert_full\":" + to_string(xc.full) + ",\"expert_used\":" + to_string(xc.dram_bytes()) + ",\"residency\":" + residency +
                ",\"expert_cap\":" + to_string(ex_cap) + ",\"ngram_used\":" + to_string(ng_used) + ",\"ngram_cap\":" + to_string(ng_cap) +
@@ -1611,11 +1749,8 @@ int main(int argc, char** argv) {
     auto hello_frame = [&] {
         // for the UI's KV viewers: slots, KV pages and their tokens, context, KV bytes per token (K and V of the attention
         // layers) and the recurrent state per slot (GDN state and conv tails in f32, the n-gram history)
-        const size_t kvtb =
-            dense ? (size_t)dn::NATT * 2 * dn::AKV * dn::AD * kv_bytes(kvt) : (size_t)qfn::NATT * 2 * qfn::AKV * qfn::AD * kv_bytes(kvt);
-        const size_t st =
-            dense ? (size_t)dn::NGDN * (dn::GV * dn::GD * dn::GD * (sfmt ? 2 : 4) + 3 * dn::QKV * 4)
-                  : (size_t)qfn::NGDN * qfn::GV * qfn::GD * qfn::GD * (sfmt ? 2 : 4) + ((size_t)qfn::NGDN * 3 * qfn::QKV + 9 * qfn::DR) * 4;
+        const size_t kvtb = dense ? (size_t)dn::NATT * 2 * dn::AKV * dn::AD * kv_bytes(kvt) : A::token_bytes(kvt);
+        const size_t st = dense ? (size_t)dn::NGDN * (dn::GV * dn::GD * dn::GD * (sfmt ? 2 : 4) + 3 * dn::QKV * 4) : A::slot_bytes(sfmt, kvt);
         string bounds;
         for (size_t d = 0; d < bnd.size(); d++)
             bounds += (d ? "," : "") + to_string(bnd[d]);
@@ -1695,7 +1830,7 @@ int main(int argc, char** argv) {
 
     // the resident experts: from preloaded DRAM or their files through the ring
     if (!dense) {
-        Step* s = xc.plan_load(&io, gpu, ring, next_id++);
+        Step* s = xc.plan_load(&io, gpu, ring, next_id++, ring_ch);
         double sec = 0;
         if (!s->jobs.empty()) {
             submit(s);
@@ -1755,8 +1890,8 @@ int main(int argc, char** argv) {
     }
 
     // ---- the stages of each wave, [wave][GPU]; wave 0's Models own the sequence state
-    vector<unique_ptr<qfn::Model>> stages;
-    vector<qfn::Pipe> pipes(waves);
+    vector<unique_ptr<typename A::Model>> stages;
+    vector<typename A::Pipe> pipes(waves);
     vector<unique_ptr<dn::Model>> dstages;   // the same for a dense model
     vector<dn::Pipe> dpipes(waves);
     pump.during([&] {   // a second or so: QFN's draft head is requantized here
@@ -1783,8 +1918,8 @@ int main(int argc, char** argv) {
             pipes[w].wave = w;
             pipes[w].residual = cfg.choice("residual_format");
             for (int d = 0; d < ndev; d++) {
-                stages.push_back(make_unique<qfn::Model>(tc, gpu[d], &cpu, &xc, bnd[d], bnd[d + 1], slots));
-                qfn::Model& m = *stages.back();
+                stages.push_back(make_unique<typename A::Model>(tc, gpu[d], &cpu, &xc, bnd[d], bnd[d + 1], slots));
+                auto& m = *stages.back();
                 m.npage = pages_for(slots);
                 m.kvt = kvt;
                 m.sfmt = sfmt;
@@ -1792,10 +1927,11 @@ int main(int argc, char** argv) {
                 m.has_mtp = has_mtp;
                 m.dvoc = dvoc;
                 m.init(vram[d], ss[d], pinned, w ? pipes[0].stages[d] : nullptr);
-                if (xc.upload) {
-                    m.expert_space = spaces.add("GPU" + to_string(d) + " wave " + to_string(w) + " expert staging", -1, 0);
-                    m.cache_buffers();
-                }
+                if constexpr (A::qfn)
+                    if (xc.upload) {
+                        m.expert_space = spaces.add("GPU" + to_string(d) + " wave " + to_string(w) + " expert staging", -1, 0);
+                        m.cache_buffers();
+                    }
 
                 m.graph_max = graph_max;
                 m.graphs.memory = &graph_memory[d];
@@ -1810,9 +1946,8 @@ int main(int argc, char** argv) {
 
     pump.note(F_MEM, spaces.json());
     {
-        const size_t kvtb =
-            dense ? (size_t)dn::NATT * 2 * dn::AKV * dn::AD * kv_bytes(kvt) : (size_t)qfn::NATT * 2 * qfn::AKV * qfn::AD * kv_bytes(kvt);
-        const size_t pgb = kvtb * KP + (dense ? 0 : (size_t)qfn::NATT * IPAGE * 4);   // a page: K and V, QFN's indexer keys
+        const size_t kvtb = dense ? (size_t)dn::NATT * 2 * dn::AKV * dn::AD * kv_bytes(kvt) : A::token_bytes(kvt);
+        const size_t pgb = kvtb * KP + (dense ? 0 : A::page_extra());   // a page: K and V (DSF: latents), QFN's indexer keys
         printf("KV cache: %d pages of %d tokens, %.0f MiB over the GPUs\n", pages_for(slots), KP,
                (double)pgb * pages_for(slots) / 1048576.0);
     }
@@ -1822,8 +1957,11 @@ int main(int argc, char** argv) {
     // MTP layer's, each attention layer's indexer page, whole), each stage's pieces of wave 0's state at their offsets
     kvs::Store kv;
     snapshot_cache = &kv.dram;
-    auto kv_state = [&](auto& st0, int slot, int sbuf, uint8_t* h, vector<kvs::Piece>* ps) {
+    auto kv_state = [&](auto& st0, int slot, int sbuf, uint8_t* h, vector<kvs::Piece>* ps) -> size_t {
         using M = std::remove_pointer_t<std::decay_t<decltype(st0[0])>>;
+        if constexpr (requires(M * x) { x->ring; })   // DSF: window rings and compressor tails
+            return M::snap_state(st0, slot, h, ps);
+        else {
         const size_t sb = sfmt ? 2 : 4, ng = M::gdn_before(M::NLAY);
         const size_t oC = ng * M::SW * sb;       // the offsets of the conv tails, the n-gram history
         const size_t oP = oC + ng * M::CW * 4;
@@ -1844,10 +1982,14 @@ int main(int argc, char** argv) {
         }
 
         return oP + M::PB;
+        }
     };
 
-    auto kv_page = [&](auto& st0, int page, int rows, uint8_t* h, vector<kvs::Piece>* ps) {
+    auto kv_page = [&](auto& st0, int page, int rows, uint8_t* h, vector<kvs::Piece>* ps) -> size_t {
         using M = std::remove_pointer_t<std::decay_t<decltype(st0[0])>>;
+        if constexpr (requires(M * x) { x->ring; })   // DSF: each source's latents and index keys, whole
+            return M::snap_page(st0, page, h, ps);
+        else {
         const size_t kb = kv_bytes(kvt), row = (size_t)rows * M::KVW * kb;   // one layer's K (or V) rows
         const size_t na = M::att_before(M::NLAY);
         bool mtp = false;
@@ -1874,10 +2016,11 @@ int main(int argc, char** argv) {
         }
 
         return oI + (idx ? na * ib : 0);
+        }
     };
 
     auto kv_fp = [&] {   // what a snapshot must match: the model, the state and KV formats, the MTP layer, the layout
-        const string s = manifest + "|" + (dense ? "dense" : "qfn+indexer+rope") + "|" + cfg.s("kv_format") + "|" + cfg.s("state_format") +
+        const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : "dsf") + "|" + cfg.s("kv_format") + "|" + cfg.s("state_format") +
                          "|" + (has_mtp ? "mtp-prefill" : "") + "|yarn:" + to_string(yarn_factor) + ":" + to_string(yarn_original) +
                          "|pages";
         uint64_t h = 1469598103934665603ull;
@@ -1891,7 +2034,7 @@ int main(int argc, char** argv) {
         kv.days = cfg.i("kv_disk_days");
         kv.gib = cfg.i("kv_disk_gib");
         if (!xc.dram.empty())
-            xc.set_dram((size_t)std::max(0, cfg.i("expert_dram_mib")) << 20);
+            xc.set_dram(expert_dram());
     };
 
     if (mode == "serve" || mode == "bench") {   // snapshots in serve; parking in both
@@ -1932,7 +2075,8 @@ int main(int argc, char** argv) {
 
     // ---- the benchmark modes that exit here
     if (mode == "kbench") {
-        kbench(pipes, ka);
+        if constexpr (A::qfn)
+            kbench(pipes, ka);
         fflush(stdout);
         std::_Exit(0);
     }
@@ -1957,8 +2101,8 @@ int main(int argc, char** argv) {
                             continue;
 
                         const auto& y = xc.L[l];
-                        const size_t batch = std::min(y.ex.size(), ExpertCache::CH / y.bytes);
-                        jobs += 3 * ((qfn::NE - y.ex.size() + batch - 1) / batch);
+                        const size_t batch = std::min(y.ex.size(), A::XC::CH / y.bytes);
+                        jobs += 3 * ((A::NE - y.ex.size() + batch - 1) / batch);
                     }
                 gpu[d]->reserve_events(2 * (waves * jobs + TensorCache::K));
 
@@ -2195,7 +2339,7 @@ int main(int argc, char** argv) {
         }
 
         if (fl[w].sig)
-            fl[w].sig->signal(qfn::NL + 1);
+            fl[w].sig->signal(A::NL + 1);
         fl[w].sig.reset();
         return w;
     };
@@ -2319,6 +2463,7 @@ int main(int argc, char** argv) {
         deque<unique_ptr<Case>> todo;
         for (const Golden& g : read_goldens(golden)) {
             auto c = make_unique<Case>();
+            c->nv = A::NV;
             c->np = g.np;
             c->ng = std::min(g.ng, qfn::LMAX);
             c->ids = g.ids;
@@ -2328,7 +2473,7 @@ int main(int argc, char** argv) {
 
         int total = 0, agree = 0;
         auto check = [&](Case& c, const float* lo, int i) {   // golden token i against the argmax of its logits
-            const int am = (int)(std::max_element(lo, lo + qfn::NV) - lo);
+            const int am = (int)(std::max_element(lo, lo + A::NV) - lo);
             if (am == c.ids[c.np + i]) {
                 c.a++;
             } else if (c.first < 0) {
@@ -2364,7 +2509,7 @@ int main(int argc, char** argv) {
                         s = d;
                 finish(fl[0].s);
                 for (int i = 0; i < c->ng; i++)
-                    check(*c, logits_of(0) + (size_t)i * qfn::NV, i);
+                    check(*c, logits_of(0) + (size_t)i * A::NV, i);
                 report(*c);
                 give_pages(c->pages);
             }
@@ -2416,7 +2561,7 @@ int main(int argc, char** argv) {
                             continue;
 
                         Case* c = static_cast<Case*>(g.sq);
-                        check(*c, logits_of(w) + (size_t)(g.lrow0 + g.nlog - 1) * qfn::NV, c->gen);
+                        check(*c, logits_of(w) + (size_t)(g.lrow0 + g.nlog - 1) * A::NV, c->gen);
                         c->next = c->ids[c->np + c->gen];
                         if (++c->gen == c->ng) {
                             report(*c);
@@ -2761,7 +2906,7 @@ int main(int argc, char** argv) {
                     std::_Exit(1);
                 }
 
-                if (!xs[d]->reserve(xc.bytes_on(d) + (size_t)qfn::NL * 4096)) {
+                if (!xs[d]->reserve(xc.bytes_on(d) + (size_t)A::NL * 4096)) {
                     ok = false;
                     cap[d] = cap[d] > (1ull << 30) ? cap[d] - (1ull << 30) : 0;
                 }
@@ -2779,14 +2924,14 @@ int main(int argc, char** argv) {
         }
 
         xc.place(xs);
-        if (!loading->reserve(ndev * TensorCache::K * TensorCache::CH)) {
+        if (!loading->reserve(ndev * TensorCache::K * ring_ch)) {
             fprintf(stderr, "cannot reserve model load staging\n");
             std::_Exit(1);
         }
 
         for (int d = 0; d < ndev; d++)
-            ring.push_back(loading->alloc(TensorCache::K * TensorCache::CH, "load staging ring", 4096));
-        Step* up = xc.plan_load(&io, gpu, ring, next_id++);
+            ring.push_back(loading->alloc(TensorCache::K * ring_ch, "load staging ring", 4096));
+        Step* up = xc.plan_load(&io, gpu, ring, next_id++, ring_ch);
         if (!up->jobs.empty()) {
             submit(up);
             pump.wait_for(up);
@@ -2799,7 +2944,8 @@ int main(int argc, char** argv) {
 
         // the stages over the new state
         for (auto& m : stages) {
-            m->cache_buffers();
+            if constexpr (A::qfn)
+                m->cache_buffers();
             m->graph_max = graph_max;
             m->nslot = slots;
             m->npage = pages_for(slots);
@@ -2809,7 +2955,7 @@ int main(int argc, char** argv) {
         }
 
         for (int d = 0; d < ndev; d++) {
-            pipes[0].stages[d]->state_buffers(qfn::Model::space_dv(ss[d]));
+            pipes[0].stages[d]->state_buffers(A::Model::space_dv(ss[d]));
             for (int w = 1; w < waves; w++)
                 pipes[w].stages[d]->share_state(*pipes[0].stages[d]);
         }
@@ -3020,6 +3166,7 @@ int main(int argc, char** argv) {
                 }
 
                 auto q = make_unique<qfn::Seq>();
+                q->nv = A::NV;
                 q->id = r.id;
                 q->client = r.client;
                 q->pending = r.tok;
@@ -3038,8 +3185,7 @@ int main(int argc, char** argv) {
                 bool bad = false;   // images: vision on, their pads in the prompt, their size
                 for (auto& im : r.imgs) {
                     const int n = im.nx * im.ny;
-                    bad |= !vis_bytes || n > venc.max_tok || im.w != im.nx * 32 || im.h != im.ny * 32 || im.p0 < 0 ||
-                           im.p0 + n > (int)r.tok.size();
+                    bad |= !vis_bytes || !venc.valid(im.nx, im.ny, im.w, im.h) || im.p0 < 0 || im.p0 + n > (int)r.tok.size();
                     for (int k = 0; !bad && k < n; k++)
                         bad |= r.tok[im.p0 + k] != info->image_pad;
                 }
@@ -3448,4 +3594,7 @@ int main(int argc, char** argv) {
             fl[w].segs.reset();
         }
     }
+    };
+
+    return info->arch == Arch::DSF ? run(DsfArch{}) : run(QfnArch{});
 }

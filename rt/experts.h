@@ -5,6 +5,7 @@
 // or exchange bundles with DRAM and run on the GPU. File reads use IO workers. The DRAM caches partition experts by
 // CPU domain (e mod domains); preload first-touches them on that domain. Counts are saved back while serving.
 // Full preload (expert_preload_all) replaces the DRAM caches with one immutable copy of every expert.
+// Shaped at compile time by its model's layers, experts, expert FFN width and model width (ExpertCache: QFN's).
 #include "../src/std.h"
 #include "tcache.h"
 #include "ops.h"
@@ -13,11 +14,27 @@
 
 constexpr uint32_t FBXS_MAGIC = 0x53584246;   // "FBXS": the routing stats file
 
-struct ExpertCache {
-    static constexpr int NL = qfn::NL;
-    static constexpr int NE = qfn::NE;
-    static constexpr int FF = qfn::FF;
-    static constexpr int D = qfn::D;
+// what the stats read, the same for every shape
+struct ExpertCounts {
+    atomic<uint64_t> n_hit{ 0 };    // routings since the last stats report: resident
+    atomic<uint64_t> n_all{ 0 };    // and all
+    atomic<uint64_t> n_miss{ 0 };   // experts computed on the CPU so far (per step and layer)
+    atomic<uint64_t> n_promo{ 0 };  // promotions so far
+    vector<unique_ptr<fio::BlobLru>> dram;   // per CPU domain: bundles [gate rows | up rows | down rows]
+
+    uint64_t dram_misses() const {
+        uint64_t n = 0;
+        for (auto& c : dram)
+            n += c->misses;
+        return n;
+    }
+};
+
+template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts {
+    static constexpr int NL = NL_;
+    static constexpr int NE = NE_;
+    static constexpr int FF = FF_;
+    static constexpr int D = D_;
     static constexpr size_t CH = 64u << 20;   // upload / eviction buffer bytes per wave
 
     // A layer's exchange lock (upload policies): a lane that admits one step's routing job at a time; the rest wait
@@ -107,9 +124,6 @@ struct ExpertCache {
 
     unique_ptr<atomic<uint32_t>[]> cnt{ new atomic<uint32_t>[NL * NE] };   // routings per (layer, expert)
     atomic<bool> on_gpu[NL * NE]{};                                        // residency telemetry, including live uploads
-    atomic<uint64_t> n_hit{ 0 };                                           // routings since the last stats report: resident
-    atomic<uint64_t> n_all{ 0 };                                           // and all
-    atomic<uint64_t> n_miss{ 0 };                                          // experts computed on the CPU so far (per step and layer)
     string path;                                                           // the stats file
 
     // residency scores: per (layer, expert) the CPU time a resident copy saves (one read of its weights in each step that
@@ -161,8 +175,7 @@ struct ExpertCache {
     }
     uint64_t saved = 0;                                                    // the routings counted when it was last saved
 
-    vector<unique_ptr<fio::BlobLru>> dram;   // per CPU domain: bundles [gate rows | up rows | down rows]
-    vector<CpuLane*> lane;                   // per CPU domain: its workers' queue
+    vector<CpuLane*> lane;                   // per CPU domain: its workers' queue (its DRAM cache: dram[d])
 
     // n CPU domains (lane[d] their queues), total cache bytes split evenly. CPU policy: misses of steps with prompt
     // tokens evict the lowest DRAM scores (drec), the rest the least recent
@@ -197,13 +210,6 @@ struct ExpertCache {
         uint64_t n = full_hits.load();
         for (auto& c : dram)
             n += c->hits;
-        return n;
-    }
-
-    uint64_t dram_misses() const {
-        uint64_t n = 0;
-        for (auto& c : dram)
-            n += c->misses;
         return n;
     }
 
@@ -533,13 +539,13 @@ struct ExpertCache {
     }
 
     // reads slot bundles from the files into the pinned ring (IO lane), uploads each ring chunk (one H2D per run of
-    // consecutive slots); a chunk's next fill waits for its previous upload
-    Step* plan_load(Lane* io, vector<GpuLane*>& gpu, vector<uint8_t*>& ring, uint32_t id) {
+    // consecutive slots); a chunk's next fill waits for its previous upload. CH: the ring's chunk bytes (at least a bundle)
+    Step* plan_load(Lane* io, vector<GpuLane*>& gpu, vector<uint8_t*>& ring, uint32_t id, size_t CH = TensorCache::CH) {
         auto* s = new Step;
         s->id = id;
         s->wave = -1;
         s->t0 = now_ns();
-        const size_t CH = TensorCache::CH, K = TensorCache::K;
+        const size_t K = TensorCache::K;
         vector<Job*> last(gpu.size() * K, nullptr);   // per ring slot: its last upload
         vector<size_t> nchunk(gpu.size(), 0);         // per GPU: chunks so far
         for (int l = 0; l < NL; l++) {
@@ -595,7 +601,6 @@ struct ExpertCache {
     uint8_t* ring = nullptr;             // RING pinned bundles
     uint8_t* back = nullptr;             // BACK pinned bundles (DRAM caches only)
     vector<int64_t*> patch;              // per GPU: 2 * PB (address, value) pairs, mapped pinned
-    atomic<uint64_t> n_promo{ 0 };       // promotions so far
 
     Step* plan_promote(Lane* io, vector<GpuLane*>& gpu, uint32_t id) {
         struct Cand {
@@ -786,3 +791,5 @@ struct ExpertCache {
         return bad;
     }
 };
+
+using ExpertCache = ExpertCacheT<qfn::NL, qfn::NE, qfn::FF, qfn::D>;

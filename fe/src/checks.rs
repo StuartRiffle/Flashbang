@@ -13,7 +13,7 @@ fn stop_and_tools_across_every_boundary() {
     let tools = json!([{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"},"lines":{"type":"integer"}},"required":["path"]}}}]);
     let call = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=lines>\n12\n</parameter>\n</function>\n</tool_call>";
     for split in 0..=call.len() {
-        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
         let (a, _) = parser.push(&call[..split], false).unwrap();
         let (b, _) = parser.push(&call[split..], true).unwrap();
         assert!((a + &b).trim().is_empty());
@@ -27,12 +27,12 @@ fn stop_and_tools_across_every_boundary() {
         );
     }
     // a missing required argument goes to the client, which can tell the model to retry
-    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
     parser.push("<tool_call>\n<function=read_file>\n<parameter=lines>\n12\n</parameter>\n</function>\n</tool_call>", true).unwrap();
     assert_eq!(parser.calls[0]["function"]["arguments"], json!(r#"{"lines":12}"#));
     // an unknown tool fails once complete (its whole text then goes to the log), naming it
     let call = "<tool_call>\n<function=screenshot>\n<parameter=tab>\nesc\n</parameter>\n</function>\n</tool_call>";
-    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
     for c in call.chars().take(call.len() - 1) {
         parser.push(&c.to_string(), false).unwrap();
     }
@@ -44,7 +44,7 @@ fn stop_and_tools_across_every_boundary() {
             json!({"name":"read_file","arguments":{"path":content}})
         );
         for split in call.char_indices().map(|(i, _)| i) {
-            let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+            let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
             parser.push(&call[..split], false).unwrap();
             parser.push(&call[split..], true).unwrap();
             assert_eq!(
@@ -54,6 +54,69 @@ fn stop_and_tools_across_every_boundary() {
                 .unwrap()["path"],
                 content
             );
+        }
+    }
+}
+
+#[test]
+fn dsml_tool_calls_across_every_boundary() {
+    let tools = json!([{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"},"lines":{"type":"integer"}}}}},
+                       {"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}}]);
+    let text = "Let me look.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">src/a b.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"lines\" string=\"false\">12</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">echo \"x\" </｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    for split in text.char_indices().map(|(i, _)| i) {
+        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), true);
+        let (a, _) = parser.push(&text[..split], false).unwrap();
+        let (b, _) = parser.push(&text[split..], true).unwrap();
+        assert_eq!(a + &b, "Let me look.");
+        assert_eq!(parser.calls.len(), 2);
+        let args = |i: usize| serde_json::from_str::<Value>(parser.calls[i]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args(0), json!({"path":"src/a b.py","lines":12}));
+        assert_eq!(args(1), json!({"command":"echo \"x\" "}));
+        assert_eq!(parser.calls[1]["function"]["name"], "bash");
+    }
+    // without tools the tags are text; a block that never ends is an error
+    let mut parser = text::ToolText::new(Vec::new(), true);
+    assert_eq!(parser.push(text, true).unwrap().0, text);
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), true);
+    assert!(parser.push("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n", true).is_err());
+}
+
+#[test]
+fn dsml_streamed_arguments() {
+    let tools = json!([{"type":"function","function":{"name":"write","parameters":{"properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"integer"}}}}}]);
+    let content = "<html>\n日本語 🛠️ \"q\" \\p </｜DSML｜ param\n</html>\n";
+    let invoke = format!("<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">a.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">{content}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"mode\" string=\"false\">420</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n");
+    let input = format!("Writing.\n\n<｜DSML｜ calls>\n{invoke}{invoke}</｜DSML｜ calls>");
+    let chars = input.chars().collect::<Vec<_>>();
+    for size in [1, 2, 7, 31, chars.len()] {
+        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), true);
+        let mut calls = Vec::<Value>::new();
+        let mut pieces = vec![0; 2];
+        for chunk in chars.chunks(size) {
+            let (_, deltas) = parser.push(&chunk.iter().collect::<String>(), false).unwrap();
+            for mut delta in deltas {
+                let index = delta["index"].as_u64().unwrap() as usize;
+                pieces[index] += 1;
+                if index == calls.len() {
+                    delta.as_object_mut().unwrap().remove("index");
+                    calls.push(delta);
+                } else {
+                    assert!(delta.get("id").is_none());
+                    let combined = calls[index]["function"]["arguments"].as_str().unwrap().to_owned()
+                        + delta["function"]["arguments"].as_str().unwrap();
+                    calls[index]["function"]["arguments"] = json!(combined);
+                }
+            }
+        }
+        parser.finish("", false).unwrap();
+        assert_eq!(calls, parser.calls);
+        assert_eq!(parser.content, "Writing.");
+        for call in &calls {
+            let args = serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(args, json!({"path":"a.html","content":content,"mode":420}));
+        }
+        if size == 1 {
+            assert!(pieces.iter().all(|n| *n > 10), "{pieces:?}");
         }
     }
 }
@@ -73,7 +136,7 @@ fn streamed_tool_arguments_and_indices() {
     for source in [&xml, &json_call] {
         let input = format!("Before {source}\n{source} After");
         for size in [1, 2, 7, 31, input.len()] {
-            let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+            let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
             let mut calls = Vec::<Value>::new();
             let mut pieces = vec![0; 2];
             let chars = input.chars().collect::<Vec<_>>();
@@ -118,7 +181,7 @@ fn streamed_tool_arguments_and_indices() {
     }
     for source in [&xml, &json_call] {
         let end = source.find("quote").unwrap();
-        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
         let (_, deltas) = parser.push(&source[..end], false).unwrap();
         assert!(!deltas.is_empty());
         assert!(
@@ -136,7 +199,7 @@ fn streamed_tool_arguments_and_indices() {
             .is_err()
         );
     }
-    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone());
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
     assert!(parser.push("<tool_call>{\"name\":\"write\",\"arguments\":{\"text\":\"first\"},\"arguments\":{\"text\":\"second\"}}</tool_call>", true).is_err());
 }
 
@@ -197,4 +260,22 @@ fn shared_memory_cross_language() {
         return;
     }
     ipc::check_peer(&exe).unwrap();
+}
+
+// DeepSeek's chat template through minijinja against its reference encoder's prompt: a folder with tokenizer.json,
+// generation_config.json, chat_template.jinja, conv.json (messages, tools) and expected.txt (encoding/encoding.py's)
+#[test]
+fn dsf_template_matches_reference() {
+    let Some(dir) = std::env::var_os("DSF_TEMPLATE_DIR").map(std::path::PathBuf::from) else {
+        eprintln!("DSF_TEMPLATE_DIR not set");
+        return;
+    };
+    let tokens = tokenizer::Tokens::load(&dir.join("x.manifest.txt")).unwrap();
+    assert!(tokens.dsml);
+    let conv: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("conv.json")).unwrap()).unwrap();
+    let mut options = serde_json::Map::new();
+    options.insert("tools".into(), conv["tools"].clone());
+    let prompt = tokens.render(conv["messages"].clone(), options).unwrap();
+    assert_eq!(prompt, std::fs::read_to_string(dir.join("expected.txt")).unwrap());
+    assert!(tokenizer::Tokens::opens_thinking(&prompt));
 }

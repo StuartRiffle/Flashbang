@@ -35,6 +35,7 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
   const val = (k) => item(k)?.value;
   const h = () => st.hello || {};
   const qfn = () => h().memory?.kind === "qfn";
+  const experts = () => qfn() || h().memory?.kind === "dsf";   // a model with an expert cache (DSF: the CPU policy only)
   const ngpu = () => h().gpus || 1;
   const gpuName = (d) => `GPU${d}${st.sys?.gpus?.[d] ? " · " + st.sys.gpus[d].name.replace("NVIDIA GeForce ", "") : ""}`;
 
@@ -297,9 +298,9 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
       ["expert_policy", "Cache misses", (it) => seg(it, [["cpu", "CPU"], ["upload", "Upload"], ["hybrid", "Hybrid"]]),
         "Experts the GPU cache misses: computed on the CPU, uploaded to the GPU, or uploaded only for steps with a long prompt (hybrid).", qfn],
       ["promote", "Promotions", toggle, "Swaps hot experts into the GPU cache while serving. Off keeps the same residency every run, for A/B tests.",
-        () => qfn() && val("expert_policy") === "cpu"],
+        () => experts() && (!qfn() || val("expert_policy") === "cpu")],
       ["preload", "Preload", (it) => seg(it, [["off", "Off"], ["background", "While serving"], ["wait", "Before serving"]]),
-        "Fills the expert DRAM cache, and the n-gram table if it fits whole, at startup.", qfn],
+        "Fills the expert DRAM cache, and the n-gram table if it fits whole, at startup.", experts],
       ["expert_upload_rows", "Upload from", (it) => auto(it, { min: 1, max: 32, cur: 1, fmt: (n) => `${n} token${n > 1 ? "s" : ""}` }),
         "Uploads a missing expert only when this many tokens route to it; thinner misses compute on the CPU. Auto: every miss.", () => qfn() && val("expert_policy") !== "cpu"],
       ["expert_upload_min", "Long prompt", (it) => auto(it, { min: 16, max: 1024, step: 16, cur: 128, fmt: fmtTok }),
@@ -326,7 +327,7 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
 
   function row(it, label, control, help) {
     const r = el("div", "setrow"), lab = el("div", "setl"), name = el("div", "setk", label);
-    if (it.cls === "restart" || (it.cls === "drain" && !qfn())) {
+    if (it.cls === "restart" || (it.cls === "drain" && !experts())) {
       const b = el("span", "badge restart", "restart");
       b.title = "applies when the engine restarts";
       name.append(b);

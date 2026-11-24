@@ -2451,17 +2451,18 @@ void op_vis_pos(const float* table, int side, int py, int px, float* X, int n, c
 
 // flash attention on the tensor cores: a block per 64 queries of a head, a warp per 16 of them; 64-key tiles of K and
 // V in shared memory (rows of AL halves: conflict-free ldmatrix), the next tile's keys loading during the softmax and
-// P V, its values during the next q.k. q.k: four k16 steps and a k8 step over the 72 dims
+// P V, its values during the next q.k. q.k: four k16 steps (and with heads of 72 a k8 step) over the head; 16 heads of
+// HD (Qwen's encoder 72, DeepSeek's 64)
 constexpr int AQ = 64, AK = 64, AL = 88;
 
-__global__ void __launch_bounds__(128) k_vis_attn(const __half* qkv, __half* out, int n) {
-    constexpr int HD = 72, D = 1152, W = 3 * D;
+template <int HD> __global__ void __launch_bounds__(128) k_vis_attn(const __half* qkv, __half* out, int n) {
+    constexpr int D = 16 * HD, W = 3 * D, NC = HD / 8;   // the width, a row of q | k | v, a head's 16-byte chunks
     __shared__ __align__(16) __half Ks[AK * AL], Vs[AK * AL];   // Vs holds the queries first
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, h = blockIdx.y, q0 = blockIdx.x * AQ;
     const int g = lane >> 2, t = lane & 3;
-    auto load = [&](__half* s, int r0, int part) {   // 64 rows of the head's q, k or v: 9 x 16 bytes each
-        for (int i = tid; i < 64 * 9; i += 128) {
-            const int r = i / 9, c = (i % 9) * 8;
+    auto load = [&](__half* s, int r0, int part) {   // 64 rows of the head's q, k or v: NC x 16 bytes each
+        for (int i = tid; i < 64 * NC; i += 128) {
+            const int r = i / NC, c = (i % NC) * 8;
             cp16(s + r * AL + c, qkv + (size_t)min(r0 + r, n - 1) * W + part * D + h * HD + c);
         }
     };
@@ -2474,13 +2475,13 @@ __global__ void __launch_bounds__(128) k_vis_attn(const __half* qkv, __half* out
     __syncthreads();
     uint32_t qf[5][4];   // the warp's 16 queries (the last step's second half unused)
 #pragma unroll
-    for (int k = 0; k < 5; k++)
+    for (int k = 0; k < (HD > 64 ? 5 : 4); k++)
         ldsm4(qf[k], Vs + (wid * 16 + (lane & 15)) * AL + k * 16 + (lane >> 4) * 8);
     __syncthreads();
     load(Vs, 0, 2);
     cp_commit();
     const float sc = rsqrtf((float)HD) * 1.44269504f;                  // and log2 e, for exp2f
-    float o[9][4] = {}, mx[2] = { -1e30f, -1e30f }, l[2] = { 0, 0 };   // rows g and g + 8
+    float o[NC][4] = {}, mx[2] = { -1e30f, -1e30f }, l[2] = { 0, 0 };   // rows g and g + 8
     const __half* kp = Ks + ((lane >> 4) * 8 + (lane & 7)) * AL + ((lane >> 3) & 1) * 8;
     const __half* vp = Vs + ((lane & 7) + ((lane >> 3) & 1) * 8) * AL + (lane >> 4) * 8;
     for (int j0 = 0; j0 < n; j0 += AK) {
@@ -2496,12 +2497,14 @@ __global__ void __launch_bounds__(128) k_vis_attn(const __half* qkv, __half* out
                 mma(s[j], qf[k], r);
                 mma(s[j + 1], qf[k], r + 2);
             }
+        if constexpr (HD > 64) {
 #pragma unroll
-        for (int j = 0; j < 8; j += 2) {
-            uint32_t r[4];
-            ldsm4(r, kp + j * 8 * AL + 64);
-            mma8(s[j], qf[4], r[0]);
-            mma8(s[j + 1], qf[4], r[2]);
+            for (int j = 0; j < 8; j += 2) {
+                uint32_t r[4];
+                ldsm4(r, kp + j * 8 * AL + 64);
+                mma8(s[j], qf[4], r[0]);
+                mma8(s[j + 1], qf[4], r[2]);
+            }
         }
 
         __syncthreads();
@@ -2537,7 +2540,7 @@ __global__ void __launch_bounds__(128) k_vis_attn(const __half* qkv, __half* out
             pf[j >> 1][(j & 1) * 2 + 1] = h2u(p2, p3);
         }
 #pragma unroll
-        for (int d = 0; d < 9; d++) {
+        for (int d = 0; d < NC; d++) {
             o[d][0] *= cf[0];
             o[d][1] *= cf[0];
             o[d][2] *= cf[1];
@@ -2556,9 +2559,11 @@ __global__ void __launch_bounds__(128) k_vis_attn(const __half* qkv, __half* out
                 mma(o[d + 1], pf[k], r + 2);
             }
 
-            uint32_t r[2];
-            ldsm2t(r, vp + k * 16 * AL + 64 - (lane >> 4) * 8);
-            mma(o[8], pf[k], r);
+            if constexpr (HD > 64) {
+                uint32_t r[2];
+                ldsm2t(r, vp + k * 16 * AL + 64 - (lane >> 4) * 8);
+                mma(o[8], pf[k], r);
+            }
         }
 
         __syncthreads();
@@ -2580,13 +2585,16 @@ __global__ void __launch_bounds__(128) k_vis_attn(const __half* qkv, __half* out
 
         __half* orow = out + (size_t)q * D + h * HD + 2 * t;
 #pragma unroll
-        for (int d = 0; d < 9; d++)
+        for (int d = 0; d < NC; d++)
             *(__half2*)(orow + d * 8) = __floats2half2_rn(o[d][2 * r] * l[r], o[d][2 * r + 1] * l[r]);
     }
 }
 
 void op_vis_attn(const void* qkv, void* out, int n, int heads, int hd, cudaStream_t st) {
-    k_vis_attn<<<dim3(blocks(n, AQ), heads), 128, 0, st>>>((const __half*)qkv, (__half*)out, n);   // (hd 72: 16 heads of 1152)
+    if (hd == 64)
+        k_vis_attn<64><<<dim3(blocks(n, AQ), heads), 128, 0, st>>>((const __half*)qkv, (__half*)out, n);
+    else
+        k_vis_attn<72><<<dim3(blocks(n, AQ), heads), 128, 0, st>>>((const __half*)qkv, (__half*)out, n);
 }
 
 // n (address, value) pairs (p, in mapped host memory): *address = value; the expert promotions' slot-map patches

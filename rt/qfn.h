@@ -245,6 +245,7 @@ struct Seq {
     vector<int> partial;      // tokens that end inside a character, ascending: the budget is not spent after one
     unordered_map<int, int> generated;
     vector<pair<int, float>> bias;
+    int nv = NV;   // its model's vocabulary (a logits row)
 
     // its next step's rows sample from their best k logits with nothing adjusting them (adjust returns them as they are)
     bool plain(int k) const {
@@ -257,7 +258,7 @@ struct Seq {
             return lo;
 
         if (lo != row.data())
-            std::copy(lo, lo + NV, row.data());
+            std::copy(lo, lo + nv, row.data());
         for (auto [t, b] : bias)
             row[t] += b;
         if (smp.repeat != 1) {
@@ -342,7 +343,7 @@ struct Seg {
     int follow = -1;       // the token after the last row when known at plan time (a prompt chunk that does not end
                            // its prompt)
     int p0 = 0;            // the position of tok[0]
-    int prev[2] = { -1, -1 };   // the tokens at p0 - 1 and p0 - 2 (-1: none)
+    int prev[3] = { -1, -1, -1 };   // the tokens at p0 - 1, p0 - 2 and p0 - 3 (-1: none)
     int out2 = -1;         // a kept draft: the token sampled from row 1
     int acc = 1;           // tokens kept: 1 + the drafts that stand
     int mfull = -1;        // its draft row in the MTP pass (-1: none)

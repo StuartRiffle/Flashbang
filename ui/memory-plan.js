@@ -62,6 +62,7 @@ export function arenaSettings(v, h, budgets, limits) {
 
 export function optimizeMemory(v, h, budgets) {
   const n = budgets.length, total = budgets.reduce((a, b) => a + b, 0), out = {};
+  if (h.memory.kind === "dsf") throw Error("Optimize does not support DeepSeek yet: its defaults size the caches to the machine.");
   if (h.memory.kind === "qfn") {
     if (n > 2 || h.memory.expert_bytes > 55 * GiB) throw Error("Optimize currently supports QFN Q3 on one or two GPUs.");
     let slots, waves, context, split = 0;

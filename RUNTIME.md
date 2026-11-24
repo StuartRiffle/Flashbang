@@ -33,17 +33,23 @@ stem (`<stem>-<quant>.flashbang.zip`, which also picks its section of `flashbang
 engine identifies a loaded package by architecture (from its tensors), width and layer count (`identify` in
 `rt/main.cpp`); an unregistered model is refused. `flashbang --mode models` prints the list as JSON; the front end
 reads it at startup, so adding a model is a header, its `kModels` entry and its sources in `tool/model_sources.json`.
+A `ModelInfo` may also carry its own setting defaults (`defaults`: over the engine's, under the file's and its section).
 
-Two architectures, both 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated attention; GDN has
-16 k heads of 128 (v head h uses k head h % 16), attention heads are 256 wide:
+Three architectures. QFN and DENSE are 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated
+attention; GDN has 16 k heads of 128 (v head h uses k head h % 16), attention heads are 256 wide. DSF has no recurrent
+layers: sliding-window plus compressed sparse latent attention in every layer (2.3):
 
 | arch | code | models | shape |
 |---|---|---|---|
 | `Arch::QFN` (`qwen4exp`) | `rt/qfn.h` | Qwen3.8 Flash Next | compile time: `model/qwen-3.8-flash-next.h`, namespace `qfn` |
 | `Arch::DENSE` (`qwen35`) | `rt/dense.h` | Qwen3.8 27B, Qwen3.5 9B | runtime globals in `dn::`, set once by `dn::shape(info->shape)` before any Model exists |
+| `Arch::DSF` (`deepseek41`) | `rt/dsf.h`, `rt/dsf.cu`, `rt/dsf_vision.h` | DeepSeek V4.1 Flash 1017 | compile time: `model/deepseek-v4.1-flash.h`, namespace `dsf`; the attention layout from the package |
 
 The dense path reuses QFN's `Seq`, `Seg`, `Wt`, sampling and step machinery; it has no experts, n-grams or
-hyper-connections, and one wave per GPU by default.
+hyper-connections, and one wave per GPU by default. DSF reuses the same and QFN's expert machinery (`ExpertCacheT`
+shaped by its model: residency, promotions, DRAM caches, CPU expert jobs) and n-gram row cache. The conductor's body
+in `main()` is a generic lambda over an arch traits type (`QfnArch`, `DsfArch`: the stage types, the shape, a few
+sizes), so QFN and the dense models compile to the same code as before.
 
 ### 2.1 QFN forward pass
 
@@ -99,13 +105,63 @@ MTP from the nextn layer blk.<NL>: x = W_eh [RMSNorm(E[next]; enorm) | RMSNorm(R
     one attention layer with its FFN, draft = argmax W_out RMSNorm(x; shared_head_norm)
 ```
 
-### 2.3 Packages
+### 2.3 DSF forward pass (llama.cpp `deepseek41`, DeepSeek's `inference/model.py`)
+
+40 layers, width 5120, vocab 129280, native context 1M. Engram tables 197B, routed experts 134 GB at Q2: neither fits
+in RAM, so the expert DRAM cache sizes itself to the machine (`expert_dram_mib` -1) and the n-gram row cache serves
+the Engram rows.
+
+```
+R_c = E[tok] (4 copies), P = (1, 0, 0, 0)                         hyper-connections: R is 4 x 5120 a token
+for L in 0..39:
+  if L in (1, 14): R_c += g_c v,  [k_0..3 | v] = W_kv e (e: 24 rows of 256 by the n-gram hash, as QFN's with a
+                   compressed token map, 2-4-grams, 8 heads each), g_c = sigmoid(signed sqrt(RMSNorm(R_c) . RMSNorm(k_c)
+                   . w_c / sqrt(5120))); image tokens get none
+  for (sub, F, pre) in [(attn, Attention, P), (ffn, MoE, pre_attn)]:
+    m = W_sub vec(R) / rms(vec(R))                                24 a token
+    pre_sub = sigmoid(m_0..3 s0 + b) + eps, post = 2 sigmoid(m_4..7 s1 + b), comb = Sinkhorn(m_8..23 s2 + b) (4 x 4)
+    y = F(RMSNorm(sum_c pre_c R_c))                               the collapse lags one sublayer: P, then pre_attn
+    R_k = post_k y + sum_j comb_jk R_j
+  P = pre_ffn
+logits = W_out RMSNorm(sum_c P_c R_c)
+
+Attention(x): q = W_qb RMSNorm(W_qa x) (64 heads of 512); kv = RMSNorm(W_kv x) (one 512 latent, K = V); rotary on the
+         last 64 dims (interleaved pairs; theta 1e4, or 1.6e5 with YaRN 16x over 65536 in the compressed layers)
+         keys: the window (positions p - 127 .. p of this layer's kv: a ring per slot) and up to 512 latents of the
+         layer's KV source: layers 2-19 compress 2 tokens to 1 (sources 2, 8, 14: softmax over the pair's gate scores
+         per dim, RMSNorm, rotated at the group's first position), layers 20-39 1 to 1 (source 20); a latent is visible
+         once its group is complete
+         picks: index sources 2, 8, 14, 20, 24, 28, 32, 36 (the layers after one reuse its picks): the best 512 by
+         sum_h relu(q_h . k_j) w_h (32 heads of 128, keys from the source's latents); 24-36 only inside the 2048 blocks
+         of 8 latents layer 20 keeps (the newest always); every visible latent while there are at most 512
+         softmax over the keys with a sink logit per head; output rotated back, W_ob [8 groups of W_oa (4096 -> 1024)]
+MoE(x):  6 of 384 by sqrt(softplus(W_r x)) + bias (image tokens: the vision bias), weights the scores over their sum
+         times 1.5; SwiGLU clamped (gate <= 10, |up| <= 10); plus a shared expert
+```
+
+State: a slot holds each layer's window ring (`DSF_RING` positions of its latents, f16) and the 2:1 compressors'
+half-group tails; a KV page holds each source's latents and index keys of its 128 positions (about 3.2 KB a token in
+f16). Both are positional, so a rejected draft or a reconfiguration needs no rollback buffers. A stage boundary may only
+fall where no later layer reads an earlier stage's latents or picks (`DsfArch::cut_ok`: layers 8, 14 or 20).
+
+Prefill skips the decoder where it can (`Pipe::plan`): layers from 20 on read only layer 20's latents and their own
+windows, so a prompt chunk ending at least 22 pages before both its prompt's end and its next cache point runs layer
+20's latents and nothing after (about half the work of a long prompt); the logits are the same
+(`FB_DSF_FULL_PREFILL=1` runs everything).
+
+Vision (`rt/dsf_vision.h`): a ViT of 32 blocks of 1024 over 14 x 14 patches (RMSNorm, 2-D rotary embedding, SwiGLU),
+a 3 x 3 merge and a GELU MLP to 5120; an image's tokens are `[start] ([image] x w [newline]) x h [end]`, the whole block
+in the vision task's embeddings. Not run yet: the DSpark drafter (packaged as `mtp.*`).
+
+### 2.4 Packages
 
 One stored (uncompressed) ZIP64 per model and quant, `<stem>-<Q2|Q3|Q4>.flashbang.zip`, built by
 `tool/model_zip.py` from pinned GGUFs (`tool/model_sources.json`, a recipe per model and quant): `manifest.txt` (one
-line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte boundaries, `mtp.manifest.txt` (QFN),
-`vision.manifest.txt`, `draft_vocab.bin`, tokenizer, chat template, generation config, the base model's `LICENSE`,
-provenance. Each model's quants share its vision encoder and MTP layer; QFN's share the n-gram table.
+line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte boundaries, `mtp.manifest.txt` (QFN; DSF's
+DSpark drafter with its tensors under `mtp.`), `vision.manifest.txt`, `draft_vocab.bin` (QFN), tokenizer, chat
+template, generation config (a recipe may bring its own assets), the base model's `LICENSE`, provenance. Each model's
+quants share its vision encoder and MTP layer; QFN's share the n-gram table. A GGUF's first shard also loads directly
+(`--model <name>-00001-of-0000N.gguf`, development only: no MTP, vision or front end assets).
 `tool/model_publish.py` puts them in the app's catalog (`fe/catalog.json`: URL at a pinned revision, size, SHA-256,
 the bytes that want RAM or VRAM) and onto the Hugging Face Hub, a public repository per model with a `.torrent` per
 package whose web seed is the Hub. The engine reads tensor ranges in place (`rt/zip.h`, `rt/model.h`), never extracts.
@@ -434,7 +490,8 @@ tokens.
 - **Sampling is in the engine** (logits never leave it): bias, penalties, minimum-token stop masking, temperature,
   top-k, min-p, top-p (`Seq::adjust`, `Model::sample`; QFN's candidate rows `Model::sample_cand`, 3.4).
 - **API** (`fe/src/http.rs`, `api.rs`, `text.rs`): `/v1/chat/completions` (streaming, reasoning as
-  `reasoning_content`, images, Qwen XML/JSON tool calls streamed with stable indices), `/v1/completions` (with
+  `reasoning_content`, images, Qwen XML/JSON and DeepSeek DSML tool calls with their arguments streamed as they
+  come, stable indices), `/v1/completions` (with
   `suffix`: fill-in-the-middle), `/infill` (llama.cpp), `/v1/models`, `/health`; control: `/engine`, `/settings`,
   `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI). No grammar
   constraints, logprobs or `n > 1`.
