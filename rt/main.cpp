@@ -928,7 +928,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (mode == "histograms") {   // every tensor's distribution, a JSON line each (tool/histograms.py draws them)
+    if (mode == "histograms") {   // every tensor's distribution (a big one's sampled), a JSON line each (tool/histograms.py)
         vector<const fbr::Tensor*> ts;
         for (auto& [name, t] : tc.model.t)
             ts.push_back(&t);
@@ -957,11 +957,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (info->arch == Arch::DSF && ndev > 4) {   // its stages may only start at layers 8, 14 and 20 (DsfArch::cut_ok)
-        printf("gpus: DSF runs on 4 of %d GPUs (a KV source and the layers reading it share a GPU)\n", ndev);
-        if (cfg.i("waves") <= 0)
-            waves = 8;
-        ndev = 4;
+    if (info->arch == Arch::DSF) {
+        if (ndev > 4) {   // its stages may only start at layers 8, 14 and 20 (DsfArch::cut_ok)
+            printf("gpus: DSF runs on 4 of %d GPUs (a KV source and the layers reading it share a GPU)\n", ndev);
+            ndev = 4;
+        }
+        if (cfg.i("waves") <= 0)   // about four steps hide the CPU experts' legs; more cost experts (each wave's workspaces)
+            waves = std::max(ndev, std::min(2 * ndev, 4));
     }
 
     if (cfg.model != info->id)

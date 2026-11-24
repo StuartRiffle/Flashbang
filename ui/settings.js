@@ -266,7 +266,7 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
     ]],
     ["Scheduling", "clock", [
       ["waves", "Waves", (it) => auto(it, { min: 1, max: 8, cur: st.waves || 2, fmt: (n) => `${n} waves` }),
-        "Steps in flight at once, each with its own workspaces. Auto: two per GPU for QFN (they fill the gaps of the CPU experts), one per GPU for dense models."],
+        "Steps in flight at once, each with its own workspaces. Auto: two per GPU for QFN (they fill the gaps of the CPU experts), about four in all for DeepSeek, one per GPU for dense models."],
       ["stage0_waves", "Waves in the first GPU", (it) => auto(it, { min: 1, max: Math.max(1, st.waves || 2), cur: Math.max(1, Math.round((st.waves || 2) / ngpu())), fmt: (n) => `${n} waves` }),
         "More fill the gaps of one wave's CPU experts, fewer keep the waves pipelined over the GPUs. Auto: the waves over the GPUs.", multi],
       ["prefill_budget", "Prompt tokens per step", (it) => auto(it, { min: 16, max: 256, step: 16, cur: 256, autoText: "No cap", fmt: fmtTok }),
