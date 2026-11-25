@@ -108,7 +108,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         size_t ldg = 0;                   // row bytes of gate / up
         size_t ldd = 0;                   // row bytes of down
         size_t bytes = 0;                 // a slot's bytes
-        const fbr::Tensor* g = nullptr;   // the gate, up and down tensors (their files)
+        const fbr::Tensor* g = nullptr;   // the gate, up and down tensors (their files); u null: g holds gate | up
         const fbr::Tensor* u = nullptr;
         const fbr::Tensor* d = nullptr;
 
@@ -248,10 +248,10 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     // expert e of layer y from its files into dst (the slot layout without the pad)
     static void read_bundle(const Layer& y, size_t e, uint8_t* dst) {
         const size_t gu = FF * y.ldg, dd = D * y.ldd;
-        fio::Req r[3] = { { y.g->f.get(), y.g->offset + e * gu, gu, dst },
-                          { y.u->f.get(), y.u->offset + e * gu, gu, dst + gu },
-                          { y.d->f.get(), y.d->offset + e * dd, dd, dst + 2 * gu } };
-        if (!fio::read_batch(r, 3)) {
+        fio::Req r[3] = { { y.g->f.get(), y.g->offset + e * gu * (y.u ? 1 : 2), gu * (y.u ? 1 : 2), dst },
+                          { y.d->f.get(), y.d->offset + e * dd, dd, dst + 2 * gu },
+                          { y.u ? y.u->f.get() : nullptr, y.u ? y.u->offset + e * gu : 0, gu, dst + gu } };
+        if (!fio::read_batch(r, y.u ? 3 : 2)) {
             fprintf(stderr, "cannot read expert %zu of %s\n", e, y.g->path.c_str());
             exit(1);
         }
@@ -393,8 +393,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     void init(fbr::Model& m, const string& prefix = "") {   // prefix: of the tensor names (DSpark's "mtp.")
         for (int l = 0; l < NL; l++) {
             const string b = prefix + "blk." + to_string(l) + ".";
-            const fbr::Tensor& g = m.get(b + "ffn_gate_exps.weight");
-            const fbr::Tensor& u = m.get(b + "ffn_up_exps.weight");
+            const fbr::Tensor* gu = m.find(b + "ffn_gate_up_exps.weight");   // fused (Inkling)
+            const fbr::Tensor& g = gu ? *gu : m.get(b + "ffn_gate_exps.weight");
             const fbr::Tensor& d = m.get(b + "ffn_down_exps.weight");
             Layer& y = L[l];
             y.tg = g.type;
@@ -402,7 +402,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             y.ldg = g.nb1();
             y.ldd = d.nb1();
             y.g = &g;
-            y.u = &u;
+            y.u = gu ? nullptr : &m.get(b + "ffn_up_exps.weight");
             y.d = &d;
             y.bytes = (2 * FF * y.ldg + D * y.ldd + 16 + 255) / 256 * 256;
         }
@@ -758,7 +758,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
                 CK(cudaMemcpy(a.data(), y.slab + (size_t)s * y.bytes, a.size(), cudaMemcpyDeviceToHost));
                 if (full)
                     memcpy(b.data(), preloaded(l, e), b.size());
-                else if (!y.g->read((size_t)e * FF * y.ldg, b.size(), b.data()))
+                else if (!y.g->read((size_t)e * FF * y.ldg * (y.u ? 1 : 2), b.size(), b.data()))
                     continue;
                 bad += memcmp(a.data(), b.data(), a.size()) != 0 || y.slot[e] != s;
             }

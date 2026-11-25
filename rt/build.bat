@@ -13,6 +13,7 @@ set NV="%CUDA_PATH_V11_2%\bin\nvcc" -c -O3 -std=c++17 -lineinfo -gencode arch=co
 if not exist ..\build\fbcu_rt.obj %NV% --default-stream per-thread -o ..\build\fbcu_rt.obj ..\cuda\fbcu.cu || exit /b 1
 %NV% -o ..\build\ops.obj ops.cu || exit /b 1
 %NV% -o ..\build\dsf.obj dsf.cu || exit /b 1
+%NV% -o ..\build\ink.obj ink.cu || exit /b 1
 endlocal
 call ..\tool\vcvars.bat 2022 || exit /b 1
 set CF=/nologo /O2 /Oi /GS- /std:c++20 /EHsc /Z7 /W3 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS
@@ -31,7 +32,7 @@ cl %CF% /c /arch:AVX2 /Fo..\build\glue_avx2.obj glue.cpp || exit /b 1
 rem main.obj first: shared COMDATs (CRT/std) resolve to the baseline copies, not an /arch TU's
 cl %CF% /bigobj /I"%CUDA_PATH_V11_2%\include" /Fo..\build\ main.cpp /Fe:flashbang.exe /link ..\build\rtisa\scalar.obj ..\build\rtisa\sse42.obj ^
     ..\build\rtisa\avx2.obj ..\build\rtisa\avxvnni.obj ..\build\rtisa\avx512.obj ..\build\rtisa\avx512vnni.obj ^
-    ..\build\rtisa\amx.obj ..\build\glue_base.obj ..\build\glue_avx2.obj ..\build\fbcu_rt.obj ..\build\ops.obj ..\build\dsf.obj "/LIBPATH:%CUDA_PATH_V11_2%\lib\x64" cudart.lib || exit /b 1
+    ..\build\rtisa\amx.obj ..\build\glue_base.obj ..\build\glue_avx2.obj ..\build\fbcu_rt.obj ..\build\ops.obj ..\build\dsf.obj ..\build\ink.obj "/LIBPATH:%CUDA_PATH_V11_2%\lib\x64" cudart.lib || exit /b 1
 rem the shared CUDA runtime
 if not exist cudart64_110.dll copy "%CUDA_PATH_V11_2%\bin\cudart64_110.dll" . >nul
 echo built fbref.exe flashbang.exe
