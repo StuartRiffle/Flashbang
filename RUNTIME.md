@@ -528,8 +528,9 @@ tokens.
 - **Sampling is in the engine** (logits never leave it): bias, penalties, minimum-token stop masking, temperature,
   top-k, min-p, top-p (`Seq::adjust`, `Model::sample`; QFN's candidate rows `Model::sample_cand`, 3.4).
 - **API** (`fe/src/http.rs`, `api.rs`, `text.rs`): `/v1/chat/completions` (streaming, reasoning as
-  `reasoning_content`, images, Qwen XML/JSON and DeepSeek DSML tool calls with their arguments streamed as they
-  come, stable indices), `/v1/completions` (with
+  `reasoning_content`, images, Qwen XML/JSON, DeepSeek DSML and Inkling JSON tool calls with their arguments streamed
+  as they come, stable indices; Inkling's turn is message blocks, its thinking blocks the reasoning and its text
+  blocks the content), `/v1/completions` (with
   `suffix`: fill-in-the-middle), `/infill` (llama.cpp), `/v1/models`, `/health`; control: `/engine`, `/settings`,
   `/server`, `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI). No
   grammar constraints, logprobs or `n > 1`. `/v1/models` lists the loaded package's name and `model_alias`
@@ -538,7 +539,7 @@ tokens.
 - **Reasoning budget** (`api::reasoning_budget`, `Seq::think`): a share of the output limit by reasoning effort (the
   `reasoning_budget` settings), or a request's `reasoning_budget_tokens` as in llama.cpp. Past it, at the end of a
   character, the engine forces a close in the model's voice and `</think>` instead of samples, so the turn still
-  answers; no draft is made for a token that may be forced.
+  answers; no draft is made for a token that may be forced. Qwen and DeepSeek only: Inkling's thinking has none.
 - **Code completion** (`fe/src/fim.rs`): the suffix is left out of the prompt (the model completes better without
   it) and only decides where a completion ends. Cache points at the start of the cursor's line, after other files
   and every 512 tokens keep keystrokes cheap.

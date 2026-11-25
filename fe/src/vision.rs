@@ -9,7 +9,8 @@ pub const DEEPSEEK_IMAGE: u32 = 129264;
 // Inkling's <|unused_200054|>, after <|content_image|>
 pub const INKLING_IMAGE: u32 = 200054;
 
-// whose image plan and pad token a model's prompts take (from its chat template)
+// whose chat format (its replies' reasoning and tool calls) and image plan and pad token a model takes (from its chat
+// template)
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Qwen,
