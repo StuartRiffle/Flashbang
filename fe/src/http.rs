@@ -313,7 +313,7 @@ fn chat_chunk(
 async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response> {
     let request = body(request)?;
     let (session, meta) = app.backend.ready()?;
-    let options = api::chat_options(&request)?;
+    let options = api::chat_options(&request, session.tokens.kind)?;
     let sampling = Sampling::parse(&request, session.tokens.vocab)?;
     let stops = api::stop_strings(&request)?;
     let effort = options.template.get("reasoning_effort").and_then(Value::as_str).unwrap_or("xhigh").to_owned();
@@ -339,13 +339,13 @@ async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response
                         "messages",
                     ));
                 }
-                pictures.push(vision::prepare(part, maximum, session.tokens.images).await.map_err(|e| {
+                pictures.push(vision::prepare(part, maximum, session.tokens.kind).await.map_err(|e| {
                     ApiError::bad(format!("cannot read an image: {e}"), "messages")
                 })?);
             }
         }
     }
-    let pad = session.tokens.images.pad();
+    let pad = session.tokens.kind.pad();
     if !pictures.is_empty() {
         if ids.iter().filter(|&&n| n == pad).count() != pictures.len() {
             return Err(ApiError::bad(
@@ -421,7 +421,7 @@ async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response
         let created = crate::unix_nanos() / 1_000_000_000;
         let mut detok = Detokenizer::new(session.tokens.clone(), crate::tokenizer::Tokens::opens_thinking(&prompt));
         let mut stopper = StopText::new(stops);
-        let mut output = ToolText::new(options.tools, session.tokens.dsml);
+        let mut output = ToolText::new(options.tools, session.tokens.kind);
         let (mut count, mut reasoning_tokens) = (0, 0);
         let mut finish = "stop";
         yield chat_chunk(

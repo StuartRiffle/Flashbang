@@ -14,10 +14,9 @@ pub struct Tokens {
     pub vocab: usize,
     // tokens that end inside a character (alone they decode to U+FFFD), ascending: a reasoning budget waits past them
     pub partial: Vec<u32>,
-    // DeepSeek's DSML tool calls (its template writes them) rather than Qwen's <tool_call> blocks
-    pub dsml: bool,
-    // its image plan and pad token
-    pub images: crate::vision::Kind,
+    // its chat format (Qwen's <think> and <tool_call> blocks, DeepSeek's DSML tool calls, Inkling's message blocks) and
+    // image plan
+    pub kind: crate::vision::Kind,
 }
 
 impl Tokens {
@@ -78,8 +77,7 @@ impl Tokens {
             },
         );
         env.add_filter("tojson", to_json);
-        let dsml = template.contains("｜DSML｜");
-        let images = if dsml {
+        let kind = if template.contains("｜DSML｜") {
             crate::vision::Kind::DeepSeek
         } else if template.contains("<|content_image|>") {
             crate::vision::Kind::Inkling
@@ -97,8 +95,7 @@ impl Tokens {
             eos,
             vocab,
             partial,
-            dsml,
-            images,
+            kind,
         })
     }
 

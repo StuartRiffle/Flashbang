@@ -206,9 +206,12 @@ and a model id from `/v1/models`: the loaded package's name (`Qwen-3.8-Flash-Nex
 which names whichever model is loaded, so a client set up with it keeps working when the model changes (Settings,
 Server: another alias, or none). A request's `model` does not select a model: every request goes to the loaded one.
 Set the client's context window to the engine's `context` setting and leave room for output. Context overflow is
-reported as `context_length_exceeded`. `reasoning_effort: none` disables thinking; reasoning shares the output
-budget, and past the reasoning budget (Settings, or a request's `reasoning_budget_tokens` as in llama.cpp) the thinking
-is closed so the reply still answers. Without `max_tokens` a reply may run to the end of the context, as in llama.cpp.
+reported as `context_length_exceeded`. `reasoning_effort` is none, minimal, low, medium, high or xhigh. Qwen and
+DeepSeek get their templates' low for none and minimal and xhigh for high, and none disables thinking. Inkling's
+template takes them as they are, max too, or a number 0 - 0.99 (0.9 by default); none is effort 0, at which it still
+thinks briefly, and so is `enable_thinking: false`. Reasoning shares the output budget, and past the reasoning budget
+(Settings, or a request's `reasoning_budget_tokens` as in llama.cpp; Qwen and DeepSeek) the thinking is closed so the
+reply still answers. Without `max_tokens` a reply may run to the end of the context, as in llama.cpp.
 Clients that only speak the Responses API are not supported.
 
 For long contexts, `--context 262144` uses native positions; beyond that add `--yarn-factor 4 --yarn-original

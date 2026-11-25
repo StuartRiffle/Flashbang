@@ -1,6 +1,7 @@
 use crate::{
     api::{ApiError, Result},
     tokenizer::Tokens,
+    vision::Kind,
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -50,6 +51,78 @@ impl StopText {
     }
 }
 
+// Inkling's message blocks (its chat template; llama.cpp's common/parsers/inkling.cpp)
+const INK_MODEL: &str = "<|message_model|>";
+const INK_THINK: &str = "<|content_thinking|>";
+const INK_TEXT: &str = "<|content_text|>";
+const INK_CALL: &str = "<|content_invoke_tool_json|>";
+const INK_END: &str = "<|end_message|>";
+
+// Inkling's turn, blocks of <|message_model|>[name]<|content_KIND|>...<|end_message|> (then the end of the turn's
+// token): a thinking block's text is reasoning, a text block's content; a tool call's block goes on to ToolText as
+// content from its content tag through its end tag
+#[derive(Default)]
+pub struct Blocks {
+    tail: String,
+    open: &'static str, // the open block's content tag, "" between blocks
+}
+impl Blocks {
+    pub fn route(&mut self, text: &str, final_piece: bool) -> (String, String) {
+        self.tail.push_str(text);
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        loop {
+            if self.open.is_empty() {
+                // a header, held up to its first tag: a content tag opens a block, another special token is dropped;
+                // text that cannot be a header (a space before the tag) is a text block
+                let rest = self.tail.trim_start();
+                let rest = rest.strip_prefix(INK_MODEL).unwrap_or(rest);
+                let head = &rest[..rest.find("|>").map_or(rest.len(), |n| n + 2)];
+                let blank = head.contains(char::is_whitespace);
+                if !final_piece && !blank && !head.ends_with("|>") {
+                    break;
+                }
+                match head.find("<|").filter(|_| !blank && head.ends_with("|>")) {
+                    Some(at) if head[at..].starts_with("<|content_") => {
+                        self.open = match &head[at..] {
+                            INK_THINK => INK_THINK,
+                            INK_CALL => INK_CALL,
+                            _ => INK_TEXT,
+                        };
+                        if self.open == INK_CALL {
+                            content.push_str(INK_CALL);
+                        }
+                        self.tail = rest[head.len()..].to_owned();
+                    }
+                    Some(at) => self.tail = format!("{}{}", &head[..at], &rest[head.len()..]),
+                    None => {
+                        self.open = INK_TEXT;
+                        self.tail = rest.to_owned();
+                    }
+                }
+                continue;
+            }
+            let end = self.tail.find(INK_END);
+            let hold = if final_piece { 0 } else { suffix_overlap(&self.tail, INK_END) };
+            let cut = end.unwrap_or(self.tail.len() - hold);
+            if self.open == INK_THINK {
+                reasoning.push_str(&self.tail[..cut]);
+            } else {
+                content.push_str(&self.tail[..cut]);
+            }
+            let Some(end) = end else {
+                self.tail.drain(..cut);
+                break;
+            };
+            if self.open == INK_CALL {
+                content.push_str(INK_END);
+            }
+            self.tail.drain(..end + INK_END.len());
+            self.open = "";
+        }
+        (reasoning, content)
+    }
+}
+
 pub struct Detokenizer {
     tokens: Arc<Tokens>,
     pending: Vec<u32>,
@@ -57,10 +130,12 @@ pub struct Detokenizer {
     pub thinking: bool,
     after_think: bool,
     pub reasoning: String,
+    blocks: Option<Blocks>, // Inkling's, rather than <think>
 }
 impl Detokenizer {
     pub fn new(tokens: Arc<Tokens>, thinking: bool) -> Self {
         Self {
+            blocks: (tokens.kind == Kind::Inkling).then(Blocks::default),
             tokens,
             thinking,
             pending: Vec::new(),
@@ -84,7 +159,11 @@ impl Detokenizer {
         text
     }
     pub fn route(&mut self, text: &str, final_piece: bool) -> (String, String) {
-        let (reasoning, content) = if self.thinking {
+        let (reasoning, content) = if let Some(blocks) = &mut self.blocks {
+            let routed = blocks.route(text, final_piece);
+            self.thinking = blocks.open == INK_THINK;
+            routed
+        } else if self.thinking {
             self.tail.push_str(text);
             if let Some(at) = self.tail.find("</think>") {
                 let reasoning = self.tail[..at].to_owned();
@@ -125,8 +204,9 @@ pub struct ToolText {
     active: Option<Value>,
     pub content: String,
     pub calls: Vec<Value>,
-    // DeepSeek's DSML: a <｜DSML｜ calls> block of invokes, each call's arguments streamed as they come
-    dsml: bool,
+    // DeepSeek's DSML: a <｜DSML｜ calls> block of invokes, each call's arguments streamed as they come;
+    // Inkling's JSON blocks (Blocks::route)
+    kind: Kind,
     in_block: bool,
 }
 
@@ -139,14 +219,14 @@ const DSML_PARAM: &str = "<｜DSML｜ parameter name=\"";
 const DSML_PARAM_END: &str = "</｜DSML｜ parameter>";
 
 impl ToolText {
-    pub fn new(tools: Vec<Value>, dsml: bool) -> Self {
+    pub fn new(tools: Vec<Value>, kind: Kind) -> Self {
         Self {
             tools,
             pending: String::new(),
             active: None,
             content: String::new(),
             calls: Vec::new(),
-            dsml,
+            kind,
             in_block: false,
         }
     }
@@ -288,6 +368,52 @@ impl ToolText {
         self.content.push_str(&content);
         Ok((content, calls))
     }
+
+    // Inkling's calls, <|content_invoke_tool_json|>{"name":...,"args":{...}}<|end_message|>, their arguments streamed
+    // as they come; the tags are its special tokens, so they are calls with or without tools
+    fn push_inkling(&mut self, final_piece: bool) -> Result<(String, Vec<Value>)> {
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        loop {
+            let Some(start) = self.pending.find(INK_CALL) else {
+                let hold = if final_piece { 0 } else { suffix_overlap(&self.pending, INK_CALL) };
+                let tail = self.pending.split_off(self.pending.len() - hold);
+                content.push_str(&std::mem::replace(&mut self.pending, tail));
+                break;
+            };
+            content.push_str(&self.pending[..start]);
+            self.pending.drain(..start);
+            let body = &self.pending[INK_CALL.len()..];
+            let Some(end) = body.find(INK_END) else {
+                if final_piece {
+                    return Err(ApiError::model("Model emitted an incomplete tool call"));
+                }
+                // an unknown tool is not streamed: it fails once complete
+                if let Some((name, args)) = json_arguments(body, "args")
+                    .filter(|(name, _)| self.tools.iter().any(|t| t["function"]["name"] == *name))
+                    .map(|(name, args)| (name, args.to_owned()))
+                {
+                    calls.extend(self.emit(&name, &args)?);
+                }
+                break;
+            };
+            let body = &body[..end];
+            let invalid = || ApiError::model("Model emitted an invalid tool call");
+            let call: Value = serde_json::from_str(body).map_err(|_| invalid())?;
+            // the arguments' text, as streamed (a repeated key makes it differ from the parse)
+            let (name, args) = json_arguments(body, "args").ok_or_else(invalid)?;
+            if call["name"] != name || serde_json::from_str::<Value>(args).ok().as_ref() != Some(&call["args"]) {
+                return Err(invalid());
+            }
+            let args = args.to_owned();
+            calls.extend(self.emit(&name, &args)?);
+            self.calls.push(self.active.take().unwrap());
+            self.pending.drain(..INK_CALL.len() + end + INK_END.len());
+        }
+        self.content.push_str(&content);
+        Ok((content, calls))
+    }
+
     fn parse(&self, body: &str) -> Result<Value> {
         let invalid = || ApiError::model("Model emitted an invalid tool call");
         let (name, args) = if body.trim_start().starts_with('{') {
@@ -356,8 +482,10 @@ impl ToolText {
         const START: &str = "<tool_call>";
         const END: &str = "</tool_call>";
         self.pending.push_str(text);
-        if self.dsml {
-            return self.push_dsml(final_piece);
+        match self.kind {
+            Kind::DeepSeek => return self.push_dsml(final_piece),
+            Kind::Inkling => return self.push_inkling(final_piece),
+            Kind::Qwen => {}
         }
         let mut content = String::new();
         let mut calls = Vec::new();
@@ -405,7 +533,7 @@ impl ToolText {
             };
             let body = &self.pending[START.len()..end];
             let call = self.parse(body)?;
-            let args = json_arguments(body)
+            let args = json_arguments(body, "arguments")
                 .map(|(_, args)| args.to_owned())
                 .unwrap_or_else(|| call["function"]["arguments"].as_str().unwrap().to_owned());
             if serde_json::from_str::<Value>(&args)
@@ -429,7 +557,7 @@ impl ToolText {
             return self.push(text, true);
         }
         let result = self.push(text, false)?;
-        if !self.pending.starts_with("<tool_call>") && !self.in_block {
+        if !self.pending.starts_with("<tool_call>") && !self.pending.starts_with(INK_CALL) && !self.in_block {
             let (tail, calls) = self.push("", true)?;
             return Ok((result.0 + &tail, [result.1, calls].concat()));
         }
@@ -469,7 +597,7 @@ impl ToolText {
     }
 
     fn preview(&self, body: &str) -> Option<(String, String)> {
-        if let Some((name, args)) = json_arguments(body) {
+        if let Some((name, args)) = json_arguments(body, "arguments") {
             return Some((name, args.to_owned()));
         }
         let (name, mut params) = body
@@ -558,7 +686,8 @@ fn parameter_value(schema: &Value, raw: &str) -> std::result::Result<Value, serd
     })
 }
 
-fn json_arguments(body: &str) -> Option<(String, &str)> {
+// a JSON call's name and its arguments' text (under field), whole or so far
+fn json_arguments<'a>(body: &'a str, field: &str) -> Option<(String, &'a str)> {
     let mut rest = body.trim_start().strip_prefix('{')?.trim_start();
     let mut name = None;
     loop {
@@ -568,7 +697,7 @@ fn json_arguments(body: &str) -> Option<(String, &str)> {
             .trim_start()
             .strip_prefix(':')?
             .trim_start();
-        if key_value == "arguments" && rest.starts_with('{') && name.is_some() {
+        if key_value == field && rest.starts_with('{') && name.is_some() {
             let mut value = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
             return match value.next()? {
                 Ok(_) => Some((name?, &rest[..value.byte_offset()])),

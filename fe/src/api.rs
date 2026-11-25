@@ -3,6 +3,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use crate::vision::Kind;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -284,7 +285,7 @@ pub struct ChatOptions {
     pub required: bool,
 }
 
-pub fn chat_options(req: &Value) -> Result<ChatOptions> {
+pub fn chat_options(req: &Value, kind: Kind) -> Result<ChatOptions> {
     if req.get("n").is_some_and(|n| n != 1) {
         return Err(ApiError::bad("Only n=1 is supported", "n"));
     }
@@ -442,12 +443,26 @@ pub fn chat_options(req: &Value) -> Result<ChatOptions> {
             "stream_options",
         ));
     }
-    if let Some(effort) = req
+    let effort = req
         .get("reasoning_effort")
         .or_else(|| template.get("reasoning_effort"))
         .filter(|v| !v.is_null())
-        .cloned()
-    {
+        .cloned();
+    // Inkling's template takes the names (none: 0) and a number 0 - 0.99 as they are, and has no switch for thinking:
+    // enable_thinking false is none. The others get Qwen's low, medium and xhigh (none also turns thinking off).
+    if kind == Kind::Inkling {
+        let names = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+        if let Some(effort) = &effort
+            && !effort.as_str().is_some_and(|e| names.contains(&e))
+            && !effort.as_f64().is_some_and(|n| (0.0..=0.99).contains(&n))
+        {
+            return Err(ApiError::bad("Invalid reasoning_effort", "reasoning_effort"));
+        }
+        let off = template.get("enable_thinking") == Some(&json!(false));
+        if let Some(effort) = effort.or_else(|| off.then(|| json!("none"))) {
+            template.insert("reasoning_effort".into(), effort);
+        }
+    } else if let Some(effort) = effort {
         let effort = effort
             .as_str()
             .ok_or_else(|| ApiError::bad("Invalid reasoning_effort", "reasoning_effort"))?;
@@ -519,5 +534,29 @@ mod tests {
         assert!(reasoning_budget(&json!({"reasoning_budget_tokens": "x"}), auto, "low", 1024).is_err());
         assert!(reasoning_budget(&json!({"reasoning_budget_tokens": -2}), auto, "low", 1024).is_err());
         assert!(thinking_close(true).ends_with("\n</think>\n\n") && thinking_close(false).ends_with("\n</think>\n\n"));
+    }
+
+    #[test]
+    fn reasoning_efforts() {
+        let options = |extra: Value, kind| {
+            let mut req = json!({"messages":[{"role":"user","content":"Hi."}]});
+            req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            chat_options(&req, kind)
+                .map(|o| ["reasoning_effort", "enable_thinking"].map(|k| o.template.get(k).cloned()))
+        };
+        let inkling = |extra| options(extra, Kind::Inkling).map(|[effort, _]| effort);
+        assert_eq!(inkling(json!({"reasoning_effort":"none"})).unwrap(), Some(json!("none")));
+        assert_eq!(inkling(json!({"reasoning_effort":"max"})).unwrap(), Some(json!("max")));
+        assert_eq!(inkling(json!({"chat_template_kwargs":{"reasoning_effort":0.5}})).unwrap(), Some(json!(0.5)));
+        assert_eq!(inkling(json!({"enable_thinking":false})).unwrap(), Some(json!("none")));
+        assert_eq!(inkling(json!({"enable_thinking":false,"reasoning_effort":"high"})).unwrap(), Some(json!("high")));
+        assert_eq!(inkling(json!({})).unwrap(), None);
+        assert!(inkling(json!({"reasoning_effort":1})).is_err());
+        assert!(inkling(json!({"reasoning_effort":"extreme"})).is_err());
+        let qwen = |extra| options(extra, Kind::Qwen).unwrap();
+        assert_eq!(qwen(json!({"reasoning_effort":"none"})), [Some(json!("low")), Some(json!(false))]);
+        assert_eq!(qwen(json!({"reasoning_effort":"high"})), [Some(json!("xhigh")), Some(json!(true))]);
+        assert!(options(json!({"reasoning_effort":"max"}), Kind::Qwen).is_err());
+        assert!(options(json!({"reasoning_effort":0.5}), Kind::DeepSeek).is_err());
     }
 }
