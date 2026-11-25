@@ -313,7 +313,7 @@ fn chat_chunk(
 async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response> {
     let request = body(request)?;
     let (session, meta) = app.backend.ready()?;
-    let options = api::chat_options(&request)?;
+    let options = api::chat_options(&request, session.tokens.kind)?;
     let sampling = Sampling::parse(&request, session.tokens.vocab)?;
     let stops = api::stop_strings(&request)?;
     let effort = options.template.get("reasoning_effort").and_then(Value::as_str).unwrap_or("xhigh").to_owned();
