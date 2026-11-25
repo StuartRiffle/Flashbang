@@ -339,13 +339,13 @@ async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response
                         "messages",
                     ));
                 }
-                pictures.push(vision::prepare(part, maximum, session.tokens.dsml).await.map_err(|e| {
+                pictures.push(vision::prepare(part, maximum, session.tokens.images).await.map_err(|e| {
                     ApiError::bad(format!("cannot read an image: {e}"), "messages")
                 })?);
             }
         }
     }
-    let pad = if session.tokens.dsml { vision::DEEPSEEK_IMAGE } else { vision::IMAGE_PAD };
+    let pad = session.tokens.images.pad();
     if !pictures.is_empty() {
         if ids.iter().filter(|&&n| n == pad).count() != pictures.len() {
             return Err(ApiError::bad(

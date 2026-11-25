@@ -16,6 +16,8 @@ pub struct Tokens {
     pub partial: Vec<u32>,
     // DeepSeek's DSML tool calls (its template writes them) rather than Qwen's <tool_call> blocks
     pub dsml: bool,
+    // its image plan and pad token
+    pub images: crate::vision::Kind,
 }
 
 impl Tokens {
@@ -77,6 +79,13 @@ impl Tokens {
         );
         env.add_filter("tojson", to_json);
         let dsml = template.contains("｜DSML｜");
+        let images = if dsml {
+            crate::vision::Kind::DeepSeek
+        } else if template.contains("<|content_image|>") {
+            crate::vision::Kind::Inkling
+        } else {
+            crate::vision::Kind::Qwen
+        };
         env.add_template_owned("chat", strip_generation(&template))?;
         let vocab = tokenizer.get_vocab_size(true);
         let partial = (0..vocab as u32)
@@ -89,6 +98,7 @@ impl Tokens {
             vocab,
             partial,
             dsml,
+            images,
         })
     }
 
