@@ -146,7 +146,10 @@ State: a slot holds each layer's window ring (`DSF_RING` positions of its latent
 tails (the first row of each of the last `DSF_TG` groups: a step's drafts may be rejected, so the next step may start
 in any of its groups); a KV page holds each source's latents and index keys of its 128 positions (about 3.2 KB a token
 in f16). Both are positional, so a rejected draft or a reconfiguration needs no rollback buffers. A stage boundary may
-only fall where no later layer reads an earlier stage's latents or picks (`DsfArch::cut_ok`: layers 8, 14 or 20).
+only fall where no later layer reads an earlier stage's picks or 2:1 latents (`DsfArch::cut_ok`: layers 8, 14, 20, 24,
+28, 32 or 36). A stage after layer 20 that reads its 1:1 latents keeps a copy of source 20's pages (`Model::msrc`,
+`mkv`): each step carries layer 20's new latents and index keys over (and, after its mixer, the candidate blocks) and
+writes them there before the stage's first job; snapshots restore into both.
 
 DSpark, the drafter (the package's `mtp.*`, `Model::spark_*`): three blocks shaped as the model's layers
 (hyper-connections, window-only attention, 3 of 128 experts) draft a block of 5 tokens a pass:

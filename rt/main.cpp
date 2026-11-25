@@ -88,11 +88,16 @@ struct DsfArch {
         return (size_t)(dsf::NL + dsf::SNB) * dsf::RING * dsf::AD * kv_bytes(kvt) + 3 * 2 * dsf::AD * 4 * DSF_TG;
     }
     static size_t slot_auto(int sfmt, int kvt, int ndev) { return (slot_bytes(sfmt, kvt) + 12 * KP * token_bytes(kvt)) / ndev; }
-    // a stage boundary at layer b: no layer from b on reads the latents, picks or candidate blocks of a layer before it
+    // a stage boundary at layer b: no layer from b on reads the picks of a layer before it, or the latents of a 2:1
+    // source before it; a 1:1 source's latents (and its candidate blocks) are copied to the later stages that read them
+    // (dsf::Model::msrc), so the decoder (layers 20-39, source 20) may split where it picks anew (24, 28, 32, 36)
     static bool cut_ok(const Model& m, int b) {
         for (int l = b; l < dsf::NL; l++)
-            if (m.ratio[l] && (m.kvsrc[l] < b || m.topsrc[l] < b || (m.cand >= 0 && m.cand < b && l > m.cand)))
-                return false;
+            if (m.ratio[l]) {
+                const int s = m.kvsrc[l];
+                if (m.topsrc[l] < b || (s < b && m.ratio[s] != 1) || (m.cand >= 0 && m.cand < b && l > m.cand && m.cand != s))
+                    return false;
+            }
         return true;
     }
     static const char* gemv_weight() { return "attn_q_b"; }
@@ -984,9 +989,9 @@ int main(int argc, char** argv) {
     }
 
     if (info->arch == Arch::DSF) {
-        if (ndev > 4) {   // its stages may only start at layers 8, 14 and 20 (DsfArch::cut_ok)
-            printf("gpus: DSF runs on 4 of %d GPUs (a KV source and the layers reading it share a GPU)\n", ndev);
-            ndev = 4;
+        if (ndev > 8) {   // its stages may only start at layers 8, 14, 20, 24, 28, 32 and 36 (DsfArch::cut_ok)
+            printf("gpus: DSF runs on 8 of %d GPUs (a stage starts where its layers read no earlier picks)\n", ndev);
+            ndev = 8;
         }
         if (cfg.i("waves") <= 0)   // about four steps hide the CPU experts' legs; more cost experts (each wave's workspaces)
             waves = std::max(ndev, std::min(2 * ndev, 4));
@@ -1433,7 +1438,7 @@ int main(int argc, char** argv) {
                     if (cuts[i] > bnd[d - 1] && (best < 0 || std::abs(cuts[i] - bnd[d]) < std::abs(best - bnd[d])))
                         best = cuts[i];
                 if (best != bnd[d])
-                    printf("split: GPU%zu from layer %d, not %d (a KV source and the layers reading it share a GPU)\n", d, best, bnd[d]);
+                    printf("split: GPU%zu from layer %d, not %d (a stage starts where its layers read no earlier picks)\n", d, best, bnd[d]);
                 bnd[d] = best;
             }
         }
