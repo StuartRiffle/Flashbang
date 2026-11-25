@@ -35,21 +35,24 @@ engine identifies a loaded package by architecture (from its tensors), width and
 reads it at startup, so adding a model is a header, its `kModels` entry and its sources in `tool/model_sources.json`.
 A `ModelInfo` may also carry its own setting defaults (`defaults`: over the engine's, under the file's and its section).
 
-Three architectures. QFN and DENSE are 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated
+Four architectures. QFN and DENSE are 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated
 attention; GDN has 16 k heads of 128 (v head h uses k head h % 16), attention heads are 256 wide. DSF has no recurrent
-layers: sliding-window plus compressed sparse latent attention in every layer (2.3):
+layers: sliding-window plus compressed sparse latent attention in every layer (2.3). INK loops a block of its layers
+three times a token, with window and global attention and short convolutions (2.4):
 
 | arch | code | models | shape |
 |---|---|---|---|
 | `Arch::QFN` (`qwen4exp`) | `rt/qfn.h` | Qwen3.8 Flash Next | compile time: `model/qwen-3.8-flash-next.h`, namespace `qfn` |
 | `Arch::DENSE` (`qwen35`) | `rt/dense.h` | Qwen3.8 27B, Qwen3.5 9B | runtime globals in `dn::`, set once by `dn::shape(info->shape)` before any Model exists |
 | `Arch::DSF` (`deepseek41`) | `rt/dsf.h`, `rt/dsf.cu`, `rt/dsf_vision.h` | DeepSeek V4.1 Flash 1017 | compile time: `model/deepseek-v4.1-flash.h`, namespace `dsf`; the attention layout from the package |
+| `Arch::INK` (`inkling2_loop`) | `rt/ink.h`, `rt/ink.cu`, `rt/ink_vision.h` | Inkling 2 Mini | compile time: `model/inkling-2-mini.h`, namespace `ink` |
 
 The dense path reuses QFN's `Seq`, `Seg`, `Wt`, sampling and step machinery; it has no experts, n-grams or
 hyper-connections, and one wave per GPU by default. DSF reuses the same and QFN's expert machinery (`ExpertCacheT`
 shaped by its model: residency, promotions, DRAM caches, CPU expert jobs) and n-gram row cache. The conductor's body
-in `main()` is a generic lambda over an arch traits type (`QfnArch`, `DsfArch`: the stage types, the shape, a few
-sizes), so QFN and the dense models compile to the same code as before.
+in `main()` is a generic lambda over an arch traits type (`QfnArch`, `DsfArch`, `InkArch`: the stage types, the shape,
+a few sizes), so QFN and the dense models compile to the same code as before. INK reuses DSF's pattern (stages of
+layers, its experts all resident, positional state) and its DSpark conductor paths.
 
 ### 2.1 QFN forward pass
 
@@ -175,7 +178,60 @@ Vision (`rt/dsf_vision.h`): a ViT of 32 blocks of 1024 over 14 x 14 patches (RMS
 a 3 x 3 merge and a GELU MLP to 5120; an image's tokens are `[start] ([image] x w [newline]) x h [end]`, the whole block
 in the vision task's embeddings.
 
-### 2.4 Packages
+### 2.4 INK forward pass (llama.cpp `inkling2_loop`)
+
+Inkling 2 Mini: 24 layers, width 2304, vocab 201024 (200058 real), native context 1M, no RoPE. Layers 6-17 loop: a
+token visits them three times with their weights shared, 48 visits in all, each with its own KV and convolution state.
+Every expert must be resident (`rt/ink.h`; the engine refuses to start otherwise).
+
+```
+x = RMSNorm(E[tok]; token_embd_norm) (image rows as they are); blocks = []
+visits: 0-5, then 6-17 three times, then 18-23
+  a block (every 6th layer's input) joins blocks and restarts the stream; layer inputs are depth mixes:
+  mix(q) = sum_s softmax_s(n_s . q / sqrt(2304)) n_s, n_s the RMS-normed states (blocks, then the stream)
+  loop passes 2 and 3 start again from the prelude's output; their messages m_q,k,v,ffn mix the previous pass's last
+  block input and output, gated into each input: x - tanh(W_f g) x + tanh(W_g g) m, g = W_down [rms(x) | rms(m)] (64)
+Attention: one mix (window layers) or three (global layers 5, 11, 17, 23: q, k and v inputs), RMS-normed
+  q = clip(W_q x qc, 22.6) (24 heads of 128); k, v = conv(W_k x), conv(W_v x) (8 heads): a causal convolution of 4 taps
+  (global layers: plus input-dependent taps), k clipped, v RMS-normed; r = clip(W_rel x rc, 8) (16 a head);
+  global layers scale q and r by 1 + 0.1 ln(max(1, (pos + 1) / 8192))
+  logit = q . k / sqrt(128) + r . rel_bias[d] - sink (d < 1024; farther: - sink), a virtual sink logit 0; a window of
+  1024 positions or every one; out sigmoid(W_gate x), W_o, its own convolution into the stream
+MoE:  8 of 128 by sigmoid score + bias, weights the scores over their sum times 8; SiTU 4 tanh(g / 4) sigmoid(g)
+      25 tanh(u / 25); NVFP4 experts' per-expert scales on gate/up and down; the output's convolution into the stream
+logits = 30 tanh(W_out RMSNorm(mix(blocks, x)) / 30)
+```
+
+State: a slot holds each window visit's K and V ring (`INK_RING`: the window and a step's tokens) and every visit's
+convolution ring (the last `INK_NCR` positions of k, v, the attention's output and the FFN's); a KV page holds the
+global visits' K and V. All positional, as DSF's. A stage boundary falls outside the loop (`InkArch::cut_ok`: at most
+layer 6, or from layer 18 on); the stream and the block inputs cross it.
+
+DSpark, the drafter (the package's `mtp.*`, llama.cpp's dflash with a Markov context; `Model::spark_*`): three dense
+layers (RoPE 1e6 on all 128 dims; the first and last a window of 1025, the middle one every position) draft a block of
+8 rows a pass:
+
+```
+every row of every step: features f = [x at the inputs of visits 5, 23, 41 | the head's normed rows]
+  layer b's context: m = RMSNorm(sum_i mix_b,i f_i; ctx_norm_b); K = rope(RMSNorm_head(W_kc m)), V = W_vc m
+  (window layers: rings in the slot; the middle layer: the pages, after the global visits'); f_rnn = the same mix with
+  the Markov head's weights, kept for the last INK_NCR positions
+after sampling, for each sampled segment (s: its last kept token's position, t: the token sampled after it):
+  rows [RMSNorm(E[t]; the drafter's norm), mask_1 .. mask_7] at positions s+1 .. s+8
+  3 layers: q, k RMS-normed per head and rotated, attention over the context before the block and the whole block,
+  SwiGLU FFN; logits = W_out RMSNorm(x) (the model's lm head)
+  for i in 1..7: [h | c | k] = W_j [state | W_1[d_i-1] | hidden_i | f_rnn(s)] + b, d_0 = t
+                 state = tanh(c) + sigmoid(h) (state - tanh(c)); d_i = argmax 30 tanh((logits_i + W_2 tanh(k) + b_2) / 30)
+```
+
+Inkling's drafter has no confidence head: a draft's chance to stand is the share of verified drafts with its softmax
+probability (in tenths) that stood, learned as they are verified from a prior of p^2 (`Model::Calib`; the drafter's
+probabilities run high). The conductor verifies them as DSF's (section 5); `mtp_min_p` is 0.3 for Inkling. Features of visits on earlier stages cross to the last one with the stream.
+
+Vision (`rt/ink_vision.h`, llama.cpp's inkling2v): a ViT of 23 layers of 1024 over 20 x 20 patches (LayerNorm, a CLS
+token, 2-D rotary embedding, GELU), a 2 x 2 merge and a GELU MLP to 2304.
+
+### 2.5 Packages
 
 One stored (uncompressed) ZIP64 per model and quant, `<stem>-<Q2|Q3|Q4>.flashbang.zip`, built by
 `tool/model_zip.py` from pinned GGUFs (`tool/model_sources.json`, a recipe per model and quant): `manifest.txt` (one

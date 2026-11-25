@@ -48,5 +48,6 @@ inline constexpr ModelInfo inkling2_mini = {
     .arch = Arch::INK,
     .shape = { ink::D, ink::NL, ink::FF, 0, ink::AH, ink::AKV, ink::NV },
     .image_pad = 200054,   // <|unused_200054|>
+    .defaults = "mtp_min_p 0.3",   // (its drafts' chances: Model::Calib)
 };
 #endif

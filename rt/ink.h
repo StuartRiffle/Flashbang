@@ -132,6 +132,35 @@ struct Model {
     Meta *smd = nullptr, *hsm = nullptr;                     // the draft rows' meta (device, pinned)
     float *hsx = nullptr, *hsconf = nullptr, *hF = nullptr;  // pinned: the draft rows, chances, the features' carry
     int* hsdid = nullptr;
+    // a draft's chance to stand: the share of verified drafts with its probability that stood (10 bins, from a prior
+    // of p^2; the drafter's probabilities run high); each slot's latest drafts' probabilities, for the step verifying them
+    struct Calib {
+        std::mutex mu;
+        double n[10], a[10];
+        Calib() {
+            for (int b = 0; b < 10; b++) {
+                const double p = (b + 0.5) / 10;
+                n[b] = 8;
+                a[b] = 8 * p * p;
+            }
+        }
+        float at(float p) {
+            lock_guard l(mu);
+            const int b = std::clamp((int)(p * 10), 0, 9);
+            return (float)(a[b] / n[b]);
+        }
+        void add(float p, bool stood) {
+            lock_guard l(mu);
+            const int b = std::clamp((int)(p * 10), 0, 9);
+            n[b]++;
+            a[b] += stood;
+            if (n[b] > 2000) {
+                n[b] /= 2;
+                a[b] /= 2;
+            }
+        }
+    } cal;
+    vector<std::array<float, SBS>> sraw;
     bool spark() const { return has_mtp && l1 == NL; }
     bool feat_here() const {
         for (int v : SFV)
@@ -414,6 +443,7 @@ struct Model {
             s_anorm.resize(D);
             m.get("mtp.token_embd_norm.weight").read(0, D * 4, s_anorm.data());
             s_mask.resize((size_t)(SBS - 1) * D);
+            sraw.assign(nslot, {});
             m.get("mtp.mask_embd.weight").read(0, s_mask.size() * 4, s_mask.data());
         }
 
@@ -793,7 +823,7 @@ struct Model {
         ink_skeep(smx + SNB * S, sfr, T, md, st);
     }
 
-    // the nd blocks of the draft rows (smd, dx): their drafts and chances (the softmax probability of each) in ddid, dconf
+    // the nd blocks of the draft rows (smd, dx): their drafts and the softmax probability of each in ddid, dconf
     void spark_pass(int nd, cudaStream_t st) {
         const int n = nd * SBS;
         for (int b = 0; b < SNB; b++) {
@@ -1197,6 +1227,8 @@ struct Pipe {
                 for (int k = 1; k < (int)g.tok.size() && g.outs[k - 1] == g.tok[k]; k++)
                     g.outs.push_back(draw(k));
                 g.acc = (int)g.outs.size();
+                for (int k = 1; k < (int)g.tok.size() && k <= g.acc && h->spark(); k++)   // each draft reached: whether it stood
+                    h->cal.add(h->sraw[g.sq->slot][k], g.outs[k - 1] == g.tok[k]);
             } else {
                 g.out = draw(g.nlog - 1);
             }
@@ -1207,7 +1239,7 @@ struct Pipe {
             edge(gate, smp);
 
         // DSpark: a block of drafts after each sampled segment's last kept token (up to INK_NDM segments whose blocks stay
-        // inside the context); a segment's drafts are those whose probabilities' product is mtp_min_p or more
+        // inside the context); a segment's drafts are those whose chances' product (Calib) is mtp_min_p or more
         auto ds = make_shared<vector<int>>();
         for (int i = 0; i < (int)sg.size() && sj && mtp; i++)
             if (sg[i].sample && sg[i].sq->mtp_ok && sg[i].p0 + (int)sg[i].tok.size() + SBS < qfn::CTX && (int)ds->size() < INK_NDM)
@@ -1251,7 +1283,10 @@ struct Pipe {
                 sq.mdraft = -1;
                 sq.mmore.clear();
                 sq.mstand.clear();
-                for (int i = 1; i < SBS && (stand *= h->hsconf[i * INK_NDM + g]) >= qfn::mtp_min_p; i++) {
+                auto& raw = h->sraw[sq.sq->slot];
+                for (int i = 1; i < SBS; i++)
+                    raw[i] = h->hsconf[i * INK_NDM + g];
+                for (int i = 1; i < SBS && (stand *= h->cal.at(raw[i])) >= qfn::mtp_min_p; i++) {
                     const int d = h->hsdid[i * INK_NDM + g];
                     if (i > 1)
                         sq.mmore.push_back(d);
