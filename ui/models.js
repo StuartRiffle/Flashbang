@@ -8,6 +8,7 @@ const ABOUT = {   // a model's tagline and its description
   "27b": ["dense 27B", "Dense 27B: its weights must fit in VRAM."],
   "9b": ["dense 9B", "Dense 9B: its weights must fit in VRAM."],
   dsf: ["552B MoE · Engram", "552B MoE with 197B of Engram n-gram tables. Experts that miss VRAM run on the CPU from a DRAM cache in front of the package, so RAM plus VRAM, then the drive, sets its speed."],
+  ink: ["26B looped MoE · 3B active", "26B MoE whose middle 12 layers run three times a token, 3B active per token, natively NVFP4. Every expert must be on the GPUs, so its weights must fit in VRAM."],
 };
 
 const el = (tag, text, cls) => {
