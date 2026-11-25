@@ -16,6 +16,7 @@
 // of its 128 positions.
 #include "qfn.h"
 #include "ink_ops.h"
+#include "ink_vision.h"
 #include "../model/inkling-2-mini.h"
 
 namespace ink {
@@ -685,16 +686,6 @@ struct Model {
                                 h + (m->v0 - windows_before(m->v0)) * vb });
         return (NVIS - windows_before(NVIS)) * vb;
     }
-};
-
-// the vision encoder: not yet (images off)
-struct Vision {
-    int nout = D, dev = 0, max_tok = 1024;
-    bool valid(int, int, int, int) const { return false; }
-    bool load(const string&, bool) { return false; }
-    size_t bytes() { return 0; }
-    void place(Space*) {}
-    void encode(vis::Task&, cudaStream_t) {}
 };
 
 // one wave: the stages in layer order

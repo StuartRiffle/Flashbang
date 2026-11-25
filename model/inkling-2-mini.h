@@ -40,6 +40,6 @@ inline constexpr ModelInfo inkling2_mini = {
     .stem = "Inkling-2-Mini",
     .arch = Arch::INK,
     .shape = { ink::D, ink::NL, ink::FF, 0, ink::AH, ink::AKV, ink::NV },
-    .image_pad = -1,
+    .image_pad = 200054,   // <|unused_200054|>
 };
 #endif
