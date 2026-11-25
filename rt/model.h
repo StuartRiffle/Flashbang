@@ -105,9 +105,8 @@ struct Model {
     shared_ptr<Zip> zip;
 
     // a GGUF in place (for development, before packaging): its shards (<name>-00001-of-0000N.gguf .. beside the first),
-    // their tensors at their offsets, the numeric metadata as hyperparameters. No MTP, vision or assets. With a prefix:
-    // its tensors join the model's under prefix + name (a DSpark drafter's as mtp.*), the model's root kept
-    bool load_gguf(const string& first, bool direct, const string& prefix = "") {
+    // their tensors at their offsets, the numeric metadata as hyperparameters. No MTP, vision or assets
+    bool load_gguf(const string& first, bool direct) {
         static const char* names[] = { "f32",    "f16",   "q4_0",    "q4_1",    nullptr, nullptr, "q5_0",   "q5_1",  "q8_0",   "q8_1",
                                        "q2_K",   "q3_K",  "q4_K",    "q5_K",    "q6_K",  "q8_K",  "iq2_xxs", "iq2_xs", "iq3_xxs", "iq1_s",
                                        "iq4_nl", "iq3_s", "iq2_s",   "iq4_xs",  nullptr, nullptr, nullptr,  nullptr, nullptr, "iq1_m",
@@ -123,8 +122,7 @@ struct Model {
             }
         }
 
-        if (prefix.empty())
-            root = first;
+        root = first;
         for (const string& p : paths) {
             auto f = make_shared<fio::File>();
             if (!f->init(p, direct))
@@ -207,7 +205,6 @@ struct Model {
                 x.size = x.nb1() * x.ne[1] * x.ne[2] * x.ne[3];
                 x.f = f;
                 x.path = p;
-                x.name = prefix + x.name;
                 t[x.name] = x;
             }
         }

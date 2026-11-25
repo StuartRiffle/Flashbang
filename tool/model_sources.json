@@ -368,10 +368,10 @@
         }
       ],
       "mtp": {
-        "url": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/resolve/dfcee0ec8d6b874c6663eca0fc55d90ab32534c8/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
-        "name": "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
-        "sha256": "6ba6ac1b331c540691a209e7fc97dec2a24e295acb1e755c84c7d24a4373927a",
-        "size": 7976914240,
+        "url": "https://huggingface.co/sirfyyn/DeepSeek-V4.1-Flash-1017-DSpark-FLE-GGUF/resolve/5f2655ec052aaeafd43b7fd7066133c751fc2586/FLE-DSpark-V4.1-1017-Q2K-Q8.gguf",
+        "name": "FLE-DSpark-V4.1-1017-Q2K-Q8.gguf",
+        "sha256": "c223adafb9aa0e125557907165f54c555f3fa576918f9561979136bca8822482",
+        "size": 5216519072,
         "prefix": "mtp."
       },
       "assets": [
@@ -468,10 +468,10 @@
         }
       ],
       "mtp": {
-        "url": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/resolve/dfcee0ec8d6b874c6663eca0fc55d90ab32534c8/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
-        "name": "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
-        "sha256": "6ba6ac1b331c540691a209e7fc97dec2a24e295acb1e755c84c7d24a4373927a",
-        "size": 7976914240,
+        "url": "https://huggingface.co/sirfyyn/DeepSeek-V4.1-Flash-1017-DSpark-FLE-GGUF/resolve/5f2655ec052aaeafd43b7fd7066133c751fc2586/FLE-DSpark-V4.1-1017-Q2K-Q8.gguf",
+        "name": "FLE-DSpark-V4.1-1017-Q2K-Q8.gguf",
+        "sha256": "c223adafb9aa0e125557907165f54c555f3fa576918f9561979136bca8822482",
+        "size": 5216519072,
         "prefix": "mtp."
       },
       "assets": [
@@ -575,10 +575,10 @@
         }
       ],
       "mtp": {
-        "url": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/resolve/dfcee0ec8d6b874c6663eca0fc55d90ab32534c8/dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
-        "name": "dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf",
-        "sha256": "6ba6ac1b331c540691a209e7fc97dec2a24e295acb1e755c84c7d24a4373927a",
-        "size": 7976914240,
+        "url": "https://huggingface.co/sirfyyn/DeepSeek-V4.1-Flash-1017-DSpark-FLE-GGUF/resolve/5f2655ec052aaeafd43b7fd7066133c751fc2586/FLE-DSpark-V4.1-1017-Q2K-Q8.gguf",
+        "name": "FLE-DSpark-V4.1-1017-Q2K-Q8.gguf",
+        "sha256": "c223adafb9aa0e125557907165f54c555f3fa576918f9561979136bca8822482",
+        "size": 5216519072,
         "prefix": "mtp."
       },
       "assets": [

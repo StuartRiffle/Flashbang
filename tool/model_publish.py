@@ -62,8 +62,8 @@ tags: [flashbang]
 # {REPOS[model].removesuffix('-Flashbang')} for Flashbang
 
 Packages of [{BASE[model]}](https://huggingface.co/{BASE[model]}) for the Flashbang inference engine: each is one
-uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer (DeepSeek's: its DSpark drafter, not run
-yet), the vision encoder, the tokenizer and the chat template. The Flashbang app downloads them; a `.torrent` beside
+uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer (DeepSeek's: a Q2_K DSpark drafter), the
+vision encoder, the tokenizer and the chat template. The Flashbang app downloads them; a `.torrent` beside
 each uses this repository as its web seed.
 
 | quant | package | repackages |

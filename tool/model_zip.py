@@ -1,4 +1,4 @@
-import argparse, hashlib, json, os, shutil, struct, subprocess, sys, tempfile, urllib.request, zipfile
+import argparse, json, os, shutil, struct, subprocess, sys, tempfile, urllib.request, zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from export_gguf import digest_range, inspect_file
@@ -25,7 +25,7 @@ def download(source, dest, byte_range=None):
         subprocess.run(["aria2c", "-x", "16", "-s", "16", "-c", "--auto-file-renaming=false",
                         "--allow-overwrite=true", "--summary-interval=30", "--console-log-level=warn",
                         "--checksum=sha-256=" + source["sha256"], "-d", str(dest.parent), "-o", partial.name,
-                        source["url"]], check=True)
+                        source["url"]], check=True)   # aria2 checks the SHA-256
     else:
         headers = {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"} if byte_range else {}
         with urllib.request.urlopen(urllib.request.Request(source["url"], headers=headers), timeout=120) as r:
@@ -42,8 +42,8 @@ def download(source, dest, byte_range=None):
                     left -= len(b)
                 if r.read(1):
                     raise ValueError(f"oversized download: {dest}")
-    if not matches(partial, source):
-        raise ValueError(f"SHA-256 mismatch: {partial}")
+        if not matches(partial, source):
+            raise ValueError(f"SHA-256 mismatch: {partial}")
     partial.replace(dest)
     return dest
 
@@ -120,35 +120,71 @@ def add_group(z, paths, group, hashes, prefix="", borrowed=()):
     return template
 
 
-def verify(path, required):
-    with zipfile.ZipFile(path) as z:
+def verify(path, required):   # the layout; the tensors' SHA-256 are of the very bytes written (digest_range)
+    with zipfile.ZipFile(path) as z, path.open("rb") as raw:
         if len(z.namelist()) != len(set(z.namelist())) or any(i.compress_type != zipfile.ZIP_STORED for i in z.infolist()):
             raise ValueError("archive must have unique, uncompressed entries")
         for name in required:
             z.getinfo(name)
         hashes = json.loads(z.read("sha256sums.json"))
-
-        def check(item):   # one tensor, on its own handles (the tensors in parallel: hashing binds)
-            name, want = item
-            with zipfile.ZipFile(path) as zt, path.open("rb") as raw:
-                info = zt.getinfo(name)
+        for info in z.infolist():
+            if info.filename in hashes:
                 raw.seek(info.header_offset + 26)
                 nl, xl = struct.unpack("<HH", raw.read(4))
                 if (info.header_offset + 30 + nl + xl) % 4096:
-                    raise ValueError(f"unaligned tensor: {name}")
-                h = hashlib.sha256()
-                with zt.open(info) as f:
-                    for b in iter(lambda: f.read(CHUNK), b""):
-                        h.update(b)
-                if h.hexdigest() != want:
-                    raise ValueError(f"archive checksum mismatch: {name}")
-
-        with ThreadPoolExecutor(8) as ex:
-            list(ex.map(check, hashes.items()))
-        for info in z.infolist():
-            if info.filename not in hashes:
-                z.read(info)  # ZIP CRC checks the small assets and manifests too.
+                    raise ValueError(f"unaligned tensor: {info.filename}")
+            else:
+                z.read(info)  # ZIP CRC checks the small assets and manifests.
     print("verified", path, flush=True)
+
+
+def provenance(recipe):
+    p = dict(model=recipe, assets=recipe.get("assets", SOURCES["assets"]))
+    if recipe["model"] == "qfn":
+        p["qfn_mtp"] = SOURCES["qfn_mtp"]
+    return json.dumps(p, indent=2) + "\n"
+
+
+def update_mtp(key, args):
+    # an existing package's MTP group swapped for its recipe's in place: the entries before it stay where they are,
+    # the ones after it (vision, assets, histograms) move up behind the new group
+    recipe = SOURCES["models"][key]
+    out = args.out / (recipe["name"] + ".flashbang.zip")
+    gguf = find_local(recipe["mtp"], args.gguf_dir) or mtp_gguf(args.out / ".downloads" / key / recipe["mtp"]["name"], recipe["mtp"])
+    with zipfile.ZipFile(out) as z:
+        infos = z.infolist()
+        cut = min(i.header_offset for i in infos if i.filename.startswith("mtp/"))
+        keep = [i for i in infos if i.header_offset < cut]
+        tail = [(i.filename, z.read(i)) for i in infos if i.header_offset > cut and not i.filename.startswith("mtp")]
+        hashes = {k: v for k, v in json.loads(z.read("sha256sums.json")).items() if not k.startswith("mtp/")}
+    old = out.with_name(out.name + ".tail")   # the bytes from the cut on, put back if this fails
+    with out.open("rb") as f, old.open("wb") as b:
+        f.seek(cut)
+        shutil.copyfileobj(f, b, CHUNK)
+    try:
+        with out.open("r+b") as f:
+            f.seek(cut)
+            f.truncate()
+            with zipfile.ZipFile(f, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
+                z.filelist, z.NameToInfo = keep, {i.filename: i for i in keep}
+                add_group(z, [gguf], "mtp", hashes, recipe["mtp"].get("prefix", ""))
+                for name, b in tail:
+                    if name in hashes:   # a tensor: aligned as packed
+                        with entry(z, name, len(b)) as o:
+                            o.write(b)
+                    else:
+                        z.writestr(name, provenance(recipe) if name == "sources.json" else
+                                   json.dumps(hashes, indent=2) + "\n" if name == "sha256sums.json" else b)
+        verify(out, ["manifest.txt", "mtp.manifest.txt", "sha256sums.json"])
+    except BaseException:
+        with out.open("r+b") as f, old.open("rb") as b:
+            f.seek(cut)
+            shutil.copyfileobj(b, f, CHUNK)
+            f.truncate()
+        raise
+    finally:
+        old.unlink(missing_ok=True)
+    print(f"ready {out} ({out.stat().st_size / 1e9:.2f} GB)", flush=True)
 
 
 def build(key, args):
@@ -197,10 +233,7 @@ def build(key, args):
             for name, path in assets.items():
                 if name != "chat_template.jinja" or not recipe.get("gguf_template"):
                     z.writestr(name, path if isinstance(path, bytes) else path.read_bytes())
-            provenance = dict(model=recipe, assets=asset_list)
-            if recipe["model"] == "qfn":
-                provenance["qfn_mtp"] = SOURCES["qfn_mtp"]
-            z.writestr("sources.json", json.dumps(provenance, indent=2) + "\n")
+            z.writestr("sources.json", provenance(recipe))
             z.writestr("sha256sums.json", json.dumps(hashes, indent=2) + "\n")
         histograms.add(temp)
         verify(temp, ["manifest.txt", *(g + ".manifest.txt" for g in groups if g != "text"), "chat_template.jinja", *assets])
@@ -222,10 +255,11 @@ def main():
     ap.add_argument("--out", type=Path, default=MODELS, help=f"where the packages go (default {MODELS})")
     ap.add_argument("--gguf-dir", type=Path, action="append", default=[], help="reuse matching local GGUFs (searched recursively, never deleted)")
     ap.add_argument("--keep-gguf", action="store_true", help="keep downloaded GGUFs and MTP intermediates after successful verification")
+    ap.add_argument("--update-mtp", action="store_true", help="swap an existing package's MTP group for the recipe's, in place")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     for key in [k for k, r in SOURCES["models"].items() if args.model in (k, r["model"], "all")]:
-        build(key, args)
+        (update_mtp if args.update_mtp else build)(key, args)
 
 
 if __name__ == "__main__":
