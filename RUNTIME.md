@@ -500,7 +500,7 @@ tokens.
   `--kv-dir`) are set on the Model page.
 - **Packages** (`fe/src/catalog.rs`): a selection key is `<model>-<quant>` (`qfn-q3`), or a model id for an installed
   package of it. The catalog (built in; a `catalog.json` in the data folder replaces it) lists every package, whether
-  it runs at full speed here (QFN's weights apart from its n-gram table in RAM plus VRAM with 16 GiB to spare, a
+  it runs at full speed here (an MoE's weights apart from n-gram tables in RAM plus VRAM with 16 GiB to spare, a
   dense model's in VRAM with 4 GiB) and the QFN package to recommend (the largest published one that does, else the
   smallest). A download runs on threads of its own: 32 HTTP range requests of 32 MiB at once (the Hub's CDN gives a
   connection 2 - 3 MB/s), in file order, to the CDN address the Hub redirects to (asked for again every half hour,
@@ -546,10 +546,11 @@ tokens.
   time): timeline of every lane, the experts' marks and the KV store's copies and files, load strip (right-click: the
   pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;
   "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars, budgets
-  and DRAM caches; redrawn once a second), Model (packages: fit, download, load, delete; folders; updates), Tensors
-  (tensor viewer), Settings. During startup the conductor keeps the telemetry going while a helper thread runs the long
-  phases (`expert_preload_all`'s reads, a span per expert on the IO rows; building the stages), so the timeline moves.
-  Telemetry arrives batched over `/ws?batch=1`.
+  and DRAM caches; redrawn once a second), Model (a row per model with a cell per package: size colored by fit,
+  installed, loaded or a download's progress; the selected package's details and actions: download, cancel,
+  resume, load, unload, delete; folders; updates), Tensors (tensor viewer), Settings. During startup the conductor
+  keeps the telemetry going while a helper thread runs the long phases (`expert_preload_all`'s reads, a span per
+  expert on the IO rows; building the stages), so the timeline moves. Telemetry arrives batched over `/ws?batch=1`.
 - **Tray** (`fe/src/desktop/windows.rs`, Windows): the installed packages' menu (and an update when there is one), and
   a status window with the last 10 s of tokens / s, expert cache hits and MTP drafts kept, a download's progress, or
   with nothing installed the package to start with (it opens by itself then). Its Model button loads, downloads or

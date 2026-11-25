@@ -6,6 +6,13 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Changed
+
+- The Model page is a row per model with a cell per quant (size colored by fit, installed, loaded or a download's
+  progress) and the selected package's details and actions beside them.
+- DeepSeek V4.1 Flash packages fit a PC as QFN's do (their weights in RAM plus VRAM), no longer as a dense model's
+  (in VRAM alone).
+
 ### Removed
 
 - The Memory page's Optimize button: fixed rules for QFN on one or two GPUs that tested nothing and overrode what the
