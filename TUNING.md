@@ -132,6 +132,10 @@ python tool\load.py --n 16                                        the same throu
   (`--preload wait`, 3 x 300 tokens). sirfyyn's Q2_K drafter (the packages', 5.2 GB against 8.0) keeps 2.62 tokens a
   step against 2.67 over the same dump; in the engine 92 of its experts fit the 1 GiB instead of 57, its DRAM copy
   takes 4.2 GiB instead of 6.7, and one stream ran 12.2 tok/s against 12.4.
+  With VRAM to spare, give the drafter all of its experts: on four RTX 5090s (Q3, 82% of routings on the GPUs) one
+  stream ran 29 - 34 tok/s without drafts at the default `mtp_expert_mib 1024` (292 of its 384 experts on the CPU,
+  the draft pass too dear for the gate) and 43 - 49 tok/s with `mtp_expert_mib -1` once drafting turned on (about
+  34 drafts a second, half standing). Under load the gate keeps drafts off either way.
 - **Prefill**: a chunk touches nearly every expert of a layer, so single-stream prefill is bound by the CPU experts
   under the cpu policy. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to hurt.
 - **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own

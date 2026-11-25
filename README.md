@@ -88,61 +88,64 @@ not fit. Developed on a 4090 + 3090 with 128 GB of RAM and the package on NVMe.
 
 ## Performance
 
-Four RTX 5090s (32 GB, PCIe 4.0) of a rented machine used by nothing else: two EPYC 7R13 (96 cores), 504 GB of
-DDR4, the packages and GGUFs on one NVMe drive. Flashbang 0.2.0 against llama.cpp v1.0.0 on the same GGUFs and vLLM
-0.34.0 on the closest checkpoint it runs, the same requests through each server's API (`tool/bench_api.py`: streamed
-completions, greedy, 256 tokens each, every prompt its own). One stream: its decode rate; 8 and 32 streams: the
-aggregate rate. Tokens per second:
+Four RTX 5090s (32 GB, PCIe 5.0) of a rented machine used by nothing else: an EPYC 9754 (128 cores), 503 GB of
+DDR5, the packages and GGUFs on one NVMe drive. Flashbang 0.3.0 against llama.cpp (master e8906e6) on the same GGUFs
+and vLLM 0.34.0 on the closest checkpoint it runs, every engine drafting with its model's drafter, the same requests
+through each server's API (`tool/bench_api.py`: streamed completions, greedy, 256 tokens each, every prompt its own).
+One stream: its decode rate; 8 and 32 streams: the aggregate rate. Tokens per second:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/perf-qfn-dark.svg">
-  <img alt="Qwen3.8 Flash Next on four RTX 5090s: Flashbang, llama.cpp and vLLM at 1, 8 and 32 streams" src="img/perf-qfn-light.svg">
+  <img alt="Qwen3.8 Flash Next Q4 on four RTX 5090s: Flashbang, llama.cpp and vLLM at 1, 8 and 32 streams, every engine drafting" src="img/perf-qfn-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/perf-dsf-dark.svg">
-  <img alt="DeepSeek V4.1 Flash 1017 on four RTX 5090s: Flashbang and llama.cpp at 1, 8 and 32 streams" src="img/perf-dsf-light.svg">
+  <img alt="DeepSeek V4.1 Flash 1017 Q3 on four RTX 5090s: Flashbang and llama.cpp at 1, 8 and 32 streams, both drafting" src="img/perf-dsf-light.svg">
 </picture>
 
 What each stream gets as more share the machine:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/scaling-qfn-dark.svg">
-  <img alt="Qwen3.8 Flash Next on four RTX 5090s: tokens per second per stream at 1, 8 and 32 streams, by engine" src="img/scaling-qfn-light.svg">
+  <img alt="Qwen3.8 Flash Next Q4 on four RTX 5090s: tokens per second per stream at 1, 8 and 32 streams, by engine" src="img/scaling-qfn-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/scaling-dsf-dark.svg">
-  <img alt="DeepSeek V4.1 Flash 1017 on four RTX 5090s: tokens per second per stream at 1, 8 and 32 streams, by engine" src="img/scaling-dsf-light.svg">
+  <img alt="DeepSeek V4.1 Flash 1017 Q3 on four RTX 5090s: tokens per second per stream at 1, 8 and 32 streams, by engine" src="img/scaling-dsf-light.svg">
 </picture>
 
-| model | quant | engine | 1 stream | 8 streams | 32 streams |
+| model | quant | engine (drafter) | 1 stream | 8 streams | 32 streams |
 |---|---|---|---:|---:|---:|
-| Qwen3.8 Flash Next | Q3 (GSQ-RCO IQ3_S) | Flashbang | 178.0 | 887 | 1551 |
-| | | llama.cpp | 99.7 | 284 | 435 |
-| | Q4 (UD-Q4_K_XL) | Flashbang | 145.1 | 713 | 1225 |
-| | | llama.cpp | 108.9 | 303 | 410 |
-| | Q4 (AWQ INT4) | vLLM | 109.5 | 479 | 926 |
-| DeepSeek V4.1 Flash 1017 | Q2 (GSQ-RCO IQ2_XXS) | Flashbang | 52.0 | 175 | 335 |
-| | | llama.cpp | 37.9 | 101 | 61 |
-| | Q3 (UD-IQ3_S) | Flashbang | 29.8 | 99 | 148 |
-| | | llama.cpp | 19.5 | 30 | 31 |
+| Qwen3.8 Flash Next | Q4 (UD-Q4_K_XL) | Flashbang (its MTP layer) | 151.7 | 739 | 1418 |
+| | | llama.cpp (ggml-org's MTP sidecar) | 131.2 | 295 | 484 |
+| | Q4 (AWQ INT4) | vLLM (the checkpoint's MTP layer) | 224.4 | 552 | 893 |
+| DeepSeek V4.1 Flash 1017 | Q3 (UD-IQ3_S) | Flashbang (sirfyyn's DSpark) | 43.4 | 102 | 153 |
+| | | llama.cpp (the same DSpark GGUF) | 39.3 | 34 | 57 |
 
-- Flashbang ran its defaults, with `--mtp_depth 3` (chained MTP drafts) for one stream of Qwen; DeepSeek with DSpark
-  drafting on and the routing statistics of the runs before in place, as an installed app starts from its seed.
-  llama.cpp ran `--fit on -c 32768 -np 32 -t 96 --numa distribute` (DeepSeek Q3 with `--load-mode none`), vLLM
-  `-tp 4` with its n-gram tables on the CPU; neither drafts.
+- Flashbang ran its defaults; for one stream, Qwen with `--mtp_depth 3` (chained MTP drafts; 4 gave 132) and
+  DeepSeek with `--mtp_expert_mib -1` (every DSpark expert on the GPU, the steady rate once drafting turned on: with
+  the default 1024 MiB most of the drafter's experts compute on the CPU and the draft pass does not pay, 29 - 34 tok/s
+  without drafts). The routing statistics of earlier runs were in place, as an installed app starts from its seed.
+- llama.cpp ran `--fit on -c 32768 -np 32 -t 96 --numa distribute`: Qwen with `-md mtp-Qwen3.8-Flash-Next-Q8_0.gguf
+  --spec-type draft-mtp --spec-draft-n-max 3`, DeepSeek with `--load-mode none -md FLE-DSpark-V4.1-1017-Q2K-Q8.gguf
+  --spec-type draft-dspark --fit-target 3584` (its fit leaves the drafter out; with the default margin the drafter
+  did not fit). vLLM ran `-tp 4 --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'` with its
+  n-gram tables on the CPU.
+- One stream of Qwen is vLLM's: tensor parallelism puts all four GPUs on each token, where Flashbang's pipeline
+  stages take turns, and its MTP drafts double it (109 tok/s without them on 0.2.0's machine). From 8 streams on,
+  Flashbang's batches lead; vLLM's streams decode fast but their first tokens take 0.9 and 3.3 s.
 - vLLM does not load these GGUFs and has nothing between 2 and 4 bits, so it ran Qwen Q4 only, from cyankiwi's AWQ
   INT4 checkpoint. DeepSeek V4.1 does not run on vLLM or SGLang on these GPUs: their sparse attention has no sm_120
   kernel for its shapes ([vllm#56837](https://github.com/vllm-project/vllm/issues/56837)), and the smallest
   checkpoint they load (510 GB) is four times the VRAM.
-- Qwen's experts all fit on the GPUs. DeepSeek's Q2 keeps two thirds of its experts on the GPUs (95% of routings)
-  and the rest in a 42 GiB DRAM cache; Q3 43% (83% of routings) and 138 GiB. Its layers 20 - 39 read layer 20's
-  latents and so share one GPU, which leaves two of the four about 10 GB short of full.
-- Agreement of greedy tokens with llama.cpp's (short goldens in test, `--incr 1` and `--batch 5` modes; long, with
-  2,300 - 3,900-token prompts): DeepSeek Q2 98.0 / 99.0 / 99.0 %, long 97.4 % (4090 + 3090); Q3 97.5 / 96.5 /
-  97.0 %, long 96.4 %; Q4 96.0 / 97.5 / 98.5 %, long 95.3 % (four 4090s). The misses are near-ties of differently
-  rounded activations.
+- Qwen's experts all fit on the GPUs. DeepSeek's Q3 keeps 42% of its experts on the GPUs (82% of routings), split
+  0 - 7, 8 - 19, 20 - 27 and 28 - 39 (the GPUs after layer 20 keep a copy of its latents), and the rest in a 138 GiB
+  DRAM cache.
+- Agreement of greedy tokens with llama.cpp's (short goldens in test, `--incr 1` and `--batch 5` modes): DeepSeek Q3
+  on these GPUs 96.5 / 96.5 / 97.0 %, split at 14, 24 and 32 (copies of layer 20's latents on two GPUs) 98.0 / 96.0 /
+  97.5 %. The misses are near-ties of differently rounded activations.
 
 ## Build
 
