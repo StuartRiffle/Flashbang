@@ -248,6 +248,19 @@ fn chat_cache_survives_omitted_reasoning() {
     }
 }
 
+// /v1/models: the loaded model's name, then the alias unless it is none or the same name
+#[test]
+fn model_alias() {
+    let ids = |alias: Option<&str>| {
+        let list = http::model_list("Qwen-3.8-Flash-Next-Q3", alias.map(str::to_owned), &json!(32768));
+        assert!(list["data"].as_array().unwrap().iter().all(|m| m["context_length"] == 32768));
+        list["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(Some("current")), ["Qwen-3.8-Flash-Next-Q3", "current"]);
+    assert_eq!(ids(None), ["Qwen-3.8-Flash-Next-Q3"]);
+    assert_eq!(ids(Some("Qwen-3.8-Flash-Next-Q3")), ["Qwen-3.8-Flash-Next-Q3"]);
+}
+
 #[test]
 fn shared_memory_cross_language() {
     let exe = root().join(if cfg!(windows) {

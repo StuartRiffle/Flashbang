@@ -256,6 +256,7 @@ button:disabled { opacity: .45; cursor: default; }
 .setc { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; min-width: 0; }
 .setc > .stack { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; width: 100%; }
 .setc select { max-width: 100%; }
+.setc .inline { display: flex; gap: 6px; }
 .setc .budget-slider { width: 100%; flex-direction: column-reverse; align-items: stretch; gap: 0; }
 .setc .budget-slider output { min-width: 0; text-align: right; font-size: 12px; color: var(--text-secondary); }
 @container (max-width: 520px) {
@@ -477,6 +478,10 @@ input[type=range] { width: 100%; padding: 0; border: 0; background: none; accent
         <div id="set-banner"></div>
       </div>
       <div id="set-groups">
+        <section class="card setcard" id="set-server">
+          <div class="card-h"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c-2.2 2.4-2.2 9.6 0 12M8 2c2.2 2.4 2.2 9.6 0 12"/></svg><h2>Server</h2><span class="sub">the front end's own, in desktop.json</span></div>
+          <div id="set-server-rows"></div>
+        </section>
         <section class="card setcard" id="set-interface">
           <div class="card-h"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="9" rx="1"/><path d="M5.5 14h5M8 11.5V14"/></svg><h2>Interface</h2><span class="sub">this browser only</span></div>
           <div class="setrow"><div class="setl"><div class="setk">Font</div><div class="seth">The text of every page and the charts' labels.</div></div>

@@ -6,6 +6,13 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- A `port` setting (Settings, Server card; 11434 by default, `--port` overrides it for a run): a new port is served at
+  once, requests in flight finish on the old one, and the dashboard follows.
+- A model alias (`model_alias`, `current` by default, empty for none) that `/v1/models` lists beside the loaded
+  package's name and that always names the loaded model, so a client's configuration survives a model switch.
+
 ### Changed
 
 - The Model page is a row per model with a cell per quant (size colored by fit, installed, loaded or a download's

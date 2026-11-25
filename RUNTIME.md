@@ -497,7 +497,10 @@ tokens.
   `%LOCALAPPDATA%\Flashbang`, which updates and uninstalls leave alone. The models folder is `models_dir`, else
   `FLASHBANG_MODEL_PATH`, else `.cache/flashbang/models` in the home folder (the engine looks there for a `model`
   given as a file name alone, and the tools default to it). `models_dir` and `kv_dir` (passed to the engine as
-  `--kv-dir`) are set on the Model page.
+  `--kv-dir`) are set on the Model page, `port` and `model_alias` on the Settings page's Server card (`/server`).
+- **Port**: the API and dashboard are served on 127.0.0.1 at `port` (11434 by default; `--port` overrides it for a
+  run). A new port from the Settings page is bound at once (or refused, if it is taken), the old listener closes and
+  finishes its requests in flight, and the page moves to the new one; under `--port` it is only saved.
 - **Packages** (`fe/src/catalog.rs`): a selection key is `<model>-<quant>` (`qfn-q3`), or a model id for an installed
   package of it. The catalog (built in; a `catalog.json` in the data folder replaces it) lists every package, whether
   it runs at full speed here (an MoE's weights apart from n-gram tables in RAM plus VRAM with 16 GiB to spare, a
@@ -528,8 +531,10 @@ tokens.
   `reasoning_content`, images, Qwen XML/JSON and DeepSeek DSML tool calls with their arguments streamed as they
   come, stable indices), `/v1/completions` (with
   `suffix`: fill-in-the-middle), `/infill` (llama.cpp), `/v1/models`, `/health`; control: `/engine`, `/settings`,
-  `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI). No grammar
-  constraints, logprobs or `n > 1`.
+  `/server`, `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI). No
+  grammar constraints, logprobs or `n > 1`. `/v1/models` lists the loaded package's name and `model_alias`
+  (`current` by default, empty for none), which names whichever model is loaded; a request's `model` selects
+  nothing, every request goes to the loaded model, and replies carry its name.
 - **Reasoning budget** (`api::reasoning_budget`, `Seq::think`): a share of the output limit by reasoning effort (the
   `reasoning_budget` settings), or a request's `reasoning_budget_tokens` as in llama.cpp. Past it, at the end of a
   character, the engine forces a close in the model's voice and `</think>` instead of samples, so the turn still
@@ -548,9 +553,10 @@ tokens.
   "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars, budgets
   and DRAM caches; redrawn once a second), Model (a row per model with a cell per package: size colored by fit,
   installed, loaded or a download's progress; the selected package's details and actions: download, cancel,
-  resume, load, unload, delete; folders; updates), Tensors (tensor viewer), Settings. During startup the conductor
-  keeps the telemetry going while a helper thread runs the long phases (`expert_preload_all`'s reads, a span per
-  expert on the IO rows; building the stages), so the timeline moves. Telemetry arrives batched over `/ws?batch=1`.
+  resume, load, unload, delete; folders; updates), Tensors (tensor viewer), Settings (with the front end's Server
+  card: port, model alias). During startup the conductor keeps the telemetry going while a helper thread runs the
+  long phases (`expert_preload_all`'s reads, a span per expert on the IO rows; building the stages), so the timeline
+  moves. Telemetry arrives batched over `/ws?batch=1`.
 - **Tray** (`fe/src/desktop/windows.rs`, Windows): the installed packages' menu (and an update when there is one), and
   a status window with the last 10 s of tokens / s, expert cache hits and MTP drafts kept, a download's progress, or
   with nothing installed the package to start with (it opens by itself then). Its Model button loads, downloads or

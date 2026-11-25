@@ -31,7 +31,7 @@ mod unix {
             Ok(Self { _file: file, first })
         }
         pub fn activate(&self) {
-            open_dashboard("http://127.0.0.1:11434/");
+            open_dashboard(&format!("http://127.0.0.1:{}/", crate::paths::port()));
         }
         pub fn requested(&self) -> bool {
             false
