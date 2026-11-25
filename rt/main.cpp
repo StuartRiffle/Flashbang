@@ -1015,7 +1015,7 @@ int main(int argc, char** argv) {
     // the MTP draft layer: its tensors join the model's (on the last GPU, beside the head)
     bool has_mtp = false;
     vector<int> dvoc;   // its draft head's token subset
-    if (A::dsf && cfg.b("mtp")) {   // DeepSeek's DSpark drafter: its dense weights on the last GPU
+    if ((A::dsf || A::ink) && cfg.b("mtp")) {   // DSpark drafters (DeepSeek's, Inkling's): their dense weights on the last GPU
         const string mp = fbr::model_part(manifest, "mtp");
         has_mtp = tc.model.load(mp, false, direct) && tc.model.hp.count("dflash.target_layers");
         printf("DSpark: %s\n", has_mtp ? mp.c_str() : ("no manifest at " + mp + ", drafts off").c_str());
@@ -2289,7 +2289,7 @@ int main(int argc, char** argv) {
         double a() const { return n < 1 ? 1 : std::max(0.0, (y - b() * x) / n); }
     } vcost;
 
-    // whether DSpark's draft pass pays (DSF): per decoding sequence, g the chance-weighted drafts a step verifies (what
+    // whether DSpark's draft pass pays (DSF, INK): per decoding sequence, g the chance-weighted drafts a step verifies (what
     // it expects to keep) and k their number, averaged; d the pass's time. A wave of n runs it while (n + n g) /
     // (a + b n (1 + k) + d) > n / (a + b n); when it does not, one pass in 64 refreshes g and k
     struct SparkGate {
@@ -2297,7 +2297,7 @@ int main(int argc, char** argv) {
         uint64_t off = 0;
     } sgate;
     auto spark_pays = [&](int n) {
-        if (!A::dsf || !n)
+        if (!(A::dsf || A::ink) || !n)
             return true;
         const double a = vcost.a(), b = vcost.b();
         if (n * (1 + sgate.g) / (a + b * n * (1 + sgate.k) + sgate.d) > n / (a + b * n)) {
@@ -2328,7 +2328,7 @@ int main(int argc, char** argv) {
         // DSpark's drafts (each with its chance to stand): the wave's, in order of that chance, each while it raises the
         // expected tokens a second of a step that costs a + b rows (vcost)
         std::unordered_map<const qfn::Seq*, int> verify;
-        if (sample && A::dsf) {
+        if (sample && (A::dsf || A::ink)) {
             vector<pair<float, const qfn::Seq*>> cand;
             double tok = 0;
             for (const qfn::Seq* q : act)

@@ -67,6 +67,32 @@ void ink_keep(const float* k, const float* v, const float* ao, const float* yg, 
 void ink_softcap(float* lg, int rows, int nv, int nvu, float cap, cudaStream_t st);
 // Y[M][N] = X[M][K] W[N][K]^T with f32 weights, tiled for many rows (K % 16 == 0)
 void ink_sgemm(const float* W, const float* X, float* Y, int M, int N, int K, cudaStream_t st);
+// ---- DSpark (rt/ink.h, Model::spark_*). Its draft steps: nseg segments of SBS rows (s0, sn, sslot, pos, the page
+// tables); its Markov drafts and their probabilities position-major, did[i * INK_NDM + segment]
+constexpr int INK_NDM = MS / 8;   // drafting segments a step (blocks of 8)
+// the feature mixes out[j][t] = RMSNorm(sum_f w[j][f] feat[f][t]) n[j] for j < nj (features fstride, outputs ostride
+// elements apart)
+struct InkMix {
+    const float* w[4];
+    const float* n[4];
+};
+void ink_smix(const float* feat, size_t fstride, InkMix mx, int nj, float* out, size_t ostride, float eps, int T, cudaStream_t st);
+// the step's rows' context K (RMS-normed per head with kn, rotated at the position) and V into the drafter's KV
+void ink_skv(const float* k, const float* v, const float* kn, float eps, InkKV kv, int T, const Meta* m, cudaStream_t st);
+// each segment's last INK_NCR rows of f (D wide) into its slot's ring at their positions (mod INK_NCR)
+void ink_skeep(const float* f, float* ring, int T, const Meta* m, cudaStream_t st);
+// the draft rows' q (24 heads) and k (8): RMS-normed per head with qn, kn, rotated at their positions
+void ink_sqk(float* q, float* k, const float* qn, const float* kn, float eps, int n, const Meta* m, cudaStream_t st);
+// each draft block's attention: its rows over the context before it (window: the last SWIN - 1 positions, else every
+// one) and over all of the block's own rows; o rows of 24 x 128
+void ink_sattn(const float* q, const float* k, const float* v, InkKV kv, bool window, float* o, int nd, const Meta* m, cudaStream_t st);
+// the Markov head's input at block position i: [state | W1[the draft before] | the block's hidden row i | f_rnn of
+// the position before the block] (state zero at i = 1); then its gates: state = c + sigmoid(g) (state - c), c =
+// tanh(.), mk = tanh(.); then col = cap tanh((logits of row i + bias + b2) / cap) over the first NVU
+void ink_sjoint(const float* state, const void* w1, const int* did, int i, const float* hidden, const float* fring, float* joint, int nd,
+                const Meta* m, cudaStream_t st);
+void ink_sgate(const float* jo, const float* jb, float* state, float* mk, int i, int nd, cudaStream_t st);
+void ink_scol(const float* logits, float* bias, const float* b2, float cap, int i, int nd, cudaStream_t st);
 // cu_gemv_grouped for bf16 experts (fbcu has no kernel for them), on f32 activation rows X
 void ink_gemv_bf16_grouped(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows, int gmax,
                            const float* X, float* Y, int N, int K, cudaStream_t st);

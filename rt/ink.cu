@@ -736,6 +736,232 @@ __global__ void k_softcap(float* lg, int rows, int nv, int nvu, float cap) {
     lg[i] = (int)(i % nv) < nvu ? cap * tanhf(lg[i] / cap) : -INFINITY;
 }
 
+// ---- DSpark
+
+static_assert(INK_NDM * SBS == MS, "drafting segments");
+constexpr int SQR = SBS * G;   // a draft block's query rows of one KV head
+constexpr int SKT = 32;        // its keys a tile
+constexpr int JN = 2 * SMR + 2 * D;   // the Markov head's input
+
+__device__ __forceinline__ void rope_pair(float& x0, float& x1, int d, int p) {   // NeoX: dims d and d + HD / 2
+    float s, c;
+    sincosf((float)p * powf(SROPE, -2.f * d / HD), &s, &c);
+    const float a = x0 * c - x1 * s, b = x1 * c + x0 * s;
+    x0 = a;
+    x1 = b;
+}
+
+// a warp's head of 128 (4 values a lane: l + 32 i) RMS-normed with w, then rotated at p
+__device__ __forceinline__ void head_norm_rope(float* a, const float* w, float eps, int l, int p) {
+    float ss = 0;
+    for (int i = 0; i < 4; i++)
+        ss += a[i] * a[i];
+    const float f = rsqrtf(warp_sum(ss) / HD + eps);
+    for (int i = 0; i < 4; i++)
+        a[i] *= f * w[l + 32 * i];
+    rope_pair(a[0], a[2], l, p);
+    rope_pair(a[1], a[3], l + 32, p);
+}
+
+__global__ void k_smix(const float* f, size_t fs, InkMix mx, int nj, float* out, size_t os, float eps, int T) {
+    constexpr int PT = D / 256;
+    const int t = blockIdx.x;
+    if (t >= T)
+        return;
+
+    for (int j = 0; j < nj; j++) {
+        float x[PT], ss[1] = { 0 };
+        for (int i = 0; i < PT; i++) {
+            const int c = threadIdx.x + 256 * i;
+            float a = 0;
+            for (int k = 0; k < SFT; k++)
+                a += mx.w[j][k] * f[k * fs + (size_t)t * D + c];
+            x[i] = a;
+            ss[0] += a * a;
+        }
+        block_sums<1>(ss, 1);
+        const float r = rsqrtf(ss[0] / D + eps);
+        for (int i = 0; i < PT; i++) {
+            const int c = threadIdx.x + 256 * i;
+            out[j * os + (size_t)t * D + c] = x[i] * r * mx.n[j][c];
+        }
+    }
+}
+
+// a block of 256 a row, a warp a KV head
+__global__ void k_skv(const float* k, const float* v, const float* kn, float eps, InkKV c, int T, const Meta* m) {
+    const int t = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    if (t >= T)
+        return;
+
+    const int g = m->tseg[t], p = m->pos[t];
+    float a[4];
+    for (int i = 0; i < 4; i++)
+        a[i] = k[(size_t)t * KVD + w * HD + l + 32 * i];
+    head_norm_rope(a, kn, eps, l, p);
+    const size_t ko = kv_at(m, g, p, c, 0) + w * HD, vo = kv_at(m, g, p, c, 1) + w * HD;
+    for (int i = 0; i < 4; i++) {
+        stk(c.kv, ko + l + 32 * i, c.kvt, a[i]);
+        stk(c.kv, vo + l + 32 * i, c.kvt, v[(size_t)t * KVD + w * HD + l + 32 * i]);
+    }
+}
+
+__global__ void k_skeep(const float* f, float* ring, int T, const Meta* m) {
+    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (i >= (size_t)T * D)
+        return;
+
+    const int t = (int)(i / D), c = (int)(i % D), g = m->tseg[t];
+    if (t >= m->s0[g] + m->sn[g] - INK_NCR)
+        ring[((size_t)m->sslot[g] * INK_NCR + m->pos[t] % INK_NCR) * D + c] = f[i];
+}
+
+// a block of 256 a row: warps over its 24 q heads, then its 8 k heads
+__global__ void k_sqk(float* q, float* k, const float* qn, const float* kn, float eps, int n, const Meta* m) {
+    const int t = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    if (t >= n)
+        return;
+
+    for (int h = w; h < AH + AKV; h += 8) {
+        float* x = h < AH ? q + ((size_t)t * AH + h) * HD : k + ((size_t)t * AKV + h - AH) * HD;
+        float a[4];
+        for (int i = 0; i < 4; i++)
+            a[i] = x[l + 32 * i];
+        head_norm_rope(a, h < AH ? qn : kn, eps, l, m->pos[t]);
+        for (int i = 0; i < 4; i++)
+            x[l + 32 * i] = a[i];
+    }
+}
+
+// a block of 256 a draft block and KV head, as k_attn_pf: its SQR rows (query qi = row / G, head row % G), keys in
+// tiles of SKT staged in shared memory (f16), the context's before the block's; scores 3 rows x 1 key a thread, the
+// output 3 rows x 4 dims
+__global__ void __launch_bounds__(256) k_sattn(const float* q, const float* k, const float* v, InkKV c, bool window, float* out, const Meta* m) {
+    __shared__ __align__(16) float sq[SQR][SQ];
+    __shared__ __align__(16) __half sk[SKT][KLD], sv[SKT][KLD];
+    __shared__ float ss[SQR][SKT + 1];
+    __shared__ float sm[SQR], sl[SQR], sa[SQR];
+    const int g = blockIdx.x, kh = blockIdx.y, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    if (g >= m->nseg)
+        return;
+
+    const int r0 = m->s0[g], P = m->pos[r0];
+    const int j0 = window ? max(0, P - (SWIN - 1)) : 0, nc = P - j0, nk = nc + SBS;
+    for (int i = tid; i < SQR * HD; i += 256) {
+        const int qi = i / (G * HD), h = i / HD % G, d = i % HD;
+        sq[qi * G + h][d] = q[((size_t)(r0 + qi) * AH + kh * G + h) * HD + d] * rsqrtf((float)HD);
+    }
+    for (int i = tid; i < SQR; i += 256) {
+        sm[i] = -INFINITY;
+        sl[i] = 0;
+    }
+
+    float acc[3][4] = {};
+    for (int k0 = 0; k0 < nk; k0 += SKT) {
+        __syncthreads();
+        for (int kk = w; kk < SKT; kk += 8) {   // a warp a key row
+            const int u = k0 + kk;
+            size_t ko = 0, vo = 0;
+            if (u < nc) {
+                ko = kv_at(m, g, j0 + u, c, 0) + kh * HD;
+                vo = kv_at(m, g, j0 + u, c, 1) + kh * HD;
+            }
+            for (int i = 0; i < 4; i++) {
+                const int e = lane + 32 * i;
+                const size_t br = (size_t)(r0 + u - nc) * KVD + kh * HD + e;
+                sk[kk][e] = __float2half(u < nc ? ldk(c.kv, ko + e, c.kvt) : u < nk ? k[br] : 0.f);
+                sv[kk][e] = __float2half(u < nc ? ldk(c.kv, vo + e, c.kvt) : u < nk ? v[br] : 0.f);
+            }
+        }
+        __syncthreads();
+
+        {
+            float sc[3] = {};
+            for (int e = 0; e < HD; e += 2) {
+                const float2 kf = __half22float2(*(const __half2*)&sk[lane][e]);
+                for (int i = 0; i < 3; i++) {
+                    const float2 qv = *(const float2*)&sq[3 * w + i][e];
+                    sc[i] += qv.x * kf.x + qv.y * kf.y;
+                }
+            }
+            for (int i = 0; i < 3; i++)
+                ss[3 * w + i][lane] = k0 + lane < nk ? sc[i] : -INFINITY;
+        }
+        __syncthreads();
+
+        for (int row = w; row < SQR; row += 8) {   // the online softmax: a warp a row, a key a lane
+            const float v0 = ss[row][lane];
+            float tm = v0;
+            for (int o = 16; o; o >>= 1)
+                tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, o));
+            const float m2 = fmaxf(sm[row], tm), p0 = v0 == -INFINITY ? 0.f : expf(v0 - m2);
+            const float ps = warp_sum(p0);
+            ss[row][lane] = p0;
+            if (!lane) {
+                sa[row] = expf(sm[row] - m2);
+                sl[row] = sl[row] * sa[row] + ps;
+                sm[row] = m2;
+            }
+        }
+        __syncthreads();
+
+        for (int i = 0; i < 3; i++)
+            for (int u = 0; u < 4; u++)
+                acc[i][u] *= sa[3 * w + i];
+        const int kn = min(SKT, nk - k0);
+        for (int kk = 0; kk < kn; kk++) {
+            const float2 va = __half22float2(*(const __half2*)&sv[kk][4 * lane]), vb = __half22float2(*(const __half2*)&sv[kk][4 * lane + 2]);
+            for (int i = 0; i < 3; i++) {
+                const float pv = ss[3 * w + i][kk];
+                acc[i][0] += pv * va.x;
+                acc[i][1] += pv * va.y;
+                acc[i][2] += pv * vb.x;
+                acc[i][3] += pv * vb.y;
+            }
+        }
+    }
+
+    __syncthreads();
+    for (int i = 0; i < 3; i++) {
+        const int row = 3 * w + i, qi = row / G, h = row % G;
+        for (int u = 0; u < 4; u++)
+            out[((size_t)(r0 + qi) * AH + kh * G + h) * HD + 4 * lane + u] = acc[i][u] / sl[row];
+    }
+}
+
+__global__ void k_sjoint(const float* state, const __nv_bfloat16* w1, const int* did, int i, const float* hid, const float* fring, float* joint,
+                         const Meta* m) {
+    const int g = blockIdx.x, P = m->pos[m->s0[g]], prev = did[(i - 1) * INK_NDM + g];
+    const float* fr = fring + ((size_t)m->sslot[g] * INK_NCR + (P - 1) % INK_NCR) * D;
+    float* o = joint + (size_t)g * JN;
+    for (int c = threadIdx.x; c < JN; c += blockDim.x)
+        o[c] = c < SMR           ? (i > 1 ? state[g * SMR + c] : 0.f)
+             : c < 2 * SMR       ? __bfloat162float(w1[(size_t)prev * SMR + c - SMR])
+             : c < 2 * SMR + D   ? hid[((size_t)g * SBS + i) * D + c - 2 * SMR]
+                                 : fr[c - 2 * SMR - D];
+}
+
+__global__ void k_sgate(const float* jo, const float* jb, float* state, float* mk, int i, int nd) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nd * SMR)
+        return;
+
+    const int g = idx / SMR, c = idx % SMR;
+    const float* r = jo + (size_t)g * 3 * SMR;
+    const float gt = sigm(r[c] + jb[c]), cd = tanhf(r[SMR + c] + jb[SMR + c]), s = i > 1 ? state[idx] : 0.f;
+    state[idx] = cd + gt * (s - cd);
+    mk[idx] = tanhf(r[2 * SMR + c] + jb[2 * SMR + c]);
+}
+
+__global__ void k_scol(const float* lg, float* bias, const float* b2, float cap, int i, int nd) {
+    const size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= (size_t)nd * NVU)
+        return;
+
+    const int g = (int)(idx / NVU), v = (int)(idx % NVU);
+    bias[idx] = cap * tanhf((lg[((size_t)g * SBS + i) * NV + v] + bias[idx] + b2[v]) / cap);
+}
+
 }   // namespace
 
 void ink_mix(const float* blocks, int nb, size_t bstride, const float* cur, const float* query, int nq, float* out, size_t ostride, InkNorm nw,
@@ -807,4 +1033,37 @@ void ink_sgemm(const float* W, const float* X, float* Y, int M, int N, int K, cu
 void ink_gemv_bf16_grouped(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows, int gmax,
                            const float* X, float* Y, int N, int K, cudaStream_t st) {
     cu_launch(k_gemv_bf16_g, dim3((N + 7) / 8, gmax), 256, 0, st, W, ldw, wstride, ng, gslot, off, rows, X, Y, N, K);
+}
+
+void ink_smix(const float* feat, size_t fstride, InkMix mx, int nj, float* out, size_t ostride, float eps, int T, cudaStream_t st) {
+    cu_launch(k_smix, T, 256, 0, st, feat, fstride, mx, nj, out, ostride, eps, T);
+}
+
+void ink_skv(const float* k, const float* v, const float* kn, float eps, InkKV kv, int T, const Meta* m, cudaStream_t st) {
+    cu_launch(k_skv, T, 256, 0, st, k, v, kn, eps, kv, T, m);
+}
+
+void ink_skeep(const float* f, float* ring, int T, const Meta* m, cudaStream_t st) {
+    cu_launch(k_skeep, blocks((size_t)T * D, 256), 256, 0, st, f, ring, T, m);
+}
+
+void ink_sqk(float* q, float* k, const float* qn, const float* kn, float eps, int n, const Meta* m, cudaStream_t st) {
+    cu_launch(k_sqk, n, 256, 0, st, q, k, qn, kn, eps, n, m);
+}
+
+void ink_sattn(const float* q, const float* k, const float* v, InkKV kv, bool window, float* o, int nd, const Meta* m, cudaStream_t st) {
+    cu_launch(k_sattn, dim3(nd, AKV), 256, 0, st, q, k, v, kv, window, o, m);
+}
+
+void ink_sjoint(const float* state, const void* w1, const int* did, int i, const float* hidden, const float* fring, float* joint, int nd,
+                const Meta* m, cudaStream_t st) {
+    cu_launch(k_sjoint, nd, 256, 0, st, state, (const __nv_bfloat16*)w1, did, i, hidden, fring, joint, m);
+}
+
+void ink_sgate(const float* jo, const float* jb, float* state, float* mk, int i, int nd, cudaStream_t st) {
+    cu_launch(k_sgate, blocks((size_t)nd * SMR, 256), 256, 0, st, jo, jb, state, mk, i, nd);
+}
+
+void ink_scol(const float* logits, float* bias, const float* b2, float cap, int i, int nd, cudaStream_t st) {
+    cu_launch(k_scol, blocks((size_t)nd * NVU, 256), 256, 0, st, logits, bias, b2, cap, i, nd);
 }

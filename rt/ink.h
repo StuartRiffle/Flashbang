@@ -13,7 +13,8 @@
 //   logits = 30 tanh(W_out RMSNorm(mix(blocks, x)) / 30)
 // The state of a slot: each window visit's K and V ring and each visit's convolution ring (positional, as DSF's
 // windows: a rejected token's rows are overwritten when it runs again). A KV page holds the global visits' K and V rows
-// of its 128 positions.
+// of its 128 positions. DSpark, the package's drafter, on the last stage (Model::spark_*): its window layers' context
+// rings and f_rnn rows in the slot, its full layer's context K and V in the pages after the global visits'.
 #include "qfn.h"
 #include "ink_ops.h"
 #include "ink_vision.h"
@@ -110,6 +111,35 @@ struct Model {
     bool has_mtp = false;
     vector<int> dvoc;
 
+    // ---- DSpark (RUNTIME.md 2.4), on the last stage
+    struct SLayer {
+        Wt attn_norm, wq, wk, wv, wo, q_norm, k_norm, ffn_norm, gate, up, down;
+        Wt kc, vc, kc_norm, mix, cnorm;   // its context K and V, from its mix of the features (normed)
+    };
+    SLayer SB[SNB];
+    Wt s_mmix, s_mnorm, s_onorm;     // the Markov head's mix of the features (f_rnn) and its norm; the output norm
+    Wt s_w1, s_w2, s_b2, s_jw, s_jb;   // the Markov head: token rows, bias head, its recurrent joint projection
+    vector<float> s_anorm, s_mask;   // the first row's embedding norm, the other rows (host: the CPU builds blocks)
+    float* sfeat = nullptr;   // the target features of the step's rows [SFT][T2][D] (a stage with any of them)
+    float* smx = nullptr;     // their mixes [SNB + 1][T2][D]
+    float *skc, *svc;         // a layer's context K and V rows [T2][KVD]
+    void* sring = nullptr;    // the window layers' context K and V [slot][2][INK_RING][K, V][KVD], format kvt
+    float* sfr = nullptr;     // f_rnn rows [slot][INK_NCR][D]
+    size_t sS = 0;            // sring elements a slot
+    float *dx, *dxn, *dq, *dk, *dvv, *dao, *dg, *du;          // the draft rows (up to LMAX)
+    float *dst, *djn, *djo, *dmk, *dbias, *dconf, *dscr;     // the Markov head: state, input, gates, mk, columns, chances
+    int* ddid = nullptr;                                     // the drafts [SBS][INK_NDM] (row 0: the sampled tokens)
+    Meta *smd = nullptr, *hsm = nullptr;                     // the draft rows' meta (device, pinned)
+    float *hsx = nullptr, *hsconf = nullptr, *hF = nullptr;  // pinned: the draft rows, chances, the features' carry
+    int* hsdid = nullptr;
+    bool spark() const { return has_mtp && l1 == NL; }
+    bool feat_here() const {
+        for (int v : SFV)
+            if (v >= v0 && v < v1)
+                return true;
+        return false;
+    }
+
     // ---- pinned host staging
     float* hX;   // the embedding rows, or the previous stage's carry
     float* hlogits = nullptr;
@@ -147,9 +177,11 @@ struct Model {
     void sizes() {
         sR = (size_t)nvis() * NRB;
         sW = (size_t)nwin * NWB;
+        sS = spark() ? (size_t)2 * INK_RING * 2 * KVD : 0;
     }
 
-    size_t page_elems() const { return (size_t)nglob * NVB; }
+    int npv() const { return nglob + spark(); }   // K / V regions a page: the global visits', DSpark's
+    size_t page_elems() const { return (size_t)npv() * NVB; }
 
     template <class F> void state_buffers(F dv) {
         sizes();
@@ -157,6 +189,10 @@ struct Model {
         ring = dv(nslot * sR + 1, "Convolution rings");
         wkv = dv((nslot * sW * kb + 3) / 4 + 1, "KV cache: window rings");
         kvp = dv(((size_t)npage * page_elems() * kb + 3) / 4 + 1, "KV cache");
+        if (spark()) {
+            sring = dv((nslot * sS * kb + 3) / 4 + 1, "DSpark: context rings");
+            sfr = dv((size_t)nslot * INK_NCR * D + 1, "DSpark: f_rnn rows");
+        }
     }
 
     void share_state(const Model& w0) {
@@ -167,6 +203,8 @@ struct Model {
         ring = w0.ring;
         wkv = w0.wkv;
         kvp = w0.kvp;
+        sring = w0.sring;
+        sfr = w0.sfr;
     }
 
     size_t state_bytes() {
@@ -205,6 +243,31 @@ struct Model {
         yg = dv(T2 * D, "workspace: yg");
         if (l0 < CE && l1 > CS)
             gfw = dv((size_t)(CE - CS) * 4 * 2 * D * RANK, "Loop gates");
+        if (has_mtp && (spark() || feat_here()))
+            sfeat = dv(SFT * T2 * D, "DSpark: features");
+        if (spark()) {
+            smx = dv((SNB + 1) * T2 * D, "DSpark: feature mixes");
+            skc = dv(T2 * KVD, "DSpark: context K");
+            svc = dv(T2 * KVD, "DSpark: context V");
+            const size_t R = LMAX;
+            dx = dv(R * D, "DSpark: rows");
+            dxn = dv(R * D, "DSpark: rows");
+            dq = dv(R * AH * HD, "DSpark: q");
+            dk = dv(R * KVD, "DSpark: k");
+            dvv = dv(R * KVD, "DSpark: v");
+            dao = dv(R * AH * HD, "DSpark: attention");
+            dg = dv(R * SFF, "DSpark: FFN");
+            du = dv(R * SFF, "DSpark: FFN");
+            dst = dv(INK_NDM * SMR, "DSpark: Markov head");
+            djn = dv(INK_NDM * (2 * SMR + 2 * D), "DSpark: Markov head");
+            djo = dv(INK_NDM * 3 * SMR, "DSpark: Markov head");
+            dmk = dv(INK_NDM * SMR, "DSpark: Markov head");
+            dbias = dv((size_t)INK_NDM * NVU, "DSpark: Markov head");
+            dconf = dv(SBS * INK_NDM, "DSpark: drafts");
+            dscr = dv(INK_NDM * ARGMAX_SCRATCH, "DSpark: drafts");
+            ddid = (int*)dv(SBS * INK_NDM, "DSpark: drafts");
+            smd = (Meta*)dv(sizeof(Meta) / 4, "DSpark: draft rows");
+        }
         if (l1 == NL) {
             logits = dv((LMAX + 2) * (size_t)NV, "Logits");
             hb = dv((NBLK + 1) * LMAX * (size_t)D, "workspace: hb");
@@ -254,7 +317,8 @@ struct Model {
     static size_t pinned_bytes(bool last) {
         const size_t T2 = TMAX + 2;
         const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 1) : 0;
-        return (T2 * CARRY * D + head) * 4 + sizeof(Meta) + (4u << 20);
+        const size_t spark = last ? T2 * (SFT - 1) * D + LMAX * D + 2 * SBS * INK_NDM : 0;   // (DSpark's, if it runs)
+        return (T2 * CARRY * D + head + spark) * 4 + 2 * sizeof(Meta) + (4u << 20);
     }
 
     void init(Space* vram, Space* sspace, Space* pinned, const Model* share) {
@@ -318,6 +382,40 @@ struct Model {
             out = w("output.weight");
             out_res_q = w("output_res_query.weight");
         }
+        if (spark()) {
+            for (int b = 0; b < SNB; b++) {
+                const string p = "mtp.blk." + to_string(b) + ".";
+                SLayer& sl = SB[b];
+                sl.attn_norm = w(p + "attn_norm.weight");
+                sl.wq = w(p + "attn_q.weight");
+                sl.wk = w(p + "attn_k.weight");
+                sl.wv = w(p + "attn_v.weight");
+                sl.wo = w(p + "attn_output.weight");
+                sl.q_norm = w(p + "attn_q_norm.weight");
+                sl.k_norm = w(p + "attn_k_norm.weight");
+                sl.ffn_norm = w(p + "ffn_norm.weight");
+                sl.gate = w(p + "ffn_gate.weight");
+                sl.up = w(p + "ffn_up.weight");
+                sl.down = w(p + "ffn_down.weight");
+                sl.kc = w(p + "attn_k_ctx.weight");
+                sl.vc = w(p + "attn_v_ctx.weight");
+                sl.kc_norm = w(p + "attn_k_ctx_norm.weight");
+                sl.mix = w(p + "ctx_mix.weight");
+                sl.cnorm = w(p + "ctx_norm.weight");
+            }
+            s_mmix = w("mtp.markov_ctx_mix.weight");
+            s_mnorm = w("mtp.markov_ctx_norm.weight");
+            s_onorm = w("mtp.output_norm.weight");
+            s_w1 = w("mtp.markov_w1.weight");
+            s_w2 = w("mtp.markov_w2.weight");
+            s_b2 = w("mtp.markov_w2.bias");
+            s_jw = w("mtp.joint_proj.weight");
+            s_jb = w("mtp.joint_proj.bias");
+            s_anorm.resize(D);
+            m.get("mtp.token_embd_norm.weight").read(0, D * 4, s_anorm.data());
+            s_mask.resize((size_t)(SBS - 1) * D);
+            m.get("mtp.mask_embd.weight").read(0, s_mask.size() * 4, s_mask.data());
+        }
 
         buffers(space_dv(vram));
         if (share)
@@ -369,12 +467,20 @@ struct Model {
             hccnt = (int*)hp(LMAX, "staging: sampling candidates");
         }
         hm = (Meta*)hp(sizeof(Meta) / 4, "staging: hm");
+        if (spark()) {
+            hsm = (Meta*)hp(sizeof(Meta) / 4, "staging: DSpark");
+            hsx = hp(LMAX * D, "staging: DSpark");
+            hsconf = hp(SBS * INK_NDM, "staging: DSpark");
+            hsdid = (int*)hp(SBS * INK_NDM, "staging: DSpark");
+            hF = hp(T2 * (SFT - 1) * D, "staging: DSpark");
+        }
     }
 
     // nothing to clear: every state row is written before it is read
     void reset(int, cudaStream_t) {}
 
     // ---- CUDA graphs: the stage's visits STAGE (each visit vv * 8 when a prompt chunk chains them), the head NVIS * 8
+    // (+ 6 with candidates), DSpark's context NVIS * 8 + 7 and its pass NVIS * 8 + 5
 
     void clear_graphs() { graphs.clear(); }
 
@@ -400,6 +506,11 @@ struct Model {
         if (l1 == NL && T <= LMAX) {
             run(NVIS * 8, T, st, [&](cudaStream_t sq) { head(T, sq); });
             run(NVIS * 8 + 6, T, st, [&](cudaStream_t sq) { head_cand(T, sq); });
+        }
+        if (spark()) {
+            run(NVIS * 8 + 7, T, st, [&](cudaStream_t sq) { spark_seed(T, sq); });
+            if (T % SBS == 0)
+                run(NVIS * 8 + 5, T, st, [&](cudaStream_t sq) { spark_pass(T / SBS, sq); });
         }
 
         graphs.preparing = false;
@@ -430,7 +541,7 @@ struct Model {
     float* ring_at(int vv, int ch) const { return ring + (size_t)(vv - v0) * NRB + ch; }
     InkKV kv_of(int vv) const {
         if (global_layer(layer_of(vv)))
-            return { kvp, 0, nglob, vidx[vv], kvt };
+            return { kvp, 0, npv(), vidx[vv], kvt };
         return { (uint8_t*)wkv + (size_t)vidx[vv] * NWB * kv_bytes(kvt), sW, 0, 0, kvt };
     }
     static const float* fp(const Wt& t) { return (const float*)t.p; }
@@ -450,6 +561,9 @@ struct Model {
         const bool glob = global_layer(l), loop = l >= CS && l < CE, msgs = p > 0;
         Layer& lw = L[l];
         const size_t T2 = TMAX + 2, S = T2 * D;
+        for (int k = 0; k < SFT - 1 && sfeat; k++)   // DSpark's features: the stream at this visit's input
+            if (vv == SFV[k])
+                op_copy(sfeat + k * S, cur, (size_t)T * D, st);
 
         // the loop's boundaries: its input, and each later pass's message bank and fresh start
         if (loop && l == CS) {
@@ -649,6 +763,115 @@ struct Model {
         return idx[dist(rng)];
     }
 
+    // ---- DSpark (RUNTIME.md 2.4): the context K and V of every row of every step, from mixes of the target features
+    // (a rejected row's are overwritten before a block reads them); after sampling, a block of SBS rows after each
+    // drafting segment's last kept token: 3 layers over their context and the block, the model's lm head, and the
+    // Markov head's chain of drafts, one block position at a time
+
+    InkKV spark_kv(int b) const {
+        if (b == 1)   // every position: in the pages, after the global visits
+            return { kvp, 0, npv(), nglob, kvt };
+        return { (uint8_t*)sring + (size_t)(b / 2) * INK_RING * 2 * KVD * kv_bytes(kvt), sS, 0, 0, kvt };
+    }
+
+    void spark_seed(int T, cudaStream_t st) {
+        const size_t S = (size_t)(TMAX + 2) * D;
+        ink_mix(blk, NBLK, S, cur, fp(out_res_q), 1, sfeat + (SFT - 1) * S, S, InkNorm{ { fp(out_norm) }, eps }, T, st);
+        InkMix mx{};
+        for (int b = 0; b < SNB; b++) {
+            mx.w[b] = fp(SB[b].mix);
+            mx.n[b] = fp(SB[b].cnorm);
+        }
+        mx.w[SNB] = fp(s_mmix);
+        mx.n[SNB] = fp(s_mnorm);
+        ink_smix(sfeat, S, mx, SNB + 1, smx, S, eps, T, st);
+        for (int b = 0; b < SNB; b++) {
+            gemm(SB[b].kc, smx + b * S, skc, T, st);
+            gemm(SB[b].vc, smx + b * S, svc, T, st, &SB[b].kc);
+            ink_skv(skc, svc, fp(SB[b].kc_norm), eps, spark_kv(b), T, md, st);
+        }
+        ink_skeep(smx + SNB * S, sfr, T, md, st);
+    }
+
+    // the nd blocks of the draft rows (smd, dx): their drafts and chances (the softmax probability of each) in ddid, dconf
+    void spark_pass(int nd, cudaStream_t st) {
+        const int n = nd * SBS;
+        for (int b = 0; b < SNB; b++) {
+            const SLayer& sl = SB[b];
+            op_rms(dx, D, dxn, D, fp(sl.attn_norm), 1, n, D, eps, st);
+            gemm(sl.wq, dxn, dq, n, st);
+            gemm(sl.wk, dxn, dk, n, st, &sl.wq);
+            gemm(sl.wv, dxn, dvv, n, st, &sl.wk);
+            ink_sqk(dq, dk, fp(sl.q_norm), fp(sl.k_norm), eps, n, smd, st);
+            ink_sattn(dq, dk, dvv, spark_kv(b), b != 1, dao, nd, smd, st);
+            gemm(sl.wo, dao, dxn, n, st);
+            op_add(dx, dxn, (size_t)n * D, st);
+            op_rms(dx, D, dxn, D, fp(sl.ffn_norm), 1, n, D, eps, st);
+            gemm(sl.gate, dxn, dg, n, st);
+            gemm(sl.up, dxn, du, n, st, &sl.gate);
+            op_silumul(du, dg, (size_t)n * SFF, st);
+            gemm(sl.down, du, dxn, n, st);
+            op_add(dx, dxn, (size_t)n * D, st);
+        }
+        op_rms(dx, D, dxn, D, fp(s_onorm), 1, n, D, eps, st);
+        gemm(out, dxn, logits, n, st);
+        for (int i = 1; i < SBS; i++) {
+            ink_sjoint(dst, s_w1.p, ddid, i, dxn, sfr, djn, nd, smd, st);
+            gemm(s_jw, djn, djo, nd, st);
+            ink_sgate(djo, fp(s_jb), dst, dmk, i, nd, st);
+            gemm(s_w2, dmk, dbias, nd, st);
+            ink_scol(logits, dbias, fp(s_b2), cap, i, nd, st);
+            op_argmax_rows(dbias, nd, NVU, nullptr, ddid + i * INK_NDM, st, dconf + i * INK_NDM, dscr);
+        }
+    }
+
+    // the draft rows of the segments ds (each sampled; on the CPU, after sampling): a block after the segment's last
+    // kept token s at positions s + 1 .. s + SBS, the first the token sampled after it (its embedding RMS-normed with
+    // the drafter's norm), the others the mask rows; into hsm, hsx and hsdid
+    void spark_plan(vector<Seg>& sg, const vector<int>& ds) {
+        const Tensor& te = tc.model.get("token_embd.weight");
+        Meta& M = *hsm;
+        meta_init(M);
+        int t = 0;
+        for (int g = 0; g < (int)ds.size(); g++) {
+            const Seg& sq = sg[ds[g]];
+            const int kept = sq.draft >= 0 ? sq.acc : (int)sq.tok.size();
+            const int s = sq.p0 + kept - 1, next = sq.draft >= 0 ? sq.outs.back() : sq.out;
+            M.s0[g] = t;
+            M.sn[g] = SBS;
+            M.sslot[g] = sq.sq->slot;
+            M.sbuf[g] = 0;
+            M.ckpt[g] = -1;
+            M.poff[g] = M.npages;
+            std::copy(sq.sq->pages.begin(), sq.sq->pages.end(), M.page + M.npages);
+            M.npages += (int)sq.sq->pages.size();
+            hsdid[g] = next;
+            for (int i = 0; i < SBS; i++, t++) {
+                M.pos[t] = M.rp[t][0] = s + 1 + i;
+                M.rp[t][1] = M.rp[t][2] = 0;
+                M.slot[t] = sq.sq->slot;
+                M.tseg[t] = g;
+                float* r = hsx + (size_t)t * D;
+                if (i) {
+                    memcpy(r, s_mask.data() + (size_t)(i - 1) * D, D * 4);
+                    continue;
+                }
+                deq(te.type, te.row(next), D, r);
+                double ss = 0;
+                for (int c = 0; c < D; c++)
+                    ss += (double)r[c] * r[c];
+                const float f = 1.f / sqrtf((float)(ss / D) + eps);
+                for (int c = 0; c < D; c++)
+                    r[c] *= f * s_anorm[c];
+            }
+        }
+
+        M.T = t;
+        M.nseg = (int)ds.size();
+        M.nlog = 0;
+        M.maxpos = t ? M.pos[t - 1] + 1 : 0;
+    }
+
     // ---- CPU pieces
 
     // the step's token rows t0 .. t1 - 1 into hX: a text token's embedding row, RMS-normed; an image row as it is
@@ -672,7 +895,8 @@ struct Model {
     }
 
     // ---- snapshots (rt/kvstore.h), in visit order so they restore under any split: a slot's convolution rings, then
-    // its window rings; a page's K and V rows of every global visit
+    // its window rings (then DSpark's context rings and f_rnn rows); a page's K and V rows of every global visit (then
+    // DSpark's)
 
     static int windows_before(int vv) {
         int n = 0;
@@ -688,16 +912,26 @@ struct Model {
                 ps->push_back({ m->g->device, (uint8_t*)(m->ring + slot * m->sR), m->sR * 4, h + (size_t)m->v0 * NRB * 4 });
                 ps->push_back({ m->g->device, (uint8_t*)m->wkv + slot * m->nwin * wb, m->nwin * wb, h + cr + windows_before(m->v0) * wb });
             }
-        return cr + windows_before(NVIS) * wb;
+        size_t n = cr + windows_before(NVIS) * wb;
+        for (auto* m : st0)
+            if (m->sring) {
+                const size_t a = m->sS * kv_bytes(m->kvt), b = (size_t)INK_NCR * D * 4;
+                if (ps) {
+                    ps->push_back({ m->g->device, (uint8_t*)m->sring + slot * a, a, h + n });
+                    ps->push_back({ m->g->device, (uint8_t*)(m->sfr + (size_t)slot * INK_NCR * D), b, h + n + a });
+                }
+                n += a + b;
+            }
+        return n;
     }
 
     template <class Stages> static size_t snap_page(Stages& st0, int page, uint8_t* h, vector<kvs::Piece>* ps) {
         const size_t kb = kv_bytes(st0[0]->kvt), vb = (size_t)NVB * kb;
         if (ps)
             for (auto* m : st0)
-                ps->push_back({ m->g->device, (uint8_t*)m->kvp + (size_t)page * m->page_elems() * kb, m->nglob * vb,
+                ps->push_back({ m->g->device, (uint8_t*)m->kvp + (size_t)page * m->page_elems() * kb, m->npv() * vb,
                                 h + (m->v0 - windows_before(m->v0)) * vb });
-        return (NVIS - windows_before(NVIS)) * vb;
+        return (NVIS - windows_before(NVIS) + st0.back()->spark()) * vb;
     }
 };
 
@@ -716,8 +950,9 @@ struct Pipe {
 
     Model& last() { return *stages.back(); }
 
-    // One step of this wave: the embedding, each stage's visits (the carry over each boundary), the head, sampling
-    Step* plan(shared_ptr<vector<Seg>> segs, uint32_t id, bool = false, shared_ptr<Chain> after = {}, shared_ptr<Chain> sig = {}) {
+    // One step of this wave: the embedding, each stage's visits (the carry over each boundary), the head, sampling;
+    // with mtp, DSpark's drafts for its sampled segments
+    Step* plan(shared_ptr<vector<Seg>> segs, uint32_t id, bool mtp = false, shared_ptr<Chain> after = {}, shared_ptr<Chain> sig = {}) {
         heap::Scope scope(heap::Scheduler);
         auto* s = new Step;
         s->id = id;
@@ -830,11 +1065,22 @@ struct Pipe {
         edge(emb, prev);
 
         const size_t S = (size_t)(TMAX + 2) * D;
+        vector<Job*> fups;   // DSpark's features' uploads
         for (int vv = 0; vv < NVIS; vv++) {
             Model* m = &at_visit(vv);
             const int l = layer_of(vv);
             if (vv == m->v0 && vv > 0) {   // stage boundary: the stream and the blocks through this stage's pinned staging
                 Model* src = &at_visit(vv - 1);
+                for (int k = 0; k < SFT - 1 && m->spark(); k++)   // DSpark's features of earlier stages to the last
+                    if (SFV[k] < vv) {
+                        Model* fs = &at_visit(SFV[k]);
+                        float* hf = m->hF + (size_t)k * TMAX * D;
+                        Job* fd = copy(*fs, C_RESIDUAL, l, 2, hf, fs->sfeat + k * S, (size_t)T * D * 4);
+                        edge(prev, fd);
+                        Job* fu = copy(*m, C_RESIDUAL, l, 1, m->sfeat + k * S, hf, (size_t)T * D * 4);
+                        edge(fd, fu);
+                        fups.push_back(fu);
+                    }
                 const int nb = blocks_at(vv);
                 Job* down = copy(*src, C_RESIDUAL, l, 2, m->hX, src->cur, (size_t)T * D * 4);
                 edge(prev, down);
@@ -884,8 +1130,20 @@ struct Pipe {
             prev = vj;
         }
 
-        // the head, its logits (or each row's candidates) to the CPU, then sampling
+        // the head, its logits (or each row's candidates) to the CPU, then sampling; DSpark's context of the step's rows
+        // beside them (every step: a sequence never loses drafting)
         Model* h = &last();
+        Job* vis = prev;
+        Job* sj = nullptr;
+        auto seed = [&] {
+            if (!h->spark())
+                return;
+            sj = gpu(*h, K_MTP, -1, [h, T](cudaStream_t q) { h->run(NVIS * 8 + 7, T, q, [=](cudaStream_t sq) { h->spark_seed(T, sq); }); });
+            edge(vis, sj);
+            for (Job* f : fups)
+                edge(f, sj);
+        };
+
         bool cand = qfn::sample_cands && nsample > 0;
         for (Seg& g : sg)
             cand &= !g.sample || g.sq->plain(Model::CAND_K);
@@ -912,10 +1170,13 @@ struct Pipe {
                 logits_d2h = copy(*h, C_LOGITS, -1, 2, h->hlogits, h->logits, (size_t)nlog * NV * 4);
             }
             edge(hd, logits_d2h);
+            seed();
             if (!nsample)
                 return s;
 
             prev = logits_d2h;
+        } else {
+            seed();
         }
 
         auto idx = make_shared<vector<int>>();
@@ -930,12 +1191,77 @@ struct Pipe {
             auto at = [&](int k) { return (const float*)h->hlogits + (size_t)(g.lrow0 + k) * NV; };
             auto ban = [&](const float* lo, int k) { return g.sq->adjust(lo, row, g.tok, g.draft >= 0 ? k + 1 : (int)g.tok.size(), k, g.out); };
             auto draw = [&](int k) { return cand ? h->sample_cand(g.lrow0 + k, g.sq->smp, g.sq->rng) : Model::sample(ban(at(k), k), g.sq->smp, g.sq->rng); };
-            g.out = draw(g.nlog - 1);
+            if (g.draft >= 0) {   // DSpark's drafts after the first token, as dsf::Pipe::plan's: each kept while it comes out
+                g.out = draw(0);
+                g.outs.assign(1, g.out);
+                for (int k = 1; k < (int)g.tok.size() && g.outs[k - 1] == g.tok[k]; k++)
+                    g.outs.push_back(draw(k));
+                g.acc = (int)g.outs.size();
+            } else {
+                g.out = draw(g.nlog - 1);
+            }
         };
 
         edge(prev, smp);
         if (gate)
             edge(gate, smp);
+
+        // DSpark: a block of drafts after each sampled segment's last kept token (up to INK_NDM segments whose blocks stay
+        // inside the context); a segment's drafts are those whose probabilities' product is mtp_min_p or more
+        auto ds = make_shared<vector<int>>();
+        for (int i = 0; i < (int)sg.size() && sj && mtp; i++)
+            if (sg[i].sample && sg[i].sq->mtp_ok && sg[i].p0 + (int)sg[i].tok.size() + SBS < qfn::CTX && (int)ds->size() < INK_NDM)
+                ds->push_back(i);
+        if (ds->empty())
+            return s;
+
+        const int nd = (int)ds->size();
+        Job* sin = add_job(s, stages[0]->cpu, K_MTP, -1);
+        sin->cpu = [h, segs, ds, s](Job&, int) {
+            s->mtp_t0 = now_ns();
+            h->spark_plan(*segs, *ds);
+        };
+        edge(smp, sin);
+        Job* sup = add_job(s, h->g, K_COPY, -1, 1);
+        sup->what = C_MTP;
+        sup->aux = (uint32_t)(sizeof(Meta) + (size_t)nd * SBS * D * 4);
+        sup->gpu = [h, nd](Job&, void* q) {
+            const auto st = (cudaStream_t)q;
+            CK(cudaMemcpyAsync(h->smd, h->hsm, meta_bytes(*h->hsm), cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(h->dx, h->hsx, (size_t)nd * SBS * D * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(h->ddid, h->hsdid, INK_NDM * 4, cudaMemcpyHostToDevice, st));
+        };
+        edge(sin, sup);
+        Job* sp = gpu(*h, K_MTP, -1, [h, nd](cudaStream_t q) { h->run(NVIS * 8 + 5, nd * SBS, q, [=](cudaStream_t sq) { h->spark_pass(nd, sq); }); });
+        edge(sup, sp);
+        edge(sj, sp);
+        Job* drafts = add_job(s, h->g, K_COPY, -1, 2);
+        drafts->what = C_DRAFTS;
+        drafts->gpu = [h](Job&, void* q) {
+            CK(cudaMemcpyAsync(h->hsdid, h->ddid, SBS * INK_NDM * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+            CK(cudaMemcpyAsync(h->hsconf, h->dconf, SBS * INK_NDM * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+        };
+        edge(sp, drafts);
+        Job* to_segs = add_job(s, stages[0]->cpu, K_MTP, -1);
+        to_segs->cpu = [h, segs, ds, s](Job&, int) {
+            s->mtp_ns = now_ns() - s->mtp_t0;
+            for (int g = 0; g < (int)ds->size(); g++) {
+                Seg& sq = (*segs)[(*ds)[g]];
+                double stand = 1;
+                sq.mdraft = -1;
+                sq.mmore.clear();
+                sq.mstand.clear();
+                for (int i = 1; i < SBS && (stand *= h->hsconf[i * INK_NDM + g]) >= qfn::mtp_min_p; i++) {
+                    const int d = h->hsdid[i * INK_NDM + g];
+                    if (i > 1)
+                        sq.mmore.push_back(d);
+                    else
+                        sq.mdraft = d;
+                    sq.mstand.push_back((float)stand);
+                }
+            }
+        };
+        edge(drafts, to_segs);
         return s;
     }
 };

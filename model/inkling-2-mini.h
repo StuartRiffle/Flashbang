@@ -26,6 +26,13 @@ constexpr int NCH = 2 * KVD + 2 * D;    // convolution channels a visit: K, V, t
 constexpr int NV = 201024;              // vocabulary rows (the embedding and the lm head, padded)
 constexpr int NVU = 200058;             // the tokenizer's vocabulary
 
+// DSpark, the package's drafter (mtp.*, llama.cpp's dflash with a Markov head): SNB dense layers (a window of SWIN
+// positions on the first and last, every position on the middle one) over a block of SBS rows; its context K and V
+// from a mix of SFT target features: the stream at the inputs of visits SFV and the head's normed rows
+constexpr int SNB = 3, SBS = 8, SFF = 9216, SMR = 256, SWIN = 1025, SFT = 4;
+constexpr int SFV[SFT - 1] = { 5, 23, 41 };
+constexpr float SROPE = 1e6f;           // its rotary base (NeoX, every dim)
+
 // the physical layer of visit v, its pass (0 outside the loop)
 constexpr int layer_of(int v) { return v < CS ? v : v < CS + NP * (CE - CS) ? CS + (v - CS) % (CE - CS) : v - (NP - 1) * (CE - CS); }
 constexpr int pass_of(int v) { return v < CS || v >= CS + NP * (CE - CS) ? 0 : (v - CS) / (CE - CS); }
