@@ -1,7 +1,7 @@
 # The model's tokenizer and chat template in Python, for development tools.
 #   Tok(<.flashbang.zip>): the package's assets; Tok(<manifest.txt>): tokenizer.json and generation_config.json in its
 #   folder, the template from <manifest name>.chat_template.jinja or chat_template.jinja there
-import json, zipfile
+import json, re, zipfile
 from pathlib import Path
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
@@ -26,6 +26,8 @@ class Tok:
             sidecar = Path(str(model).removesuffix(".manifest.txt") + ".chat_template.jinja")
             template = (sidecar if sidecar.is_file() else folder / "chat_template.jinja").read_text(encoding="utf-8")
 
+        # Hugging Face's {% generation %} tags (they mark the assistant's text for training masks) render nothing
+        template = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", template)
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
         env.globals["raise_exception"] = _raise
         env.filters["tojson"] = lambda x, indent=None, separators=None, sort_keys=False: \

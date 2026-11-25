@@ -2,7 +2,8 @@
 // flashbang.yaml at once. A setting at its default shows "Auto": the runtime decides (a default is written commented
 // out, so a new default reaches it). Restart settings apply after "Restart engine"; drain ones rebuild the memory
 // between steps (a dense model restarts for them too). The Memory page owns the budgets and DRAM caches; a few
-// developer knobs are only in the file and on the command line.
+// developer knobs are only in the file and on the command line. The Server card holds the front end's own settings
+// (/server: the port and the model alias), there with or without an engine.
 import { st, fmtBytes } from "./state.js";
 import { primaryMemoryKeys } from "./memory-plan.js";
 
@@ -29,7 +30,7 @@ const ICON = {   // 16 x 16 strokes, like the navigation's
 };
 
 export function settings(host, banner, pathEl, restartBtn, msg) {
-  let cfg = null, editing = false, msgTimer = 0;
+  let cfg = null, editing = false, msgTimer = 0, served = 0;   // served: the port the front end serves on
   const custom = new Set();   // keys switched to Custom here, kept so even while their value equals the default
   const item = (k) => cfg.items.find((s) => s.key === k);
   const val = (k) => item(k)?.value;
@@ -52,6 +53,57 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
       const r = await (await fetch("/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes) })).json();
       say(r.error?.message || r.error || "Saved");
     } catch { say("The front end did not answer", true); }
+  }
+
+  // the Server card: read, or changed and read back; a new port moves this page there
+  async function server(changes) {
+    let s;
+    try {
+      const r = await fetch("/server", changes && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes) });
+      s = await r.json();
+      if (!r.ok) return say(s.error?.message || r.statusText, true);
+    } catch { return say("The front end did not answer", true); }
+    if (changes) say("Saved");
+    if (changes?.port && s.serving !== served) {
+      say(`Moving to port ${s.serving}…`, true);
+      location.href = `${location.protocol}//${location.hostname}:${s.serving}/#settings`;
+      return;
+    }
+    served = s.serving;
+    const field = (input, send) => {
+      input.onfocus = () => (editing = true);
+      input.onblur = () => (editing = false);
+      input.onkeydown = (k) => { if (k.key === "Enter") send(); };
+      return input;
+    };
+    const port = field(el("input"), () => apply.click()), apply = el("button", "", "Apply");
+    port.type = "number";
+    port.min = 1;
+    port.max = 65535;
+    port.value = s.port;
+    port.setAttribute("aria-label", "Port");
+    apply.disabled = true;
+    port.oninput = () => (apply.disabled = !(+port.value >= 1 && +port.value <= 65535) || +port.value === s.port);
+    apply.onclick = () => { if (!apply.disabled) { editing = false; server({ port: +port.value }); } };
+    const ports = el("div", "inline");
+    ports.append(port, apply);
+    const alias = field(el("input", "wide"), () => alias.blur());
+    alias.value = s.alias;
+    alias.placeholder = "none";
+    alias.setAttribute("aria-label", "Model alias");
+    alias.onchange = () => { editing = false; server({ alias: alias.value }); };
+    const line = (label, control, help) => {
+      const r = el("div", "setrow"), lab = el("div", "setl"), ctl = el("div", "setc");
+      lab.append(el("div", "setk", label), el("div", "seth", help));
+      ctl.append(control);
+      r.append(lab, ctl);
+      return r;
+    };
+    document.getElementById("set-server-rows").replaceChildren(
+      line("Port", ports, s.flag ? `This run serves on ${s.serving}, set by --port; a change here is saved for when the app starts without it.`
+        : `The API (http://127.0.0.1:${s.serving}/v1 for coding clients) and this dashboard. A change moves both at once: requests in flight finish on the old port, this page follows, and clients need the new address. Default: 11434.`),
+      line("Model alias", alias, `A second name /v1/models lists for the loaded model, whichever it is (now ${s.model || "none: no model loaded"}), ` +
+        "so a client set up with it keeps working when the model changes. Requests go to the loaded model whatever name they give. Empty: no alias. Default: current."));
   }
 
   restartBtn.onclick = async () => {
@@ -376,12 +428,13 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
       const names = cfg.restart.map((k) => SECTIONS().flatMap((s) => s[2]).find((x) => x[0] === k)?.[1] || k);
       banner.append(el("div", "set-pending", `Saved, waiting for a restart: ${names.join(", ")}`));
     }
-    host.replaceChildren(...cards, document.getElementById("set-interface"));
+    host.replaceChildren(...cards, document.getElementById("set-server"), document.getElementById("set-interface"));
   }
 
+  server();
   return { set(j) {
     if (cfg && cfg.restart.length && !j.restart.length) say("The engine is back with the new settings");
     cfg = j;
     render();
-  }, render };
+  }, render() { render(); if (!editing) server(); } };
 }

@@ -6,6 +6,27 @@ use serde_json::Value;
 pub const IMAGE_PAD: u32 = 248056;
 // DeepSeek's <｜deepseek_image｜>: an image's whole block of tokens ([start] rows and newlines [end])
 pub const DEEPSEEK_IMAGE: u32 = 129264;
+// Inkling's <|unused_200054|>, after <|content_image|>
+pub const INKLING_IMAGE: u32 = 200054;
+
+// whose chat format (its replies' reasoning and tool calls) and image plan and pad token a model takes (from its chat
+// template)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Qwen,
+    DeepSeek,
+    Inkling,
+}
+
+impl Kind {
+    pub fn pad(self) -> u32 {
+        match self {
+            Kind::Qwen => IMAGE_PAD,
+            Kind::DeepSeek => DEEPSEEK_IMAGE,
+            Kind::Inkling => INKLING_IMAGE,
+        }
+    }
+}
 
 // an image's tokens in the prompt from position on: nx x ny (DeepSeek: nx, ny 1), for a w x h RGB image
 pub struct Picture {
@@ -76,7 +97,36 @@ fn deepseek_plan(image: &RgbImage, maximum: usize) -> Picture {
     }
 }
 
-pub async fn prepare(part: &Value, maximum: usize, deepseek: bool) -> Result<Picture> {
+// Inkling 2's plan (llama.cpp's inkling2v): the image as it is, (w / 40) x (h / 40) tokens rounded up (the encoder pads
+// it right and bottom); one of more tokens than maximum is first resized to sides of multiples of 40 that fit (as
+// llama.cpp's calc_size_preserved_ratio)
+fn inkling_plan(image: &RgbImage, maximum: usize) -> Picture {
+    let (w, h) = image.dimensions();
+    let tokens = |w: u32, h: u32| w.div_ceil(40) as usize * h.div_ceil(40) as usize;
+    let (mut nw, mut nh) = (w, h);
+    if tokens(w, h) > maximum {
+        let side = |v: f64| (v / 40.).round().max(1.) as u32 * 40;
+        (nw, nh) = (side(w as f64), side(h as f64));
+        if tokens(nw, nh) > maximum {
+            let beta = (w as f64 * h as f64 / (maximum as f64 * 1600.)).sqrt();
+            let side = |v: f64| (v / beta / 40.).floor().max(1.) as u32 * 40;
+            (nw, nh) = (side(w as f64), side(h as f64));
+        }
+        // (a very long image's short side of 40 can still make too many)
+        nh = nh.min(maximum as u32 * 40);
+        nw = nw.min((maximum / (nh / 40) as usize) as u32 * 40);
+    }
+    Picture {
+        position: 0,
+        nx: nw.div_ceil(40),
+        ny: nh.div_ceil(40),
+        w: nw,
+        h: nh,
+        rgb: if (nw, nh) == (w, h) { image.as_raw().clone() } else { resize(image, nw, nh) },
+    }
+}
+
+pub async fn prepare(part: &Value, maximum: usize, kind: Kind) -> Result<Picture> {
     let url = part
         .get("image_url")
         .or_else(|| part.get("image"))
@@ -112,8 +162,10 @@ pub async fn prepare(part: &Value, maximum: usize, deepseek: bool) -> Result<Pic
             w > 0 && h > 0 && maximum >= 8,
             "Invalid image dimensions or token limit"
         );
-        if deepseek {
-            return Ok(deepseek_plan(&image, maximum));
+        match kind {
+            Kind::DeepSeek => return Ok(deepseek_plan(&image, maximum)),
+            Kind::Inkling => return Ok(inkling_plan(&image, maximum)),
+            Kind::Qwen => {}
         }
         let (w, h) = (w as f64, h as f64);
         let (mut wb, mut hb) = (
@@ -213,4 +265,22 @@ pub fn resize(image: &RgbImage, width: u32, height: u32) -> Vec<u8> {
         pixels = vertical;
     }
     pixels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inkling_plans() {
+        let plan = |w, h, maximum| {
+            let p = inkling_plan(&RgbImage::new(w, h), maximum);
+            assert_eq!(p.rgb.len(), (p.w * p.h * 3) as usize);
+            (p.nx, p.ny, p.w, p.h)
+        };
+        assert_eq!(plan(640, 488, 1024), (16, 13, 640, 488)); // as it is: the encoder pads it
+        assert_eq!(plan(1, 1, 8), (1, 1, 1, 1));
+        assert_eq!(plan(2000, 1000, 1024), (45, 22, 1800, 880));
+        assert_eq!(plan(100000, 10, 8), (8, 1, 320, 40));
+    }
 }

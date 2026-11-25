@@ -183,7 +183,9 @@ void op_f16_from_bf16(void* p, size_t n, cudaStream_t st);
 // Y[M][N] = X[M][K] W[N][K]^T + b on the tensor cores, X and W f16 (N % 64 == 0, K % 32 == 0); epi: 0 Y f32, 1 Y f32 +=
 // (a residual), 2 Y f16, 3 Y f16 after GELU (tanh form), 4 Y f16 with the encoder's 2-D rotary embedding on the q and k
 // heads (rows: patches in merge order, px a row; columns 2i, 2i + 1 of a head: its pair (i, i + 36); base 10000, turned
-// by the patch's row for i < 18, by its column after)
+// by the patch's row for i < 18, by its column after), 5 Y f16 after GELU (erf form), 6 Y f16 with Inkling's 2-D rotary
+// embedding on its q and k heads of 64 (rows: the CLS token at (0, 0), then patch (x, y) of rows of px at (x + 1, y + 1);
+// columns 2i, 2i + 1 of a head a pair, base 10000 over 32, turned by x for i < 16, by y after)
 void op_hgemm(const void* X, const void* W, const float* b, void* Y, int M, int N, int K, int epi, int px, cudaStream_t st);
 // an RGB image (h x w x 3 bytes) as f16 rows of 16 x 16 patches ([3][16][16], (v / 255 - 0.5) / 0.5), each twice (1536
 // wide: for split weights), in merge order: the 2 x 2 blocks of patches row-major, each block's patches row-major

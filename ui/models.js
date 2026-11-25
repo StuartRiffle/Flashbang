@@ -1,11 +1,14 @@
-// Model page: the packages of each model (Q2, Q3, Q4) with whether they fit this machine, downloads with their
-// progress, load / unload / delete, and the folders for packages and the KV disk cache (the front end's /catalog)
-import { fmtBytes } from "./state.js";
+// Model page: a row per model with a cell per package (quant: its size, whether it fits this machine, installed,
+// loaded or downloading), the selected package's details and actions beside them (download with progress, cancel,
+// resume, load / unload / delete), and the folders for packages and the KV disk cache (the front end's /catalog)
+import { st, fmtBytes } from "./state.js";
 
-const ABOUT = {
-  qfn: "125B hybrid MoE, 6B active per token. Experts that miss VRAM run on the CPU from RAM, so RAM plus VRAM sets its speed.",
-  "27b": "Dense 27B: its weights must fit in VRAM.",
-  "9b": "Dense 9B: its weights must fit in VRAM.",
+const ABOUT = {   // a model's tagline and its description
+  qfn: ["125B MoE · 6B active", "125B hybrid MoE, 6B active per token. Experts that miss VRAM run on the CPU from RAM, so RAM plus VRAM sets its speed."],
+  "27b": ["dense 27B", "Dense 27B: its weights must fit in VRAM."],
+  "9b": ["dense 9B", "Dense 9B: its weights must fit in VRAM."],
+  dsf: ["552B MoE · Engram", "552B MoE with 197B of Engram n-gram tables. Experts that miss VRAM run on the CPU from a DRAM cache in front of the package, so RAM plus VRAM, then the drive, sets its speed."],
+  ink: ["26B looped MoE · 3B active", "26B MoE whose middle 12 layers run three times a token, 3B active per token, natively NVFP4. Every expert must be on the GPUs, so its weights must fit in VRAM."],
 };
 
 const el = (tag, text, cls) => {
@@ -23,9 +26,18 @@ const post = async (url, body) => {
   if (!r.ok) throw Error(j.error?.message || j.error || r.statusText);
   return j;
 };
+const running = (p) => p.job?.state === "downloading" || p.job?.state === "verifying";
+const failed = (p) => p.job && !["downloading", "verifying", "done", "cancelled"].includes(p.job.state);
+const again = (p) => p.partial || p.job?.state === "cancelled";   // a download to resume
+const shown = (p) => p.published || p.installed || again(p) || !!p.job;
+const fitText = (p) => (p.fits ? (p.moe ? "fits in RAM + VRAM" : "fits in VRAM") : p.moe ? "larger than RAM + VRAM: slower" : "too large for VRAM");
 
 export function modelsView(host) {
-  let data = null, busy = false, message = "";
+  let data = null, busy = false, message = "", sel = null, picked = false, drawn = "", held = false;
+
+  // a redraw replaces the buttons: not between a press and its release, which would lose the click
+  host.addEventListener("pointerdown", () => (held = true));
+  window.addEventListener("pointerup", () => { if (held) { held = false; setTimeout(draw); } });
 
   async function act(fn) {
     message = "";
@@ -42,58 +54,144 @@ export function modelsView(host) {
     draw();
   }
 
+  function bar(job, mini) {
+    const b = el("div", undefined, "mdl-bar" + (mini ? " mini" : "")), fill = el("i");
+    fill.style.width = `${(100 * (job.total ? Math.min(1, job.done / job.total) : 0)).toFixed(1)}%`;
+    b.classList.toggle("check", job.state === "verifying");
+    b.append(fill);
+    return b;
+  }
+
   function progress(job) {
-    const box = el("div", undefined, "mdl-progress"), bar = el("div", undefined, "mdl-bar"), fill = el("i");
-    const f = job.total ? Math.min(1, job.done / job.total) : 0;
-    fill.style.width = `${(100 * f).toFixed(1)}%`;
-    bar.classList.toggle("check", job.state === "verifying");
-    bar.append(fill);
+    const box = el("div", undefined, "mdl-progress"), f = job.total ? Math.min(1, job.done / job.total) : 0;
     const left = job.rate > 0 ? ` · ${eta((job.total - job.done) / job.rate)} left` : "";
     const text = job.state === "verifying" ? `checking the download · ${(100 * f).toFixed(0)}%`
       : `${gb(job.done)} of ${gb(job.total)} · ${(job.rate / 1e6).toFixed(0)} MB/s${left}`;
-    box.append(bar, el("div", text, "mdl-ptext"));
+    box.append(bar(job), el("div", text, "mdl-ptext"));
     return box;
   }
 
-  function button(label, fn, primary) {
+  function button(label, fn, primary, id = label) {
     const b = el("button", label);
+    b.id = `mdl-act-${id}`;   // a redraw gives the focus back by it
     if (primary) b.className = "on";
     b.onclick = () => act(fn);
     return b;
   }
 
-  function row(p) {
-    const r = el("div", undefined, "mdl-row" + (p.recommended ? " rec" : "") + (p.loaded ? " loaded" : ""));
-    const name = el("div", undefined, "mdl-q");
-    name.append(el("b", p.quant));
-    if (p.recommended) name.append(el("span", "recommended", "mdl-tag"));
-    const info = el("div", undefined, "mdl-info");
-    info.append(el("div", p.size ? gb(p.size) : "—"), el("div", p.source || "", "mdl-src"));
-    const dense = p.model !== "qfn";
-    const fit = p.fits == null ? el("div") : el("div", p.fits ? (dense ? "fits in VRAM" : "fits in RAM + VRAM")
-      : (dense ? "too large for VRAM" : "larger than RAM + VRAM: slower"), "mdl-fit " + (p.fits ? "ok" : "no"));
-    const state = el("div", undefined, "mdl-state"), acts = el("div", undefined, "mdl-acts");
-    const job = p.job, running = job && (job.state === "downloading" || job.state === "verifying");
+  // the cell's second line: loaded, a download's progress, installed, or what is left to do
+  function state(p) {
+    const s = el("div", undefined, "mdl-cs"), engine = st.sys?.engine;
     if (p.loaded) {
-      state.append(el("span", "loaded", "mdl-badge live"));
+      s.classList.add("live");
+      s.textContent = engine?.status === "loading" ? "loading…" : "loaded";
+    } else if (running(p)) {
+      const f = p.job.total ? p.job.done / p.job.total : 0;
+      s.append(bar(p.job, true), el("span", p.job.state === "verifying" ? "check" : `${Math.floor(100 * f)}%`));
+    } else if (p.installed) {
+      s.classList.add("on");
+      s.textContent = "installed";
+    } else if (failed(p)) {
+      s.classList.add("err");
+      s.textContent = "stopped";
+    } else if (again(p)) {
+      s.classList.add("part");
+      s.textContent = "partial";
+    } else s.textContent = p.published ? "available" : "not published";
+    return s;
+  }
+
+  function cell(p) {
+    const on = p.key === sel;
+    const c = el("button", undefined, "mdl-cell" + (p.installed ? " have" : "") + (p.loaded ? " live" : "") + (on ? " sel" : ""));
+    c.id = `mdl-${p.key}`;
+    c.setAttribute("aria-pressed", String(on));
+    c.title = `${p.name}${p.fits == null ? "" : ": " + fitText(p)}${p.recommended ? " · recommended" : ""}`;
+    const top = el("div", undefined, "mdl-ct");
+    top.append(el("b", p.quant));
+    if (p.recommended) top.append(el("span", "★", "mdl-star"));
+    top.append(el("span", p.size ? gb(p.size) : "—", "mdl-sz" + (p.fits == null ? "" : p.fits ? " ok" : " no")));   // its color: the fit
+    c.append(top, state(p));
+    c.onclick = () => { sel = p.key; picked = true; draw(); };
+    return c;
+  }
+
+  function models(list, quants) {
+    const card = el("div", undefined, "card"), h = el("div", undefined, "card-h");
+    const rec = data.packages.find((p) => p.recommended);
+    h.append(el("h2", "Models"), el("span", `this PC: ${gib(data.ram)} RAM · ${gib(data.vram)} VRAM`, "sub"));
+    card.append(h, el("div", rec ? `Recommended to start with: ${rec.name}, the largest Qwen3.8 Flash Next package that runs at full speed here.`
+      : "No package of Qwen3.8 Flash Next is in the catalog.", "mdl-lead"));
+    if (data.update) {   // a newer release: its installer replaces the program and starts it again
+      const u = el("div", `Flashbang ${data.update} is available (this is ${data.version}). Updating restarts the app; models and settings stay.`, "mdl-update");
+      u.append(button("Update", () => post("/update", {}), true));
+      card.append(u);
+    }
+    if (st.sys?.engine?.status === "error") card.append(el("div", `The engine stopped: ${st.sys.engine.error}`, "mdl-err"));
+    if (message) card.append(el("div", message, "mdl-err"));
+    const rows = el("div", undefined, "mdl-models");
+    rows.style.setProperty("--quants", quants.length);
+    for (const [id, packages] of list) {
+      const row = el("div", undefined, "mdl-model"), name = el("div", undefined, "mdl-name"), cells = el("div", undefined, "mdl-cells");
+      name.append(el("b", packages[0].model_name), el("span", ABOUT[id]?.[0] || ""));
+      name.title = ABOUT[id]?.[1] || "";
+      for (const q of quants) {
+        const p = packages.find((x) => x.quant === q);
+        cells.append(p && shown(p) ? cell(p) : el("div"));
+      }
+      row.append(name, cells);
+      rows.append(row);
+    }
+    const legend = el("div", undefined, "mdl-legend");
+    for (const [mark, text] of [[el("span", "GB", "mdl-sz ok"), "runs at full speed here"], [el("span", "GB", "mdl-sz no"), "slower here, or too large"],
+      [el("span", "★", "mdl-star"), "recommended"], [el("span", undefined, "mdl-swatch have"), "installed"], [el("span", undefined, "mdl-swatch"), "on the Hub"]]) {
+      const s = el("span");
+      s.append(mark, text);
+      legend.append(s);
+    }
+    card.append(rows, legend);
+    return card;
+  }
+
+  // the selected package: what it is, whether it fits, its state, and what can be done with it
+  function detail(p) {
+    const card = el("div", undefined, "card mdl-detail"), h = el("div", undefined, "card-h");
+    h.append(el("h2", p.name));
+    if (p.loaded) h.append(el("span", st.sys?.engine?.status === "loading" ? "loading" : "loaded", "mdl-badge live"));
+    else if (p.installed) h.append(el("span", "installed", "mdl-badge"));
+    if (p.recommended) h.append(el("span", "recommended", "mdl-tag"));
+    card.append(h, el("div", ABOUT[p.model]?.[1] || "", "mdl-about"));
+    const facts = el("div", undefined, "mdl-facts");
+    const fact = (k, v, cls) => facts.append(el("span", k, "k"), el("span", v, "v" + (cls ? " " + cls : "")));
+    fact("size", p.size ? gb(p.size) : "—");
+    if (p.fits != null) fact("this PC", fitText(p), "mdl-fit " + (p.fits ? "ok" : "no"));
+    if (p.core) fact("weights", `${gb(p.core)} to hold in ${p.moe ? "RAM + VRAM" : "VRAM"}`);
+    if (p.source) fact("source", p.source);
+    if (p.file) fact("file", p.file);
+    card.append(facts);
+
+    const acts = el("div", undefined, "mdl-acts"), notes = [];
+    const loaded = data.packages.find((x) => x.loaded);
+    if (p.loaded) {
       acts.append(button("Unload", () => post("/engine", { model: null })));
     } else if (p.installed) {
-      state.append(el("span", "installed", "mdl-badge"));
       acts.append(button("Load", () => post("/engine", { model: p.key }), true),
         button("Delete", () => confirm(`Delete ${p.file}?`) && post("/catalog", { action: "delete", key: p.key })));
-    } else if (running) {
-      state.append(progress(job));
+      if (loaded) notes.push(el("div", `Loading it unloads ${loaded.name}.`, "hint"));
+    } else if (running(p)) {
+      card.append(progress(p.job));
       acts.append(button("Cancel", () => post("/catalog", { action: "cancel", key: p.key })));
     } else if (!p.published) {
-      state.append(el("span", "not published yet", "mdl-muted"));
+      notes.push(el("div", "Not published yet.", "hint"));
     } else {
-      if (job && job.state !== "done" && job.state !== "cancelled") state.append(el("span", job.state, "mdl-err"));
-      const again = p.partial || job?.state === "cancelled";
-      acts.append(button(again ? "Resume" : "Download", () => post("/catalog", { action: "download", key: p.key }), p.recommended || again));
-      if (again) acts.append(button("Discard", () => post("/catalog", { action: "delete", key: p.key })));
+      if (failed(p)) notes.push(el("div", `The download stopped: ${p.job.state}`, "mdl-err"));
+      acts.append(button(again(p) ? "Resume" : "Download", () => post("/catalog", { action: "download", key: p.key }), p.recommended || again(p)));
+      if (again(p)) acts.append(button("Discard", () => post("/catalog", { action: "delete", key: p.key })));
+      else if (p.size && data.free < p.size) notes.push(el("div", `It needs ${gb(p.size)} free; the models folder has ${gb(data.free)}.`, "warn"));
     }
-    r.append(name, info, fit, state, acts);
-    return r;
+    card.append(...notes);
+    if (acts.childElementCount) card.append(acts);
+    return card;
   }
 
   function folder(title, path, free, isDefault, key, note) {
@@ -104,10 +202,20 @@ export function modelsView(host) {
     line.append(el("code", path), button("Change…", async () => {
       const r = await post("/pick-folder", { start: path });
       return r.path ? post("/paths", { key, dir: r.path }) : null;
-    }));
-    if (!isDefault) line.append(button("Default", () => post("/paths", { key, dir: "" })));
+    }, false, `change-${key}`));
+    if (!isDefault) line.append(button("Default", () => post("/paths", { key, dir: "" }), false, `default-${key}`));
     box.append(head, line, el("div", note, "hint"));
     return box;
+  }
+
+  function storage() {
+    const s = el("div", undefined, "card"), sh = el("div", undefined, "card-h");
+    sh.append(el("h2", "Storage"));
+    s.append(sh, folder("Model packages", data.models_dir, data.free, data.models_default, "models_dir",
+      "Packages already in the old folder stay there when this changes; move them over to keep them."),
+    folder("KV disk cache", data.kv_dir, data.kv_free, data.kv_default, "kv_dir",
+      "Snapshots of conversations, so a returning prompt skips its prefill; safe to delete. Takes effect when the engine next starts."));
+    return s;
   }
 
   function draw() {
@@ -115,38 +223,25 @@ export function modelsView(host) {
       host.replaceChildren(el("div", "Reading the model catalog…", "card"));
       return;
     }
-    const cards = [];
-    const top = el("div", undefined, "card"), h = el("div", undefined, "card-h");
-    const rec = data.packages.find((p) => p.recommended);
-    h.append(el("h2", "Models"), el("span", `this PC: ${gib(data.ram)} RAM · ${gib(data.vram)} VRAM`, "sub"));
-    top.append(h, el("div", rec ? `Recommended to start with: ${rec.name}, the largest Qwen3.8 Flash Next package that runs at full speed here.`
-      : "No package of Qwen3.8 Flash Next is in the catalog.", "mdl-lead"));
-    if (data.update) {   // a newer release: its installer replaces the program and starts it again
-      const u = el("div", `Flashbang ${data.update} is available (this is ${data.version}). Updating restarts the app; models and settings stay.`, "mdl-update");
-      u.append(button("Update", () => post("/update", {}), true));
-      top.append(u);
-    }
-    if (message) top.append(el("div", message, "mdl-err"));
-    cards.push(top);
-    const groups = new Map();
+    const visible = data.packages.filter(shown);
+    // until one is picked: the loaded package, a download, the recommended one, an installed one
+    if (!picked || !visible.some((p) => p.key === sel))
+      sel = (visible.find((p) => p.loaded) || visible.find(running) || visible.find((p) => p.recommended) || visible.find((p) => p.installed) || visible[0])?.key;
+    const key = JSON.stringify([data, sel, message, st.sys?.engine?.status, st.sys?.engine?.error]);
+    if (held || key === drawn) return;
+    drawn = key;
+    const groups = new Map(), quants = [...new Set(data.packages.map((p) => p.quant))].filter((q) => visible.some((p) => p.quant === q));
     for (const p of data.packages) {
       if (!groups.has(p.model)) groups.set(p.model, []);
       groups.get(p.model).push(p);
     }
-    for (const [id, list] of groups) {
-      const c = el("div", undefined, "card"), ch = el("div", undefined, "card-h");
-      ch.append(el("h2", list[0].model_name), el("span", ABOUT[id] || "", "sub"));
-      c.append(ch, ...list.map(row));
-      cards.push(c);
-    }
-    const s = el("div", undefined, "card"), sh = el("div", undefined, "card-h");
-    sh.append(el("h2", "Storage"));
-    s.append(sh, folder("Model packages", data.models_dir, data.free, data.models_default, "models_dir",
-      "Packages already in the old folder stay there when this changes; move them over to keep them."),
-    folder("KV disk cache", data.kv_dir, data.kv_free, data.kv_default, "kv_dir",
-      "Snapshots of conversations, so a returning prompt skips its prefill; safe to delete. Takes effect when the engine next starts."));
-    cards.push(s);
-    host.replaceChildren(...cards);
+    const list = [...groups].filter(([, packages]) => packages.some(shown));
+    const focus = host.contains(document.activeElement) ? document.activeElement.id : "";
+    const layout = el("div", undefined, "mdl-layout"), p = visible.find((x) => x.key === sel);
+    layout.append(models(list, quants));
+    if (p) layout.append(detail(p));
+    host.replaceChildren(layout, storage());
+    if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
   }
 
   return { render: refresh };

@@ -107,6 +107,42 @@
       "sha256": "3a40d8c47ef9dda617724cd3e48277c7105124e253d669cfdef8d79e0c2510c4",
       "core": 304127157576,
       "source": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL"
+    },
+    {
+      "key": "ink-q2",
+      "file": "Inkling-2-Mini-Q2.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Inkling-2-Mini-Flashbang/resolve/a72b3ec8880afa71c411416f7bea7e44c8aa240e/Inkling-2-Mini-Q2.flashbang.zip",
+      "size": 10304029051,
+      "sha256": "431303b99776f44f571ffc94691e74a88bdc79264d2cfd6d36b16f5236c06acf",
+      "core": 10258017064,
+      "source": "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q2_K_XL.gguf_file"
+    },
+    {
+      "key": "ink-q3",
+      "file": "Inkling-2-Mini-Q3.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Inkling-2-Mini-Flashbang/resolve/4ff470b227cc57d9fd6612265282082aa55dc7cb/Inkling-2-Mini-Q3.flashbang.zip",
+      "size": 14797099623,
+      "sha256": "26bc732657cc4d07359e780e355d4f3f4d5a7468bd65a7f93f5a47bb139c79d1",
+      "core": 14751079720,
+      "source": "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q3_K_XL.gguf_file"
+    },
+    {
+      "key": "ink-q4",
+      "file": "Inkling-2-Mini-Q4.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Inkling-2-Mini-Flashbang/resolve/4f4b99bf3164e195ea49d4919ee2aaee41e56eb4/Inkling-2-Mini-Q4.flashbang.zip",
+      "size": 18795151239,
+      "sha256": "0a23fd12c361f6d40033adc16d57d1bd230dab5d098b2a75696321f178807f95",
+      "core": 18749061160,
+      "source": "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf_file"
+    },
+    {
+      "key": "ink-q8",
+      "file": "Inkling-2-Mini-Q8.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Inkling-2-Mini-Flashbang/resolve/c41877619884e7aadf0bb46bee2a77497a3eb775/Inkling-2-Mini-Q8.flashbang.zip",
+      "size": 24032940932,
+      "sha256": "40b9ab321747e7a689b310de2c2343cab5791714795a98e6be0a302819e0db54",
+      "core": 23986753576,
+      "source": "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q8_K_XL.gguf_file"
     }
   ]
 }

@@ -124,6 +124,10 @@ struct Model {
     size_t sR = 0, sT = 0;            // per slot: ring elements, tail floats
     vector<int> srcs;                 // the stage's KV source layers
     vector<size_t> soff;              // and their regions' offsets in kvp (elements)
+    int msrc = -1;                    // a 1:1 source on an earlier stage whose pages this stage reads: a copy here (mkv),
+    void* mkv = nullptr;              // its step's latents carried over (Pipe::plan); [page][KP][AD] then [KP][ID]
+    float* hL = nullptr;              // pinned: those latents and index keys
+    uint8_t* hC = nullptr;            // pinned: the candidate blocks
     bool has_mtp = false;             // the last stage runs the DSpark drafter (the package's mtp part)
     vector<int> dvoc;
 
@@ -261,13 +265,17 @@ struct Model {
             }
         sT = (size_t)nt * 2 * AD * DSF_TG;
         sS = has_mtp && l1 == NL ? (size_t)SNB * RING * AD : 0;
+        msrc = -1;
+        for (int l = l0; l < l1; l++)
+            if (ratio[l] && kvsrc[l] >= 0 && kvsrc[l] < l0)
+                msrc = kvsrc[l];   // (1:1: DsfArch::cut_ok)
     }
 
     size_t page_elems() const {   // the stage's KV elements a page
         size_t n = 0;
         for (int s : srcs)
             n += (size_t)(KP / ratio[s]) * (AD + ID);
-        return n;
+        return n + (msrc >= 0 ? (size_t)KP * (AD + ID) : 0);
     }
 
     template <class F> void state_buffers(F dv) {
@@ -279,6 +287,8 @@ struct Model {
         for (int s : srcs)
             np += (size_t)npage * (KP / ratio[s]) * (AD + ID);
         kvp = dv((np * kb + 3) / 4 + 1, "KV cache: compressed latents and index keys");
+        if (msrc >= 0)
+            mkv = dv(((size_t)npage * KP * (AD + ID) * kb + 3) / 4 + 1, "KV cache: a copy of an earlier stage's latents");
         if (sS)
             sring = dv((nslot * sS * kb + 3) / 4, "DSpark: window latents");
     }
@@ -291,6 +301,7 @@ struct Model {
         ring = w0.ring;
         ctail = w0.ctail;
         kvp = w0.kvp;
+        mkv = w0.mkv;
         sring = w0.sring;
     }
 
@@ -396,7 +407,8 @@ struct Model {
     static size_t pinned_bytes(bool last) {
         const size_t T2 = TMAX + 2;
         const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 1) + LMAX + LMAX / SBS * (SBS + 1) + D + 3 * A2 * SNB + sizeof(Meta) / 4 : 0;
-        return (T2 * (DR + NB + D * 2 + NG * NGH * ED + 3 * TOPK * NL) + head) * 4 + sizeof(Meta) + (4u << 20);
+        const size_t copy = T2 * (AD + ID) + (T2 * (CTX / CBS) + 3) / 4;   // (a stage with a copy of earlier latents)
+        return (T2 * (DR + NB + D * 2 + NG * NGH * ED + 3 * TOPK * NL) + head + copy) * 4 + sizeof(Meta) + (4u << 20);
     }
 
     void init(Space* vram, Space* sspace, Space* pinned, const Model* share) {
@@ -533,6 +545,10 @@ struct Model {
 
         hR = hp(T2 * DR, "staging: hR");
         hP = hp(T2 * NB, "staging: hP");
+        if (msrc >= 0) {
+            hL = hp(T2 * (AD + ID), "staging: copied latents");
+            hC = (uint8_t*)hp((T2 * (CTX / CBS) + 3) / 4, "staging: candidate blocks");
+        }
         for (int i = 0; i < NG; i++)
             if (elayer[i] >= l0 && elayer[i] < l1)
                 he[i] = hp(T2 * NGH * ED, "staging: Engram rows");
@@ -615,13 +631,16 @@ struct Model {
         cu_gemm(wt.type, wt.p, wt.ld, act, Y, M, wt.N, wt.K, gemv ? CU_GEMV : CU_MMA);
     }
 
-    // the KV pages of source layer s (this stage's)
+    // the KV pages of source layer s (this stage's, or its copy of an earlier stage's)
     void* pages(int s) const {
         for (size_t i = 0; i < srcs.size(); i++)
             if (srcs[i] == s)
                 return (uint8_t*)kvp + soff[i] * kv_bytes(kvt);
-        return nullptr;
+        return s == msrc ? mkv : nullptr;
     }
+
+    // the copy's latents of the step's rows (lat, ikb: from the stage that computed them)
+    void copy_put(int T, cudaStream_t st) { dsf_latent_put(lat, ikb, mkv, kvt, 1, T, md, st); }
 
     float* tail(int s) const {   // ratio 2 source s's compressor tails
         size_t i = 0;
@@ -1245,13 +1264,19 @@ struct Model {
 
     template <class Stages> static size_t snap_page(Stages& st0, int page, uint8_t* h, vector<kvs::Piece>* ps) {
         const size_t kb = kv_bytes(st0[0]->kvt);
-        size_t o = 0;
+        size_t o = 0, at[NL] = {};
         for (auto* m : st0)
             for (size_t i = 0; i < m->srcs.size(); i++) {
                 const size_t n = (size_t)(KP / m->ratio[m->srcs[i]]) * (AD + ID) * kb;
                 if (ps)
                     ps->push_back({ m->g->device, (uint8_t*)m->kvp + (m->soff[i] * kb + page * n), n, h + o });
+                at[m->srcs[i]] = o;
                 o += n;
+            }
+        for (auto* m : st0)   // a copy of a source's pages: the same bytes (restored into both)
+            if (m->msrc >= 0 && ps) {
+                const size_t n = (size_t)KP * (AD + ID) * kb;
+                ps->push_back({ m->g->device, (uint8_t*)m->mkv + page * n, n, h + at[m->msrc] });
             }
         return o;
     }
@@ -1504,10 +1529,43 @@ struct Pipe {
         };
 
         vector<vector<Job*>> pre(stages.size());
+        vector<Job*> metaj(stages.size());
         for (size_t k = 0; k < stages.size(); k++) {
             Model* m = stages[k];
-            pre[k].push_back(copy(*m, C_META, -1, 1, m->md, m->hm, meta_bytes(*m->hm)));
+            pre[k].push_back(metaj[k] = copy(*m, C_META, -1, 1, m->md, m->hm, meta_bytes(*m->hm)));
         }
+
+        // source layer l's latents of the step's rows (and, after its mixer, the candidate blocks) from stage m to the
+        // later stages that keep a copy of its pages, before their first job
+        auto copies = [&](Model* m, int l, Job* after, bool cand) {
+            for (size_t k = 0; k < stages.size(); k++) {
+                Model* c = stages[k];
+                if (c->msrc != l)
+                    continue;
+                const size_t T2 = TMAX + 2;
+                Job* ld = copy(*m, C_RESIDUAL, l, 2, c->hL, m->lat, (size_t)T * AD * 4);
+                Job* kd = copy(*m, C_RESIDUAL, l, 2, c->hL + T2 * AD, m->ikb, (size_t)T * ID * 4);
+                Job* lu = copy(*c, C_RESIDUAL, l, 1, c->lat, c->hL, (size_t)T * AD * 4);
+                Job* ku = copy(*c, C_RESIDUAL, l, 1, c->ikb, c->hL + T2 * AD, (size_t)T * ID * 4);
+                edge(after, ld);
+                edge(after, kd);
+                edge(ld, lu);
+                edge(kd, ku);
+                Job* put = gpu(*c, K_QSA, l, [c, l, T](cudaStream_t q) { c->run(l * 8 + 6, T, q, [=](cudaStream_t sq) { c->copy_put(T, sq); }); });
+                edge(lu, put);
+                edge(ku, put);
+                edge(metaj[k], put);
+                pre[k].push_back(put);
+                if (cand && l == m->cand) {
+                    const size_t cb = (size_t)T * (CTX / CBS);
+                    Job* cd = copy(*m, C_RESIDUAL, l, 2, c->hC, m->cmask, cb);
+                    edge(after, cd);
+                    Job* cu = copy(*c, C_RESIDUAL, l, 1, c->cmask, c->hC, cb);
+                    edge(cd, cu);
+                    pre[k].push_back(cu);
+                }
+            }
+        };
 
         auto enter = [&](Model* m, Job* j) {
             const size_t k = std::find(stages.begin(), stages.end(), m) - stages.begin();
@@ -1611,6 +1669,7 @@ struct Pipe {
                 enter(m, lj);
                 edge(prev, lj);
                 chained(lj, l);
+                copies(m, l, lj, false);
                 prev = lj;
                 continue;
             }
@@ -1619,6 +1678,7 @@ struct Pipe {
             enter(m, mix);
             edge(prev, mix);
             chained(mix, l);
+            copies(m, l, mix, true);
             Job* rt = gpu(*m, K_ROUTE, l, [m, l, T](cudaStream_t q) { m->run(l * 8 + 1, T, q, [=](cudaStream_t sq) { m->route(l, T, sq); }); });
             edge(mix, rt);
             if (last_routing && last_routing->lane == rt->lane)

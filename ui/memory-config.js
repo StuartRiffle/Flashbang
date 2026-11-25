@@ -1,5 +1,5 @@
 import { st, fmtBytes } from "./state.js";
-import { MiB, GiB, list, perGPU, gpuOf, graphMargin, graphUse, gpuLimits, cacheBytes, hostLimit, arenaSettings, optimizeMemory } from "./memory-plan.js";
+import { MiB, GiB, list, perGPU, gpuOf, graphMargin, graphUse, gpuLimits, cacheBytes, hostLimit, arenaSettings } from "./memory-plan.js";
 
 const el = (tag, text, cls) => {
   const e = document.createElement(tag);
@@ -78,7 +78,7 @@ export function memoryConfig(host) {
     if (budgetDirty && limits.some((lim, d) => perGPU(next.vram_limit_mib, gpuOf(h, d)) < lim.fixed + 256))
       errors.push("The budget must cover fixed buffers and the selected context.");
     const header = el("div", undefined, "card-h"); header.append(el("h2", "Memory configuration"));
-    const body = [header, el("p", "Set budgets, optimize the layout, then apply together.", "sub")];
+    const body = [header, el("p", "Set the budgets and caches, then apply them together.", "sub")];
     limits.forEach((lim, d) => body.push(row(`GPU ${d} · ${lim.name}`,
       slider(`GPU ${d} VRAM budget`, budgets[d], lim.min, lim.max, 1, (n) => `${n} GiB`, (n) => {
         budgets[d] = n; budgetDirty = true; message = ""; render();
@@ -112,14 +112,7 @@ export function memoryConfig(host) {
       if (!full) body.push(row("Expert cache", coarse("Expert DRAM cache size", +v.expert_dram_mib, expertSizes,
         Math.max(0, (hostMax - used) / MiB + +v.expert_dram_mib), (n) => change("expert_dram_mib", n)), "Zero reads uncached experts from disk."));
     }
-    const actions = el("div", undefined, "memory-actions"), optimize = el("button", "Optimize"), apply = el("button", "Apply changes"), reset = el("button", "Reset edits");
-    optimize.onclick = () => {
-      try {
-        Object.assign(draft, optimizeMemory(values(), h, budgets)); budgetDirty = true;
-        message = "Suggested settings are ready to review below.";
-      } catch (e) { message = e.message; }
-      render();
-    };
+    const actions = el("div", undefined, "memory-actions"), apply = el("button", "Apply changes"), reset = el("button", "Reset edits");
     apply.disabled = !changed || errors.length > 0 || !!pending;
     apply.onclick = async () => {
       if (cacheBytes(values(), h) > hostLimit(current(), h, st.sys)) { message = "Available RAM changed; reduce the cache sizes."; render(); return; }
@@ -135,8 +128,7 @@ export function memoryConfig(host) {
     };
     reset.disabled = !changed || !!pending;
     reset.onclick = () => { draft = {}; budgets = null; budgetDirty = false; message = ""; render(); };
-    optimize.disabled = !!pending || limits.some((l) => l.min > l.max);
-    actions.append(optimize, apply, reset); body.push(actions);
+    actions.append(apply, reset); body.push(actions);
     if (errors.length) body.push(el("p", errors.join(" "), "warn"));
     if (message) { const msg = el("p", message, "sub"); msg.setAttribute("role", "status"); body.push(msg); }
     const summary = el("div", undefined, "memory-summary");

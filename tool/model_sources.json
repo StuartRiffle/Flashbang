@@ -611,6 +611,222 @@
         "sha256": "f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040",
         "size": 1084
       }
+    },
+    "ink-q2": {
+      "model": "ink",
+      "quant": "Q2",
+      "name": "Inkling-2-Mini-Q2",
+      "text": [
+        {
+          "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/Inkling-2-Mini-UD-Q2_K_XL.gguf_file",
+          "name": "Inkling-2-Mini-UD-Q2_K_XL.gguf",
+          "sha256": "b42841608ea380ddde5a3f1125081357128a3c71b80d006246de4e31292fc6c1",
+          "size": 9138716608
+        }
+      ],
+      "vision": [
+        {
+          "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/mmproj-F16.gguf",
+          "name": "mmproj-F16.gguf",
+          "sha256": "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f",
+          "size": 639348160
+        }
+      ],
+      "mtp": {
+        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file",
+        "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "sha256": "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0",
+        "size": 503889952,
+        "prefix": "mtp."
+      },
+      "assets": [
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/tokenizer.json",
+          "name": "tokenizer.json",
+          "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+          "size": 26178678
+        },
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/chat_template.jinja",
+          "name": "chat_template.jinja",
+          "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+          "size": 6868
+        },
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/generation_config.json",
+          "name": "generation_config.json",
+          "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+          "size": 98
+        }
+      ],
+      "license": {
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "name": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size": 11358
+      }
+    },
+    "ink-q3": {
+      "model": "ink",
+      "quant": "Q3",
+      "name": "Inkling-2-Mini-Q3",
+      "text": [
+        {
+          "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/Inkling-2-Mini-UD-Q3_K_XL.gguf_file",
+          "name": "Inkling-2-Mini-UD-Q3_K_XL.gguf",
+          "sha256": "e2d03e8c92ac21cff0e3309b95f40dfd27d1825184f0d2bc09db249797273639",
+          "size": 13631779296
+        }
+      ],
+      "vision": [
+        {
+          "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/mmproj-F16.gguf",
+          "name": "mmproj-F16.gguf",
+          "sha256": "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f",
+          "size": 639348160
+        }
+      ],
+      "mtp": {
+        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file",
+        "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "sha256": "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0",
+        "size": 503889952,
+        "prefix": "mtp."
+      },
+      "assets": [
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/tokenizer.json",
+          "name": "tokenizer.json",
+          "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+          "size": 26178678
+        },
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/chat_template.jinja",
+          "name": "chat_template.jinja",
+          "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+          "size": 6868
+        },
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/generation_config.json",
+          "name": "generation_config.json",
+          "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+          "size": 98
+        }
+      ],
+      "license": {
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "name": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size": 11358
+      }
+    },
+    "ink-q4": {
+      "model": "ink",
+      "quant": "Q4",
+      "name": "Inkling-2-Mini-Q4",
+      "text": [
+        {
+          "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file",
+          "name": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+          "sha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3",
+          "size": 17629760736
+        }
+      ],
+      "vision": [
+        {
+          "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/mmproj-F16.gguf",
+          "name": "mmproj-F16.gguf",
+          "sha256": "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f",
+          "size": 639348160
+        }
+      ],
+      "mtp": {
+        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file",
+        "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "sha256": "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0",
+        "size": 503889952,
+        "prefix": "mtp."
+      },
+      "assets": [
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/tokenizer.json",
+          "name": "tokenizer.json",
+          "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+          "size": 26178678
+        },
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/chat_template.jinja",
+          "name": "chat_template.jinja",
+          "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+          "size": 6868
+        },
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/generation_config.json",
+          "name": "generation_config.json",
+          "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+          "size": 98
+        }
+      ],
+      "license": {
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "name": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size": 11358
+      }
+    },
+    "ink-q8": {
+      "model": "ink",
+      "quant": "Q8",
+      "name": "Inkling-2-Mini-Q8",
+      "text": [
+        {
+          "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file",
+          "name": "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+          "sha256": "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68",
+          "size": 22867452896
+        }
+      ],
+      "vision": [
+        {
+          "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/mmproj-F16.gguf",
+          "name": "mmproj-F16.gguf",
+          "sha256": "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f",
+          "size": 639348160
+        }
+      ],
+      "mtp": {
+        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file",
+        "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "sha256": "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0",
+        "size": 503889952,
+        "prefix": "mtp."
+      },
+      "assets": [
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/tokenizer.json",
+          "name": "tokenizer.json",
+          "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+          "size": 26178678
+        },
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/chat_template.jinja",
+          "name": "chat_template.jinja",
+          "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+          "size": 6868
+        },
+        {
+          "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/generation_config.json",
+          "name": "generation_config.json",
+          "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+          "size": 98
+        }
+      ],
+      "license": {
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "name": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size": 11358
+      }
     }
   },
   "qfn_mtp": {

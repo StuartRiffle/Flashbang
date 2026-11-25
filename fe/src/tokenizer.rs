@@ -14,8 +14,9 @@ pub struct Tokens {
     pub vocab: usize,
     // tokens that end inside a character (alone they decode to U+FFFD), ascending: a reasoning budget waits past them
     pub partial: Vec<u32>,
-    // DeepSeek's DSML tool calls (its template writes them) rather than Qwen's <tool_call> blocks
-    pub dsml: bool,
+    // its chat format (Qwen's <think> and <tool_call> blocks, DeepSeek's DSML tool calls, Inkling's message blocks) and
+    // image plan
+    pub kind: crate::vision::Kind,
 }
 
 impl Tokens {
@@ -76,8 +77,14 @@ impl Tokens {
             },
         );
         env.add_filter("tojson", to_json);
-        let dsml = template.contains("｜DSML｜");
-        env.add_template_owned("chat", template)?;
+        let kind = if template.contains("｜DSML｜") {
+            crate::vision::Kind::DeepSeek
+        } else if template.contains("<|content_image|>") {
+            crate::vision::Kind::Inkling
+        } else {
+            crate::vision::Kind::Qwen
+        };
+        env.add_template_owned("chat", strip_generation(&template))?;
         let vocab = tokenizer.get_vocab_size(true);
         let partial = (0..vocab as u32)
             .filter(|&id| tokenizer.decode(&[id], false).is_ok_and(|t| t.ends_with('\u{fffd}')))
@@ -88,7 +95,7 @@ impl Tokens {
             eos,
             vocab,
             partial,
-            dsml,
+            kind,
         })
     }
 
@@ -215,4 +222,22 @@ fn python_json(
         }
         None => format!("{open}{}{close}", pieces.join(item)),
     }
+}
+
+// a template without Hugging Face's {% generation %} / {% endgeneration %} tags (they mark the assistant's text for
+// training masks and render nothing; minijinja does not know them)
+fn strip_generation(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(a) = rest.find("{%") {
+        let Some(b) = rest[a..].find("%}") else { break };
+        let tag = rest[a + 2..a + b].trim_matches(|c: char| c == '-' || c.is_whitespace());
+        out.push_str(&rest[..a]);
+        if tag != "generation" && tag != "endgeneration" {
+            out.push_str(&rest[a..a + b + 2]);
+        }
+        rest = &rest[a + b + 2..];
+    }
+    out.push_str(rest);
+    out
 }

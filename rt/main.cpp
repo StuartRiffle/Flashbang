@@ -26,6 +26,7 @@
 #endif
 #include "dense.h"
 #include "dsf.h"
+#include "ink.h"
 #include "dsf_vision.h"
 #include "config.h"
 #include "net.h"
@@ -47,15 +48,15 @@ Glue g_glue = glue_base();
 
 // What the conductor's expert-model code paths need of a model: its stages' types and shape, the bytes the UI's KV
 // viewers and the automatic slot count go by, and where a layer split may fall. QFN's (the dense models go through its
-// paths with their own dn:: stages) and DSF's (rt/dsf.h).
+// paths with their own dn:: stages), DSF's (rt/dsf.h) and INK's (rt/ink.h). DONE: a step's chain index once it is done.
 struct QfnArch {
     using Model = qfn::Model;
     using Pipe = qfn::Pipe;
     using XC = ExpertCache;
     using Vision = vis::Encoder;
-    static constexpr bool qfn = true;
+    static constexpr bool qfn = true, dsf = false, ink = false;
     static constexpr const char* kind = "qfn";
-    static constexpr int NL = qfn::NL, NE = qfn::NE, TOPK = qfn::TOPK, NV = qfn::NV, D = qfn::D;
+    static constexpr int NL = qfn::NL, NE = qfn::NE, TOPK = qfn::TOPK, NV = qfn::NV, D = qfn::D, DONE = NL + 1;
     // a token's K and V; a page's indexer region; a slot's recurrent state (GDN states, conv tails in f32, the n-gram history)
     static size_t token_bytes(int kvt) { return (size_t)qfn::NATT * 2 * qfn::AKV * qfn::AD * kv_bytes(kvt); }
     static size_t page_extra() { return (size_t)qfn::NATT * IPAGE * 4; }
@@ -76,9 +77,9 @@ struct DsfArch {
     using Pipe = dsf::Pipe;
     using XC = dsf::XCache;
     using Vision = dsf::Vision;
-    static constexpr bool qfn = false;
+    static constexpr bool qfn = false, dsf = true, ink = false;
     static constexpr const char* kind = "dsf";
-    static constexpr int NL = dsf::NL, NE = dsf::NE, TOPK = dsf::TOPK, NV = dsf::NV, D = dsf::D;
+    static constexpr int NL = dsf::NL, NE = dsf::NE, TOPK = dsf::TOPK, NV = dsf::NV, D = dsf::D, DONE = NL + 1;
     // a token's latents and index keys over the KV sources (layers 2, 8, 14 at 2:1, 20 at 1:1); a slot's window rings
     // (DSpark's too) and compressor tails
     static size_t token_bytes(int kvt) { return (size_t)(3 * (dsf::AD + dsf::ID) / 2 + dsf::AD + dsf::ID) * kv_bytes(kvt); }
@@ -87,14 +88,39 @@ struct DsfArch {
         return (size_t)(dsf::NL + dsf::SNB) * dsf::RING * dsf::AD * kv_bytes(kvt) + 3 * 2 * dsf::AD * 4 * DSF_TG;
     }
     static size_t slot_auto(int sfmt, int kvt, int ndev) { return (slot_bytes(sfmt, kvt) + 12 * KP * token_bytes(kvt)) / ndev; }
-    // a stage boundary at layer b: no layer from b on reads the latents, picks or candidate blocks of a layer before it
+    // a stage boundary at layer b: no layer from b on reads the picks of a layer before it, or the latents of a 2:1
+    // source before it; a 1:1 source's latents (and its candidate blocks) are copied to the later stages that read them
+    // (dsf::Model::msrc), so the decoder (layers 20-39, source 20) may split where it picks anew (24, 28, 32, 36)
     static bool cut_ok(const Model& m, int b) {
         for (int l = b; l < dsf::NL; l++)
-            if (m.ratio[l] && (m.kvsrc[l] < b || m.topsrc[l] < b || (m.cand >= 0 && m.cand < b && l > m.cand)))
-                return false;
+            if (m.ratio[l]) {
+                const int s = m.kvsrc[l];
+                if (m.topsrc[l] < b || (s < b && m.ratio[s] != 1) || (m.cand >= 0 && m.cand < b && l > m.cand && m.cand != s))
+                    return false;
+            }
         return true;
     }
     static const char* gemv_weight() { return "attn_q_b"; }
+};
+
+struct InkArch {
+    using Model = ink::Model;
+    using Pipe = ink::Pipe;
+    using XC = ink::XCache;
+    using Vision = ink::Vision;
+    static constexpr bool qfn = false, dsf = false, ink = true;
+    static constexpr const char* kind = "ink";
+    static constexpr int NL = ink::NL, NE = ink::NE, TOPK = ink::TOPK, NV = ink::NV, D = ink::D, DONE = ink::DONE;
+    // a token's K and V rows of the 8 global visits; a slot's window rings (40 visits) and convolution rings
+    static size_t token_bytes(int kvt) { return (size_t)(ink::NVIS - ink::Model::windows_before(ink::NVIS)) * 2 * ink::KVD * kv_bytes(kvt); }
+    static size_t page_extra() { return 0; }
+    static size_t slot_bytes(int, int kvt) {
+        return (size_t)ink::NVIS * ink::NRB * 4 + (size_t)ink::Model::windows_before(ink::NVIS) * ink::NWB * kv_bytes(kvt);
+    }
+    static size_t slot_auto(int sfmt, int kvt, int ndev) { return (slot_bytes(sfmt, kvt) + 12 * KP * token_bytes(kvt)) / ndev; }
+    // a stage boundary outside the loop: its passes share their layers' weights
+    static bool cut_ok(const Model&, int b) { return b <= ink::CS || b >= ink::CE; }
+    static const char* gemv_weight() { return "attn_q"; }
 };
 
 // this process's CPU time, user + kernel, all threads
@@ -525,6 +551,9 @@ static const ModelInfo* identify(const fbr::Model& m) {
 
     if (m.find("blk.0.attn_q_a.weight"))
         return find_model(Arch::DSF, width, (int)m.hpi("deepseek41.block_count"));
+
+    if (m.hp.count("inkling2_loop.block_count"))
+        return find_model(Arch::INK, width, (int)m.hpi("inkling2_loop.block_count"));
 
     if (m.find("blk.0.ffn_gate_exps.weight"))
         return find_model(Arch::QFN, width, (int)m.hpi("qwen4exp.block_count"));
@@ -960,13 +989,15 @@ int main(int argc, char** argv) {
     }
 
     if (info->arch == Arch::DSF) {
-        if (ndev > 4) {   // its stages may only start at layers 8, 14 and 20 (DsfArch::cut_ok)
-            printf("gpus: DSF runs on 4 of %d GPUs (a KV source and the layers reading it share a GPU)\n", ndev);
-            ndev = 4;
+        if (ndev > 8) {   // its stages may only start at layers 8, 14, 20, 24, 28, 32 and 36 (DsfArch::cut_ok)
+            printf("gpus: DSF runs on 8 of %d GPUs (a stage starts where its layers read no earlier picks)\n", ndev);
+            ndev = 8;
         }
         if (cfg.i("waves") <= 0)   // about four steps hide the CPU experts' legs; more cost experts (each wave's workspaces)
             waves = std::max(ndev, std::min(2 * ndev, 4));
     }
+    if (info->arch == Arch::INK && cfg.i("waves") <= 0)
+        waves = ndev;   // one per GPU: every expert resident, no CPU legs to hide
 
     if (cfg.model != info->id)
         printf("settings: %s is not named as %s's packages (%s-<quant>.flashbang.zip), so its section of the file does not apply%s\n",
@@ -989,7 +1020,7 @@ int main(int argc, char** argv) {
     // the MTP draft layer: its tensors join the model's (on the last GPU, beside the head)
     bool has_mtp = false;
     vector<int> dvoc;   // its draft head's token subset
-    if (!A::qfn && cfg.b("mtp")) {   // DeepSeek's DSpark drafter: its dense weights on the last GPU
+    if ((A::dsf || A::ink) && cfg.b("mtp")) {   // DSpark drafters (DeepSeek's, Inkling's): their dense weights on the last GPU
         const string mp = fbr::model_part(manifest, "mtp");
         has_mtp = tc.model.load(mp, false, direct) && tc.model.hp.count("dflash.target_layers");
         printf("DSpark: %s\n", has_mtp ? mp.c_str() : ("no manifest at " + mp + ", drafts off").c_str());
@@ -1108,7 +1139,7 @@ int main(int argc, char** argv) {
     xc.upload = cfg.s("expert_policy") == "upload" || cfg.s("expert_policy") == "hybrid";
     xc.hybrid = cfg.s("expert_policy") == "hybrid";
     if (!A::qfn && xc.upload) {
-        printf("expert_policy %s: DSF runs the cpu policy\n", cfg.s("expert_policy").c_str());
+        printf("expert_policy %s: %s runs the cpu policy\n", cfg.s("expert_policy").c_str(), A::kind);
         xc.upload = xc.hybrid = false;
     }
     xc.keep_host = xc.upload && cfg.b("expert_host_copies");
@@ -1119,7 +1150,7 @@ int main(int argc, char** argv) {
     // one preloaded in DRAM for the CPU to compute the rest; its residency stays as filled (no spares, no promotions)
     dsf::DCache dxc;
     dxc.full = dxc.upload = true;
-    const bool spark = has_mtp && !A::qfn;
+    const bool spark = has_mtp && A::dsf;
     size_t spark_gpu = 0;   // its VRAM
     auto spark_bytes = [&] {
         size_t n = 0;
@@ -1313,7 +1344,8 @@ int main(int argc, char** argv) {
                        all / 1073741824.0, avail / 1073741824.0, ram_reserve(total) / 1073741824.0);
             }
         }
-        {   // the n-gram rows: the whole table when the cache holds it and it is preloaded, else an LRU of rows
+        if (tc.model.find("per_layer_token_embd.weight")) {   // the n-gram rows: the whole table when the cache holds it and
+            // it is preloaded, else an LRU of rows
             const fbr::Tensor& tab = tc.model.get("per_layer_token_embd.weight");
             const size_t ncap = (size_t)std::max(0, cfg.i("ngram_dram_mib")) << 20;
             if (cfg.s("preload") != "off" && ncap >= tab.size)
@@ -1338,8 +1370,8 @@ int main(int argc, char** argv) {
         }
 
         const bool more_slots = slots <= 0;
-        if (slots <= 0)
-            slots = auto_slots();
+        if (slots <= 0)   // INK: from 2, as many as fit beside every expert (grow_slots)
+            slots = A::ink ? 2 : auto_slots();
         set_n2();
         for (auto& [name, t] : tc.model.t)
             if (TensorCache::dense(name))
@@ -1406,7 +1438,7 @@ int main(int argc, char** argv) {
                     if (cuts[i] > bnd[d - 1] && (best < 0 || std::abs(cuts[i] - bnd[d]) < std::abs(best - bnd[d])))
                         best = cuts[i];
                 if (best != bnd[d])
-                    printf("split: GPU%zu from layer %d, not %d (a KV source and the layers reading it share a GPU)\n", d, best, bnd[d]);
+                    printf("split: GPU%zu from layer %d, not %d (a stage starts where its layers read no earlier picks)\n", d, best, bnd[d]);
                 bnd[d] = best;
             }
         }
@@ -1438,16 +1470,32 @@ int main(int argc, char** argv) {
             int add = 64 - slots;
             for (int d = 0; d < ndev; d++)
                 add = std::min(add, c0[d] > need(d) ? (int)((c0[d] - need(d)) / std::max<size_t>(c0[d] - c1[d], 1)) : 0);
-            slots += add;
+            // then fewer while they do not fit: past the context's minimum the KV pages grow too (12 a slot)
+            const int s0 = slots;
+            for (; add > 0; add--) {
+                slots = s0 + add;
+                const vector<size_t> c = caps();
+                bool fit = true;
+                for (int d = 0; d < ndev; d++)
+                    fit &= c[d] >= need(d);
+                if (fit)
+                    break;
+            }
+            slots = s0 + add;
             set_n2();
         };
 
         if (more_slots)
             grow_slots();
 
-        // the residency: the hottest experts that fit
+        // the residency: the hottest experts that fit (INK: every expert, or nothing runs)
         cap = caps();
         xc.fill(gpu_of(), cap, true);
+        if (A::ink && xc.resident() < A::NL * A::NE) {
+            fprintf(stderr, "%s needs every expert on the GPUs: %d of %d fit; more GPUs, fewer slots or a smaller context (or quant)\n",
+                    info->name, xc.resident(), A::NL * A::NE);
+            return 1;
+        }
         spark_fill();
         for (int l = 0; l < A::NL; l++)
             xc.L[l].gpu = stage_of(l);
@@ -2006,7 +2054,7 @@ int main(int argc, char** argv) {
                 m.n2 = n2;
                 m.has_mtp = has_mtp;
                 m.dvoc = dvoc;
-                if constexpr (!A::qfn)
+                if constexpr (A::dsf)
                     m.dxc = &dxc;
                 m.init(vram[d], ss[d], pinned, w ? pipes[0].stages[d] : nullptr);
                 if constexpr (A::qfn)
@@ -2102,7 +2150,7 @@ int main(int argc, char** argv) {
     };
 
     auto kv_fp = [&] {   // what a snapshot must match: the model, the state and KV formats, the MTP layer, the layout
-        const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : "dsf+tails4") + "|" + cfg.s("kv_format") + "|" + cfg.s("state_format") +
+        const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : A::dsf ? "dsf+tails4" : "ink+rings16") + "|" + cfg.s("kv_format") + "|" + cfg.s("state_format") +
                          "|" + (has_mtp ? "mtp-prefill" : "") + "|yarn:" + to_string(yarn_factor) + ":" + to_string(yarn_original) +
                          "|pages";
         uint64_t h = 1469598103934665603ull;
@@ -2246,7 +2294,7 @@ int main(int argc, char** argv) {
         double a() const { return n < 1 ? 1 : std::max(0.0, (y - b() * x) / n); }
     } vcost;
 
-    // whether DSpark's draft pass pays (DSF): per decoding sequence, g the chance-weighted drafts a step verifies (what
+    // whether DSpark's draft pass pays (DSF, INK): per decoding sequence, g the chance-weighted drafts a step verifies (what
     // it expects to keep) and k their number, averaged; d the pass's time. A wave of n runs it while (n + n g) /
     // (a + b n (1 + k) + d) > n / (a + b n); when it does not, one pass in 64 refreshes g and k
     struct SparkGate {
@@ -2254,7 +2302,7 @@ int main(int argc, char** argv) {
         uint64_t off = 0;
     } sgate;
     auto spark_pays = [&](int n) {
-        if (A::qfn || !n)
+        if (!(A::dsf || A::ink) || !n)
             return true;
         const double a = vcost.a(), b = vcost.b();
         if (n * (1 + sgate.g) / (a + b * n * (1 + sgate.k) + sgate.d) > n / (a + b * n)) {
@@ -2285,7 +2333,7 @@ int main(int argc, char** argv) {
         // DSpark's drafts (each with its chance to stand): the wave's, in order of that chance, each while it raises the
         // expected tokens a second of a step that costs a + b rows (vcost)
         std::unordered_map<const qfn::Seq*, int> verify;
-        if (sample && !A::qfn) {
+        if (sample && (A::dsf || A::ink)) {
             vector<pair<float, const qfn::Seq*>> cand;
             double tok = 0;
             for (const qfn::Seq* q : act)
@@ -2499,7 +2547,7 @@ int main(int argc, char** argv) {
         }
 
         if (fl[w].sig)
-            fl[w].sig->signal(A::NL + 1);
+            fl[w].sig->signal(A::DONE);
         fl[w].sig.reset();
         return w;
     };
@@ -3765,5 +3813,5 @@ int main(int argc, char** argv) {
     }
     };
 
-    return info->arch == Arch::DSF ? run(DsfArch{}) : run(QfnArch{});
+    return info->arch == Arch::DSF ? run(DsfArch{}) : info->arch == Arch::INK ? run(InkArch{}) : run(QfnArch{});
 }

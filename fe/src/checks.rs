@@ -13,7 +13,7 @@ fn stop_and_tools_across_every_boundary() {
     let tools = json!([{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"},"lines":{"type":"integer"}},"required":["path"]}}}]);
     let call = "<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=lines>\n12\n</parameter>\n</function>\n</tool_call>";
     for split in 0..=call.len() {
-        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
+        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::Qwen);
         let (a, _) = parser.push(&call[..split], false).unwrap();
         let (b, _) = parser.push(&call[split..], true).unwrap();
         assert!((a + &b).trim().is_empty());
@@ -27,12 +27,12 @@ fn stop_and_tools_across_every_boundary() {
         );
     }
     // a missing required argument goes to the client, which can tell the model to retry
-    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::Qwen);
     parser.push("<tool_call>\n<function=read_file>\n<parameter=lines>\n12\n</parameter>\n</function>\n</tool_call>", true).unwrap();
     assert_eq!(parser.calls[0]["function"]["arguments"], json!(r#"{"lines":12}"#));
     // an unknown tool fails once complete (its whole text then goes to the log), naming it
     let call = "<tool_call>\n<function=screenshot>\n<parameter=tab>\nesc\n</parameter>\n</function>\n</tool_call>";
-    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::Qwen);
     for c in call.chars().take(call.len() - 1) {
         parser.push(&c.to_string(), false).unwrap();
     }
@@ -44,7 +44,7 @@ fn stop_and_tools_across_every_boundary() {
             json!({"name":"read_file","arguments":{"path":content}})
         );
         for split in call.char_indices().map(|(i, _)| i) {
-            let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
+            let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::Qwen);
             parser.push(&call[..split], false).unwrap();
             parser.push(&call[split..], true).unwrap();
             assert_eq!(
@@ -64,7 +64,7 @@ fn dsml_tool_calls_across_every_boundary() {
                        {"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}}]);
     let text = "Let me look.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read_file\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">src/a b.py</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"lines\" string=\"false\">12</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">echo \"x\" </｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
     for split in text.char_indices().map(|(i, _)| i) {
-        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), true);
+        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::DeepSeek);
         let (a, _) = parser.push(&text[..split], false).unwrap();
         let (b, _) = parser.push(&text[split..], true).unwrap();
         assert_eq!(a + &b, "Let me look.");
@@ -75,9 +75,9 @@ fn dsml_tool_calls_across_every_boundary() {
         assert_eq!(parser.calls[1]["function"]["name"], "bash");
     }
     // without tools the tags are text; a block that never ends is an error
-    let mut parser = text::ToolText::new(Vec::new(), true);
+    let mut parser = text::ToolText::new(Vec::new(), vision::Kind::DeepSeek);
     assert_eq!(parser.push(text, true).unwrap().0, text);
-    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), true);
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::DeepSeek);
     assert!(parser.push("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n", true).is_err());
 }
 
@@ -89,7 +89,7 @@ fn dsml_streamed_arguments() {
     let input = format!("Writing.\n\n<｜DSML｜ calls>\n{invoke}{invoke}</｜DSML｜ calls>");
     let chars = input.chars().collect::<Vec<_>>();
     for size in [1, 2, 7, 31, chars.len()] {
-        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), true);
+        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::DeepSeek);
         let mut calls = Vec::<Value>::new();
         let mut pieces = vec![0; 2];
         for chunk in chars.chunks(size) {
@@ -121,6 +121,121 @@ fn dsml_streamed_arguments() {
     }
 }
 
+// Inkling's turn through Blocks::route and ToolText as the chat handler runs them: the reasoning, the parser, the
+// streamed tool-call deltas
+fn inkling_turn(chunks: &[&str], tools: &Value, truncated: bool) -> api::Result<(String, text::ToolText, Vec<Value>)> {
+    let mut blocks = text::Blocks::default();
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::Inkling);
+    let (mut reasoning, mut deltas) = (String::new(), Vec::new());
+    for chunk in chunks {
+        let (r, content) = blocks.route(chunk, false);
+        reasoning += &r;
+        deltas.extend(parser.push(&content, false)?.1);
+    }
+    let (r, content) = blocks.route("", true);
+    reasoning += &r;
+    deltas.extend(parser.finish(&content, truncated)?.1);
+    Ok((reasoning, parser, deltas))
+}
+
+#[test]
+fn inkling_blocks_across_every_boundary() {
+    let tools = json!([{"type":"function","function":{"name":"get_weather","parameters":{"properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}]);
+    let turn = "<|message_model|><|content_thinking|>Paris, two days.\n<|end_message|><|message_model|><|content_text|>Checking <b>now</b>.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"days\":2}}<|end_message|>";
+    for split in turn.char_indices().map(|(i, _)| i) {
+        let (reasoning, parser, _) = inkling_turn(&[&turn[..split], &turn[split..]], &tools, false).unwrap();
+        assert_eq!(reasoning, "Paris, two days.\n");
+        assert_eq!(parser.content, "Checking <b>now</b>.");
+        assert_eq!(parser.calls.len(), 1);
+        assert_eq!(parser.calls[0]["function"]["name"], "get_weather");
+        assert_eq!(parser.calls[0]["function"]["arguments"], r#"{"city":"Paris","days":2}"#);
+    }
+    // an answer alone, with or without tools; other special tokens between blocks are dropped; text without a header
+    // is content
+    for tools in [json!([]), tools.clone()] {
+        let pieces = ["<|message_model|>", "<|content_text|>", "Paris", ".", "<|end_message|>", "<|endoftext|>"];
+        let (reasoning, parser, _) = inkling_turn(&pieces, &tools, false).unwrap();
+        assert_eq!((reasoning.as_str(), parser.content.as_str()), ("", "Paris."));
+    }
+    let (_, parser, _) = inkling_turn(&["Hello", " there."], &tools, false).unwrap();
+    assert_eq!(parser.content, "Hello there.");
+    // cut by the output limit: in its thinking, in a call (finish_reason length) or not (an error)
+    let (reasoning, parser, _) = inkling_turn(&["<|message_model|><|content_thinking|>Hmm, <|end"], &tools, true).unwrap();
+    assert_eq!((reasoning.as_str(), parser.content.as_str()), ("Hmm, <|end", ""));
+    let cut = "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Par";
+    let (_, parser, _) = inkling_turn(&[cut], &tools, true).unwrap();
+    assert_eq!(parser.calls[0]["function"]["arguments"], r#"{"city":"Par"#);
+    assert!(inkling_turn(&[cut], &tools, false).is_err());
+    // an unknown tool fails, also without tools: its tags are special tokens
+    let call = "<|message_model|>get_time<|content_invoke_tool_json|>{\"name\":\"get_time\",\"args\":{}}<|end_message|>";
+    assert_eq!(inkling_turn(&[call], &tools, false).err().unwrap().message, "Model emitted an unknown tool: get_time");
+    assert!(inkling_turn(&[call], &json!([]), false).is_err());
+}
+
+#[test]
+fn inkling_streamed_arguments() {
+    let tools = json!([{"type":"function","function":{"name":"write","parameters":{"properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"integer"}}}}}]);
+    let args = json!({"content":"<html>\n日本語 🛠️ \"q\" \\p <|end_mes </html>\n","mode":420,"path":"a.html"});
+    let call = format!("<|message_model|>write<|content_invoke_tool_json|>{}<|end_message|>", json!({"name":"write","args":args}));
+    let input = format!("<|message_model|><|content_thinking|>Two files.<|end_message|><|message_model|><|content_text|>Writing.<|end_message|>{call}{call}");
+    let chars = input.chars().collect::<Vec<_>>();
+    for size in [1, 2, 7, 31, chars.len()] {
+        let chunks = chars.chunks(size).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>();
+        let (reasoning, parser, deltas) = inkling_turn(&chunks.iter().map(String::as_str).collect::<Vec<_>>(), &tools, false).unwrap();
+        let mut calls = Vec::<Value>::new();
+        let mut pieces = vec![0; 2];
+        for mut delta in deltas {
+            let index = delta["index"].as_u64().unwrap() as usize;
+            pieces[index] += 1;
+            if index == calls.len() {
+                delta.as_object_mut().unwrap().remove("index");
+                calls.push(delta);
+            } else {
+                assert!(delta.get("id").is_none());
+                let combined = calls[index]["function"]["arguments"].as_str().unwrap().to_owned()
+                    + delta["function"]["arguments"].as_str().unwrap();
+                calls[index]["function"]["arguments"] = json!(combined);
+            }
+        }
+        assert_eq!(calls, parser.calls);
+        assert_eq!((reasoning.as_str(), parser.content.as_str()), ("Two files.", "Writing."));
+        for call in &calls {
+            assert_eq!(serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(), args);
+        }
+        if size == 1 {
+            assert!(pieces.iter().all(|n| *n > 10), "{pieces:?}");
+        }
+    }
+}
+
+// Inkling's template writes an assistant turn as the parser reads it back, and the effort as asked (none: 0)
+#[test]
+fn inkling_template_round_trip() {
+    let packages = std::fs::read_dir(crate::paths::default_models())
+        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect::<Vec<_>>())
+        .unwrap_or_default();
+    for path in packages.into_iter().filter(|p| p.to_string_lossy().ends_with(".flashbang.zip")) {
+        let tokens = tokenizer::Tokens::load(&path).unwrap();
+        if tokens.kind != vision::Kind::Inkling {
+            continue;
+        }
+        let tools = json!([{"type":"function","function":{"name":"get_weather","parameters":{"properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}]);
+        let user = json!({"role":"user","content":"Weather in Paris?"});
+        for (effort, level) in [(json!("none"), "0"), (json!(0.5), "0.5"), (json!(null), "0.9")] {
+            let options = json!({"tools":tools,"reasoning_effort":effort}).as_object().unwrap().clone();
+            let prompt = tokens.render(json!([user]), options.clone()).unwrap();
+            assert!(prompt.ends_with(&format!("Thinking effort level: {level}<|end_message|><|message_user|><|content_text|>Weather in Paris?<|end_message|>")), "{prompt}");
+            let turn = json!({"role":"assistant","reasoning_content":"Paris.","content":"Checking.",
+                "tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":{"days":2,"city":"Paris"}}}]});
+            let history = tokens.render(json!([user, turn]), options).unwrap();
+            let reply = history.strip_prefix(&prompt).unwrap().strip_suffix("<|content_model_end_sampling|>").unwrap();
+            let (reasoning, parser, _) = inkling_turn(&[reply], &tools, false).unwrap();
+            assert_eq!((reasoning.as_str(), parser.content.as_str()), ("Paris.", "Checking."));
+            assert_eq!(parser.calls[0]["function"]["arguments"], r#"{"city":"Paris","days":2}"#);
+        }
+    }
+}
+
 #[test]
 fn streamed_tool_arguments_and_indices() {
     let tools = json!([{"type":"function","function":{"name":"write","parameters":{"properties":{
@@ -136,7 +251,7 @@ fn streamed_tool_arguments_and_indices() {
     for source in [&xml, &json_call] {
         let input = format!("Before {source}\n{source} After");
         for size in [1, 2, 7, 31, input.len()] {
-            let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
+            let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::Qwen);
             let mut calls = Vec::<Value>::new();
             let mut pieces = vec![0; 2];
             let chars = input.chars().collect::<Vec<_>>();
@@ -181,7 +296,7 @@ fn streamed_tool_arguments_and_indices() {
     }
     for source in [&xml, &json_call] {
         let end = source.find("quote").unwrap();
-        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
+        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::Qwen);
         let (_, deltas) = parser.push(&source[..end], false).unwrap();
         assert!(!deltas.is_empty());
         assert!(
@@ -199,7 +314,7 @@ fn streamed_tool_arguments_and_indices() {
             .is_err()
         );
     }
-    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), false);
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::Qwen);
     assert!(parser.push("<tool_call>{\"name\":\"write\",\"arguments\":{\"text\":\"first\"},\"arguments\":{\"text\":\"second\"}}</tool_call>", true).is_err());
 }
 
@@ -248,6 +363,19 @@ fn chat_cache_survives_omitted_reasoning() {
     }
 }
 
+// /v1/models: the loaded model's name, then the alias unless it is none or the same name
+#[test]
+fn model_alias() {
+    let ids = |alias: Option<&str>| {
+        let list = http::model_list("Qwen-3.8-Flash-Next-Q3", alias.map(str::to_owned), &json!(32768));
+        assert!(list["data"].as_array().unwrap().iter().all(|m| m["context_length"] == 32768));
+        list["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(Some("current")), ["Qwen-3.8-Flash-Next-Q3", "current"]);
+    assert_eq!(ids(None), ["Qwen-3.8-Flash-Next-Q3"]);
+    assert_eq!(ids(Some("Qwen-3.8-Flash-Next-Q3")), ["Qwen-3.8-Flash-Next-Q3"]);
+}
+
 #[test]
 fn shared_memory_cross_language() {
     let exe = root().join(if cfg!(windows) {
@@ -271,7 +399,7 @@ fn dsf_template_matches_reference() {
         return;
     };
     let tokens = tokenizer::Tokens::load(&dir.join("x.manifest.txt")).unwrap();
-    assert!(tokens.dsml);
+    assert_eq!(tokens.kind, vision::Kind::DeepSeek);
     let conv: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("conv.json")).unwrap()).unwrap();
     let mut options = serde_json::Map::new();
     options.insert("tools".into(), conv["tools"].clone());

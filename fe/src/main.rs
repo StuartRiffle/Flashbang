@@ -24,10 +24,13 @@ use axum::serve::ListenerExt;
 use clap::Parser;
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::AtomicUsize},
+    sync::{
+        Arc,
+        atomic::{AtomicU16, AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 pub enum Action {
     Select(Option<String>),
@@ -37,6 +40,7 @@ pub enum Action {
     Open,
     Dashboard,
     Models, // the dashboard's Model page
+    Serve(tokio::net::TcpListener), // the API and dashboard move to this listener (the port setting)
     Quit,
 }
 pub struct App {
@@ -47,13 +51,15 @@ pub struct App {
     engine: Mutex<engine::Engine>,
     test_number: AtomicUsize,
     speed: Arc<speed::Test>,
+    port: AtomicU16, // the port served now
+    port_flag: bool, // --port holds it for this run
 }
 
 #[derive(Parser)]
 #[command(about = "Flashbang tray host, dashboard and OpenAI-compatible API")]
 struct Options {
-    #[arg(long, default_value_t = 11434)]
-    port: u16,
+    #[arg(long, help = "Serve on this port instead of the port setting (11434 by default)")]
+    port: Option<u16>,
     #[arg(long)]
     model: Option<String>,
     #[arg(long)]
@@ -129,6 +135,27 @@ fn hint(downloads: &catalog::Downloads, refused: &str) -> String {
     }
 }
 
+// the API and dashboard on a listener until stop, which lets the requests in flight finish
+fn serve(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener.tap_io(|stream| {
+                let _ = stream.set_nodelay(true);
+            }),
+            router,
+        )
+        .with_graceful_shutdown(async {
+            let _ = stopped.await;
+        })
+        .await
+    });
+    (stop, server)
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() {
     if let Err(error) = run().await {
@@ -158,13 +185,13 @@ async fn run() -> Result<()> {
                         .contains(&p[0][2..].replace('-', "_").as_str())),
         "Engine settings must be --key value pairs; the frontend owns model, transport, config and mode"
     );
+    let root = options.root.unwrap_or_else(root).canonicalize()?;
+    paths::init(root.clone());
     let instance = desktop::Instance::acquire()?;
     if !instance.first {
         instance.activate();
         return Ok(());
     }
-    let root = options.root.unwrap_or_else(root).canonicalize()?;
-    paths::init(root.clone());
     let config = options
         .config
         .unwrap_or_else(|| paths::data().join("flashbang.yaml"));
@@ -198,6 +225,7 @@ async fn run() -> Result<()> {
     );
     engine.publish();
     let (actions, mut requests) = mpsc::unbounded_channel();
+    let port = options.port.unwrap_or_else(paths::port);
     let app = Arc::new(App {
         actions: actions.clone(),
         root,
@@ -206,9 +234,12 @@ async fn run() -> Result<()> {
         engine: Mutex::new(engine),
         test_number: AtomicUsize::new(0),
         speed: Arc::new(speed::Test::default()),
+        port: AtomicU16::new(port),
+        port_flag: options.port.is_some(),
     });
-    let listener =
-        tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, options.port)).await?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .with_context(|| format!("Cannot serve on port {port}"))?;
     tokio::spawn(async {
         loop {
             if let Err(e) = update::check().await {
@@ -228,20 +259,8 @@ async fn run() -> Result<()> {
         tray.show(); // the first run: the status window suggests a package
     }
     let mut refused = String::new(); // why the last download did not start
-    let (stop, stopped) = tokio::sync::oneshot::channel();
     let router = http::router(app.clone());
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener.tap_io(|stream| {
-                let _ = stream.set_nodelay(true);
-            }),
-            router,
-        )
-        .with_graceful_shutdown(async {
-            let _ = stopped.await;
-        })
-        .await
-    });
+    let (mut stop, mut server) = serve(listener, router.clone());
     let metrics = tokio::spawn(metrics::run(backend.clone()));
     let text_backend = backend.clone();
     let text = tokio::spawn(async move {
@@ -251,8 +270,8 @@ async fn run() -> Result<()> {
             text_backend.texts();
         }
     });
-    let url = format!("http://127.0.0.1:{}/", options.port);
-    println!("Flashbang on {url} — select a model from the tray menu");
+    let url = || format!("http://127.0.0.1:{}/", app.port.load(Ordering::Relaxed));
+    println!("Flashbang on {} — select a model from the tray menu", url());
     if let Some(model) = options.model {
         let _ = actions.send(Action::Select(Some(model)));
     }
@@ -305,7 +324,7 @@ async fn run() -> Result<()> {
                 }
                 Some(Action::Open) => if let Some(tray) = &tray { tray.show(); } else { let _ = actions.send(Action::Dashboard); },
                 Some(Action::Dashboard) => if browser.as_ref().is_none_or(|t| t.is_finished()) {
-                    let url = url.clone(); browser = Some(tokio::task::spawn_blocking(move || desktop::open_dashboard(&url)));
+                    let url = url(); browser = Some(tokio::task::spawn_blocking(move || desktop::open_dashboard(&url)));
                 }
                 Some(Action::Download(key)) => {
                     refused = app.downloads.start(&key).err().map(|e| format!("{e:#}")).unwrap_or_default();
@@ -313,8 +332,13 @@ async fn run() -> Result<()> {
                 }
                 Some(Action::Cancel) => if let Some((key, _)) = app.downloads.active() { app.downloads.cancel(&key); },
                 Some(Action::Models) => {
-                    let url = format!("{url}#model");
+                    let url = format!("{}#model", url());
                     tokio::task::spawn_blocking(move || desktop::open_dashboard(&url));
+                }
+                // the old listener closes; its requests in flight finish
+                Some(Action::Serve(listener)) => {
+                    let _ = stop.send(());
+                    (stop, server) = serve(listener, router.clone());
                 }
                 Some(Action::Select(model)) => {
                     let app = app.clone();

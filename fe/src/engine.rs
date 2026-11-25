@@ -22,7 +22,7 @@ pub struct Model {
     pub stem: String, // its packages' names: <stem>-<quant>.flashbang.zip in the models folder
 }
 
-pub const QUANTS: [&str; 3] = ["Q2", "Q3", "Q4"];
+pub const QUANTS: [&str; 4] = ["Q2", "Q3", "Q4", "Q8"];
 
 static MODELS: OnceLock<Vec<Model>> = OnceLock::new();
 
@@ -57,13 +57,13 @@ pub fn packages() -> Vec<Package> {
         .collect()
 }
 
-// The package a key names: <model>-<quant>, or a model id for an installed package of it (Q3, Q4, then Q2)
+// The package a key names: <model>-<quant>, or a model id for an installed package of it (Q3, Q4, Q2, then Q8)
 pub fn package(key: &str) -> Option<Package> {
     let all = packages();
     if let Some(p) = all.iter().position(|p| p.key == key) {
         return all.into_iter().nth(p);
     }
-    ["Q3", "Q4", "Q2"]
+    ["Q3", "Q4", "Q2", "Q8"]
         .iter()
         .filter_map(|q| all.iter().position(|p| p.model.id == key && p.quant == *q))
         .find(|&i| all[i].path.is_file())

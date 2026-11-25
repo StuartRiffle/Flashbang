@@ -7,10 +7,11 @@ enum class Arch {
     QFN,     // rt/qfn.h: GDN / attention hybrid with routed experts, n-gram embeddings and hyper-connections
     DENSE,   // rt/dense.h: GDN / attention hybrid with a SwiGLU FFN (llama.cpp's qwen35)
     DSF,     // rt/dsf.h: sparse latent attention with routed experts, Engram n-grams and hyper-connections (deepseek41)
+    INK,     // rt/ink.h: a looped MoE with relative-position attention and short convolutions (inkling2_loop)
 };
 
 // QFN and DENSE: 3 of 4 layers GDN, every 4th gated attention; GDN 16 k heads of 128, attention heads of 256.
-// DSF: model/deepseek-v4.1-flash.h.
+// DSF: model/deepseek-v4.1-flash.h. INK: model/inkling-2-mini.h.
 struct Shape {
     int width;           // residual width (one branch of QFN's residual)
     int layers;          // main layers, without the MTP layer

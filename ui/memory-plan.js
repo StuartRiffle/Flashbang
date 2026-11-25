@@ -59,34 +59,3 @@ export function arenaSettings(v, h, budgets, limits) {
   return { vram_limit_mib: byGPU((b, d) => Math.floor(b * 1024 - limits[d].base - graphUse(margins[d]))),
     reserve_mib: byGPU((_, d) => margins[d] + (limits[d].display ? 256 : 0)) };
 }
-
-export function optimizeMemory(v, h, budgets) {
-  const n = budgets.length, total = budgets.reduce((a, b) => a + b, 0), out = {};
-  if (h.memory.kind === "dsf") throw Error("Optimize does not support DeepSeek yet: its defaults size the caches to the machine.");
-  if (h.memory.kind === "qfn") {
-    if (n > 2 || h.memory.expert_bytes > 55 * GiB) throw Error("Optimize currently supports QFN Q3 on one or two GPUs.");
-    let slots, waves, context, split = 0;
-    if (n === 1) {
-      const b = budgets[0] - (+v.mtp ? 2 : 0);
-      slots = b < 12 ? 8 : b < 20 ? 16 : 32;
-      waves = 2;
-      context = b < 11 ? 8192 : b < 16 ? 16384 : 32768;
-    } else {
-      slots = total < 24 ? 16 : total < 40 ? 32 : 64;
-      waves = total < 40 ? 2 : 4;
-      context = total < 24 ? 8192 : total < 32 ? 16384 : 32768;
-      const vision = +v.vision ? (budgets[0] * 1.5 <= budgets[1] ? 1 : 0) : -1;
-      const room = budgets.map((b, d) => Math.max(1, b - (d ? 1.5 : 2.5) - (d === vision ? 1 : 0) - (d === n - 1 && +v.mtp ? 2 : 0)));
-      split = Math.max(4, Math.min(44, Math.round(48 * room[0] / (room[0] + room[1]) / 4) * 4));
-      out.vision_gpu = String(vision);
-    }
-    Object.assign(out, { slots, waves, context, split, expert_policy: n === 1 && budgets[0] <= 8 ? "cpu" : "upload",
-      expert_upload_rows: n === 1 && budgets[0] <= 10 ? 4 : 2, expert_prefill_rows: 4, expert_host_copies: 1,
-      expert_mib: "0", direct_io: "1", graphs: Math.min(16, slots / waves) });
-  } else {
-    Object.assign(out, { slots: 0, waves: 1, graphs: 16, context: 8192, split: h.bounds.slice(1, -1).join(",") || "0" });
-  }
-  out.context = Math.max(32768, +v.context);
-  Object.assign(out, { kv_pages: out.context * 2 / 128, state_format: "bf16", kv_format: "f16", yarn_factor: "1" });
-  return Object.fromEntries(Object.entries(out).map(([k, val]) => [k, String(val)]));
-}

@@ -35,21 +35,24 @@ engine identifies a loaded package by architecture (from its tensors), width and
 reads it at startup, so adding a model is a header, its `kModels` entry and its sources in `tool/model_sources.json`.
 A `ModelInfo` may also carry its own setting defaults (`defaults`: over the engine's, under the file's and its section).
 
-Three architectures. QFN and DENSE are 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated
+Four architectures. QFN and DENSE are 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated
 attention; GDN has 16 k heads of 128 (v head h uses k head h % 16), attention heads are 256 wide. DSF has no recurrent
-layers: sliding-window plus compressed sparse latent attention in every layer (2.3):
+layers: sliding-window plus compressed sparse latent attention in every layer (2.3). INK loops a block of its layers
+three times a token, with window and global attention and short convolutions (2.4):
 
 | arch | code | models | shape |
 |---|---|---|---|
 | `Arch::QFN` (`qwen4exp`) | `rt/qfn.h` | Qwen3.8 Flash Next | compile time: `model/qwen-3.8-flash-next.h`, namespace `qfn` |
 | `Arch::DENSE` (`qwen35`) | `rt/dense.h` | Qwen3.8 27B, Qwen3.5 9B | runtime globals in `dn::`, set once by `dn::shape(info->shape)` before any Model exists |
 | `Arch::DSF` (`deepseek41`) | `rt/dsf.h`, `rt/dsf.cu`, `rt/dsf_vision.h` | DeepSeek V4.1 Flash 1017 | compile time: `model/deepseek-v4.1-flash.h`, namespace `dsf`; the attention layout from the package |
+| `Arch::INK` (`inkling2_loop`) | `rt/ink.h`, `rt/ink.cu`, `rt/ink_vision.h` | Inkling 2 Mini | compile time: `model/inkling-2-mini.h`, namespace `ink` |
 
 The dense path reuses QFN's `Seq`, `Seg`, `Wt`, sampling and step machinery; it has no experts, n-grams or
 hyper-connections, and one wave per GPU by default. DSF reuses the same and QFN's expert machinery (`ExpertCacheT`
 shaped by its model: residency, promotions, DRAM caches, CPU expert jobs) and n-gram row cache. The conductor's body
-in `main()` is a generic lambda over an arch traits type (`QfnArch`, `DsfArch`: the stage types, the shape, a few
-sizes), so QFN and the dense models compile to the same code as before.
+in `main()` is a generic lambda over an arch traits type (`QfnArch`, `DsfArch`, `InkArch`: the stage types, the shape,
+a few sizes), so QFN and the dense models compile to the same code as before. INK reuses DSF's pattern (stages of
+layers, its experts all resident, positional state) and its DSpark conductor paths.
 
 ### 2.1 QFN forward pass
 
@@ -143,7 +146,10 @@ State: a slot holds each layer's window ring (`DSF_RING` positions of its latent
 tails (the first row of each of the last `DSF_TG` groups: a step's drafts may be rejected, so the next step may start
 in any of its groups); a KV page holds each source's latents and index keys of its 128 positions (about 3.2 KB a token
 in f16). Both are positional, so a rejected draft or a reconfiguration needs no rollback buffers. A stage boundary may
-only fall where no later layer reads an earlier stage's latents or picks (`DsfArch::cut_ok`: layers 8, 14 or 20).
+only fall where no later layer reads an earlier stage's picks or 2:1 latents (`DsfArch::cut_ok`: layers 8, 14, 20, 24,
+28, 32 or 36). A stage after layer 20 that reads its 1:1 latents keeps a copy of source 20's pages (`Model::msrc`,
+`mkv`): each step carries layer 20's new latents and index keys over (and, after its mixer, the candidate blocks) and
+writes them there before the stage's first job; snapshots restore into both.
 
 DSpark, the drafter (the package's `mtp.*`, `Model::spark_*`): three blocks shaped as the model's layers
 (hyper-connections, window-only attention, 3 of 128 experts) draft a block of 5 tokens a pass:
@@ -175,7 +181,60 @@ Vision (`rt/dsf_vision.h`): a ViT of 32 blocks of 1024 over 14 x 14 patches (RMS
 a 3 x 3 merge and a GELU MLP to 5120; an image's tokens are `[start] ([image] x w [newline]) x h [end]`, the whole block
 in the vision task's embeddings.
 
-### 2.4 Packages
+### 2.4 INK forward pass (llama.cpp `inkling2_loop`)
+
+Inkling 2 Mini: 24 layers, width 2304, vocab 201024 (200058 real), native context 1M, no RoPE. Layers 6-17 loop: a
+token visits them three times with their weights shared, 48 visits in all, each with its own KV and convolution state.
+Every expert must be resident (`rt/ink.h`; the engine refuses to start otherwise).
+
+```
+x = RMSNorm(E[tok]; token_embd_norm) (image rows as they are); blocks = []
+visits: 0-5, then 6-17 three times, then 18-23
+  a block (every 6th layer's input) joins blocks and restarts the stream; layer inputs are depth mixes:
+  mix(q) = sum_s softmax_s(n_s . q / sqrt(2304)) n_s, n_s the RMS-normed states (blocks, then the stream)
+  loop passes 2 and 3 start again from the prelude's output; their messages m_q,k,v,ffn mix the previous pass's last
+  block input and output, gated into each input: x - tanh(W_f g) x + tanh(W_g g) m, g = W_down [rms(x) | rms(m)] (64)
+Attention: one mix (window layers) or three (global layers 5, 11, 17, 23: q, k and v inputs), RMS-normed
+  q = clip(W_q x qc, 22.6) (24 heads of 128); k, v = conv(W_k x), conv(W_v x) (8 heads): a causal convolution of 4 taps
+  (global layers: plus input-dependent taps), k clipped, v RMS-normed; r = clip(W_rel x rc, 8) (16 a head);
+  global layers scale q and r by 1 + 0.1 ln(max(1, (pos + 1) / 8192))
+  logit = q . k / sqrt(128) + r . rel_bias[d] - sink (d < 1024; farther: - sink), a virtual sink logit 0; a window of
+  1024 positions or every one; out sigmoid(W_gate x), W_o, its own convolution into the stream
+MoE:  8 of 128 by sigmoid score + bias, weights the scores over their sum times 8; SiTU 4 tanh(g / 4) sigmoid(g)
+      25 tanh(u / 25); NVFP4 experts' per-expert scales on gate/up and down; the output's convolution into the stream
+logits = 30 tanh(W_out RMSNorm(mix(blocks, x)) / 30)
+```
+
+State: a slot holds each window visit's K and V ring (`INK_RING`: the window and a step's tokens) and every visit's
+convolution ring (the last `INK_NCR` positions of k, v, the attention's output and the FFN's); a KV page holds the
+global visits' K and V. All positional, as DSF's. A stage boundary falls outside the loop (`InkArch::cut_ok`: at most
+layer 6, or from layer 18 on); the stream and the block inputs cross it.
+
+DSpark, the drafter (the package's `mtp.*`, llama.cpp's dflash with a Markov context; `Model::spark_*`): three dense
+layers (RoPE 1e6 on all 128 dims; the first and last a window of 1025, the middle one every position) draft a block of
+8 rows a pass:
+
+```
+every row of every step: features f = [x at the inputs of visits 5, 23, 41 | the head's normed rows]
+  layer b's context: m = RMSNorm(sum_i mix_b,i f_i; ctx_norm_b); K = rope(RMSNorm_head(W_kc m)), V = W_vc m
+  (window layers: rings in the slot; the middle layer: the pages, after the global visits'); f_rnn = the same mix with
+  the Markov head's weights, kept for the last INK_NCR positions
+after sampling, for each sampled segment (s: its last kept token's position, t: the token sampled after it):
+  rows [RMSNorm(E[t]; the drafter's norm), mask_1 .. mask_7] at positions s+1 .. s+8
+  3 layers: q, k RMS-normed per head and rotated, attention over the context before the block and the whole block,
+  SwiGLU FFN; logits = W_out RMSNorm(x) (the model's lm head)
+  for i in 1..7: [h | c | k] = W_j [state | W_1[d_i-1] | hidden_i | f_rnn(s)] + b, d_0 = t
+                 state = tanh(c) + sigmoid(h) (state - tanh(c)); d_i = argmax 30 tanh((logits_i + W_2 tanh(k) + b_2) / 30)
+```
+
+Inkling's drafter has no confidence head: a draft's chance to stand is the share of verified drafts with its softmax
+probability (in tenths) that stood, learned as they are verified from a prior of p^2 (`Model::Calib`; the drafter's
+probabilities run high). The conductor verifies them as DSF's (section 5); `mtp_min_p` is 0.3 for Inkling. Features of visits on earlier stages cross to the last one with the stream.
+
+Vision (`rt/ink_vision.h`, llama.cpp's inkling2v): a ViT of 23 layers of 1024 over 20 x 20 patches (LayerNorm, a CLS
+token, 2-D rotary embedding, GELU), a 2 x 2 merge and a GELU MLP to 2304.
+
+### 2.5 Packages
 
 One stored (uncompressed) ZIP64 per model and quant, `<stem>-<Q2|Q3|Q4>.flashbang.zip`, built by
 `tool/model_zip.py` from pinned GGUFs (`tool/model_sources.json`, a recipe per model and quant): `manifest.txt` (one
@@ -497,10 +556,13 @@ tokens.
   `%LOCALAPPDATA%\Flashbang`, which updates and uninstalls leave alone. The models folder is `models_dir`, else
   `FLASHBANG_MODEL_PATH`, else `.cache/flashbang/models` in the home folder (the engine looks there for a `model`
   given as a file name alone, and the tools default to it). `models_dir` and `kv_dir` (passed to the engine as
-  `--kv-dir`) are set on the Model page.
+  `--kv-dir`) are set on the Model page, `port` and `model_alias` on the Settings page's Server card (`/server`).
+- **Port**: the API and dashboard are served on 127.0.0.1 at `port` (11434 by default; `--port` overrides it for a
+  run). A new port from the Settings page is bound at once (or refused, if it is taken), the old listener closes and
+  finishes its requests in flight, and the page moves to the new one; under `--port` it is only saved.
 - **Packages** (`fe/src/catalog.rs`): a selection key is `<model>-<quant>` (`qfn-q3`), or a model id for an installed
   package of it. The catalog (built in; a `catalog.json` in the data folder replaces it) lists every package, whether
-  it runs at full speed here (QFN's weights apart from its n-gram table in RAM plus VRAM with 16 GiB to spare, a
+  it runs at full speed here (an MoE's weights apart from n-gram tables in RAM plus VRAM with 16 GiB to spare, a
   dense model's in VRAM with 4 GiB) and the QFN package to recommend (the largest published one that does, else the
   smallest). A download runs on threads of its own: 32 HTTP range requests of 32 MiB at once (the Hub's CDN gives a
   connection 2 - 3 MB/s), in file order, to the CDN address the Hub redirects to (asked for again every half hour,
@@ -525,15 +587,18 @@ tokens.
 - **Sampling is in the engine** (logits never leave it): bias, penalties, minimum-token stop masking, temperature,
   top-k, min-p, top-p (`Seq::adjust`, `Model::sample`; QFN's candidate rows `Model::sample_cand`, 3.4).
 - **API** (`fe/src/http.rs`, `api.rs`, `text.rs`): `/v1/chat/completions` (streaming, reasoning as
-  `reasoning_content`, images, Qwen XML/JSON and DeepSeek DSML tool calls with their arguments streamed as they
-  come, stable indices), `/v1/completions` (with
+  `reasoning_content`, images, Qwen XML/JSON, DeepSeek DSML and Inkling JSON tool calls with their arguments streamed
+  as they come, stable indices; Inkling's turn is message blocks, its thinking blocks the reasoning and its text
+  blocks the content), `/v1/completions` (with
   `suffix`: fill-in-the-middle), `/infill` (llama.cpp), `/v1/models`, `/health`; control: `/engine`, `/settings`,
-  `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI). No grammar
-  constraints, logprobs or `n > 1`.
+  `/server`, `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI). No
+  grammar constraints, logprobs or `n > 1`. `/v1/models` lists the loaded package's name and `model_alias`
+  (`current` by default, empty for none), which names whichever model is loaded; a request's `model` selects
+  nothing, every request goes to the loaded model, and replies carry its name.
 - **Reasoning budget** (`api::reasoning_budget`, `Seq::think`): a share of the output limit by reasoning effort (the
   `reasoning_budget` settings), or a request's `reasoning_budget_tokens` as in llama.cpp. Past it, at the end of a
   character, the engine forces a close in the model's voice and `</think>` instead of samples, so the turn still
-  answers; no draft is made for a token that may be forced.
+  answers; no draft is made for a token that may be forced. Qwen and DeepSeek only: Inkling's thinking has none.
 - **Code completion** (`fe/src/fim.rs`): the suffix is left out of the prompt (the model completes better without
   it) and only decides where a completion ends. Cache points at the start of the cursor's line, after other files
   and every 512 tokens keep keystrokes cheap.
@@ -541,15 +606,22 @@ tokens.
   sides multiples of 32, up to `vision_max_tokens`), expands each `<|image_pad|>` to nx x ny pads and sends the RGB.
   The encoder (Qwen3-VL ViT, 27 blocks of 1152, 2 x 2 merger to the model's width) runs as a step on `vision_gpu`;
   its rows replace the pads' embeddings. Positions: an image's tokens share t and add (row, column); text after it
-  continues max(nx, ny) later.
+  continues max(nx, ny) later. The front end picks the plan and pad token by the chat template (`vision::Kind`).
+  DeepSeek's: 2.3. Inkling's (`rt/ink_vision.h`, llama.cpp's inkling2v): the image as it is (resized only past
+  `vision_max_tokens`, to sides of multiples of 40), its `<|unused_200054|>` (after `<|content_image|>`) expanded to
+  (w / 40) x (h / 40) pads, rounded up; the encoder pads it right and bottom (a ViT of 23 blocks of 1024 over 20 x 20
+  patches with a CLS token, 2-D rotary embedding and layer scales; a 2 x 2 merge and a GELU MLP to 2304), and the text
+  model takes its rows as they are, at consecutive positions.
 - **UI** (`ui/`, plain JS modules, Canvas 2D / WebGL 2, no build step; the front end embeds the files at build
   time): timeline of every lane, the experts' marks and the KV store's copies and files, load strip (right-click: the
   pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;
-  "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars, budgets,
-  Optimize; redrawn once a second), Model (packages: fit, download, load, delete; folders; updates), Tensors (tensor
-  viewer), Settings. During startup the conductor keeps the telemetry going while a helper thread runs the long
-  phases (`expert_preload_all`'s reads, a span per expert on the IO rows; building the stages), so the timeline moves.
-  Telemetry arrives batched over `/ws?batch=1`.
+  "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars, budgets
+  and DRAM caches; redrawn once a second), Model (a row per model with a cell per package: size colored by fit,
+  installed, loaded or a download's progress; the selected package's details and actions: download, cancel,
+  resume, load, unload, delete; folders; updates), Tensors (tensor viewer), Settings (with the front end's Server
+  card: port, model alias). During startup the conductor keeps the telemetry going while a helper thread runs the
+  long phases (`expert_preload_all`'s reads, a span per expert on the IO rows; building the stages), so the timeline
+  moves. Telemetry arrives batched over `/ws?batch=1`.
 - **Tray** (`fe/src/desktop/windows.rs`, Windows): the installed packages' menu (and an update when there is one), and
   a status window with the last 10 s of tokens / s, expert cache hits and MTP drafts kept, a download's progress, or
   with nothing installed the package to start with (it opens by itself then). Its Model button loads, downloads or
