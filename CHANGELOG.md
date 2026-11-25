@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-24
+
 ### Added
 
 - **Inkling 2 Mini** (`ink`, llama.cpp's `inkling2_loop`): a 26B MoE (3B active) whose layers 6-17 run three times a
@@ -25,6 +27,9 @@ settings, packages or the engine protocol.
 
 ### Changed
 
+- DeepSeek V4.1 Flash spreads over its GPUs more evenly: a stage may also start at layers 24, 28, 32 or 36, each
+  later GPU keeping a copy of layer 20's latents (before, layers 20-39 all sat on the last GPU), and it runs on up to
+  8 GPUs.
 - Slots grown beside a resident model stop where they fit: past the context's minimum the KV pages grow with them.
 - The Model page is a row per model with a cell per quant (size colored by fit, installed, loaded or a download's
   progress) and the selected package's details and actions beside them.
