@@ -2216,6 +2216,10 @@ __device__ __forceinline__ float gelu_tanh(float v) {
     return 0.5f * v * (1.f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v)));
 }
 
+__device__ __forceinline__ float gelu_erf(float v) {
+    return 0.5f * v * (1.f + erff(v * 0.70710678f));
+}
+
 // tensor-core pieces: async 16-byte copies, ldmatrix, mma m16n8k16 (f16 in, f32 sums)
 __device__ __forceinline__ uint32_t sptr(const void* p) {
     return (uint32_t)__cvta_generic_to_shared(p);
@@ -2391,6 +2395,20 @@ template <int EPI> __global__ void __launch_bounds__(128)
                         v1 = gelu_tanh(v1);
                     }
 
+                    if (EPI == 5) {
+                        v0 = gelu_erf(v0);
+                        v1 = gelu_erf(v1);
+                    }
+
+                    if (EPI == 6 && c < 2 * 1024) {   // Inkling's q and k: columns 2i, 2i + 1 of a head of 64 a pair
+                        const int i = c % 64 / 2, p = r ? (i < 16 ? (r - 1) % px : (r - 1) / px) + 1 : 0;
+                        float sn, cs;
+                        sincosf(p * powf(powf(10000.f, -2.f / 32), (float)(i % 16)), &sn, &cs);
+                        const float a0 = v0;
+                        v0 = a0 * cs - v1 * sn;
+                        v1 = a0 * sn + v1 * cs;
+                    }
+
                     if (EPI == 4 && c < 2 * 1152) {   // q and k: columns 2i, 2i + 1 of a head are its rotary pair (i, i + 36)
                         int py, pxx;
                         vis_at(r, px, py, pxx);
@@ -2419,8 +2437,12 @@ void op_hgemm(const void* X, const void* W, const float* b, void* Y, int M, int 
         k_hgemm<2><<<grid, 128, 0, st>>>(x, w, b, Y, M, N, K, px);
     else if (epi == 3)
         k_hgemm<3><<<grid, 128, 0, st>>>(x, w, b, Y, M, N, K, px);
-    else
+    else if (epi == 4)
         k_hgemm<4><<<grid, 128, 0, st>>>(x, w, b, Y, M, N, K, px);
+    else if (epi == 5)
+        k_hgemm<5><<<grid, 128, 0, st>>>(x, w, b, Y, M, N, K, px);
+    else
+        k_hgemm<6><<<grid, 128, 0, st>>>(x, w, b, Y, M, N, K, px);
 }
 
 // a block per patch, a thread per value (written twice: for the two halves of the split weights)
