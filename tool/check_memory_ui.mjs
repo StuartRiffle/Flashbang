@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { GiB, gpuLimits, cacheBytes, hostLimit, optimizeMemory, arenaSettings } from "../ui/memory-plan.js";
+import { GiB, gpuLimits, cacheBytes, hostLimit, arenaSettings } from "../ui/memory-plan.js";
 
 const v = { mtp: "1", vision: "1", slots: "64", waves: "4", graphs: "16", split: "24", expert_preload_all: "1",
   expert_dram_mib: "0", ngram_dram_mib: "64", kv_dram_mib: "0", context: "32768", kv_pages: "512" };
@@ -13,16 +13,9 @@ const spaces = [0,1].flatMap((device) => [
   { device, name: "state", cap: 4 * GiB, parts: [{label:"GDN recurrent state",bytes:3*GiB},{label:"KV cache: keys",bytes:GiB}] },
   { device, name: "VRAM", cap: 2 * GiB, parts: [{label:"dense weights",bytes:GiB},{label:"scratch",bytes:GiB}] }]);
 for (const budgets of [[8,8],[8,16],[12,12],[8,24],[16,16],[12,24],[16,24],[20,24],[24,24]]) {
-  const plan = optimizeMemory(v,h,budgets), limits = gpuLimits({...v,...plan},h,sys,spaces);
-  const arenas = arenaSettings({...v,...plan},h,budgets,limits);
-  assert.equal(+plan.kv_pages * 128, +plan.context * 2);
-  assert(+plan.slots >= 16 && +plan.slots <= 64);
-  assert(!("mtp" in plan) && !("expert_preload_all" in plan));
-  assert.equal(plan.context, "32768", "Optimize preserves the selected context");
+  const arenas = arenaSettings(v,h,budgets,gpuLimits(v,h,sys,spaces));
   assert(arenas.vram_limit_mib.split(",").every((n,d) => +n > 0 && +n < budgets[d]*1024));
 }
-assert.equal(optimizeMemory(v,h,[8,24]).split,"12");
-assert.equal(optimizeMemory(v,h,[24,24]).split,"24");
 const single = {...h,gpus:1,bounds:[0,48],memory:{...h.memory,devices:[h.memory.devices[1]]}};
 const blocked = {...sys,gpus:[{pci:sys.gpus[0].pci,mem_used:24*GiB,display_active:true},{pci:sys.gpus[1].pci,mem_used:1*GiB,display_active:false}]};
 const limits = gpuLimits(v,single,blocked,[]);
@@ -51,7 +44,4 @@ assert.equal(hostLimit(v,h,{...sys,ram_total:16*GiB,ram_used:15*GiB,proc_rss:2*G
 assert(hostLimit(v,h,sys) <= 106*GiB);
 const dense = {...h,memory:{...h.memory,kind:"dense",expert_bytes:0,ngram_bytes:0}};
 assert.equal(cacheBytes({...v,expert_dram_mib:"16384",expert_preload_all:"0"},dense),0);
-const dp = optimizeMemory(v,dense,[24,24]);
-assert.equal(dp.slots,"0");assert.equal(dp.split,"24");assert.equal(+dp.kv_pages*128,+dp.context*2);
-assert.throws(()=>optimizeMemory(v,{...h,gpus:3},[24,24,24]),/one or two/);
-console.log("Memory plans, budget bounds, device mapping and RAM limits passed.");
+console.log("Memory budgets and bounds, device mapping and RAM limits passed.");

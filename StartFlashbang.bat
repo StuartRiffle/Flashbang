@@ -1,6 +1,6 @@
 @echo off
 rem Starts the Flashbang tray app (building the front end if needed). Select a model from its menu to start the engine.
-rem UI: http://127.0.0.1:11434/  OpenAI API: http://127.0.0.1:11434/v1
+rem UI: http://127.0.0.1:11434/  OpenAI API: http://127.0.0.1:11434/v1 (the port is a setting: Settings, Server; --port overrides it)
 rem Optional: --model qfn|27b|9b (an installed quant) or qfn-q3 and the like; engine settings follow --, e.g. -- --kv-format e4m3.
 setlocal
 cd /d "%~dp0"

@@ -168,10 +168,11 @@ start.bat --model qfn-q3               load a model at startup
 fe\flashbang-desktop.exe --no-tray --model 9b -- --context 65536     headless; engine settings after --
 ```
 
-The UI and API are at `http://127.0.0.1:11434/`. Double-click the tray icon for a status window (throughput, expert
-cache hits and MTP drafts over the last 10 s; right-click it to keep it on top); its Model button loads or downloads
-a package, its Dashboard button brings an open dashboard tab forward or opens one. Logs go to `local/flashbang/` in
-the data folder (the repository itself for a checkout, else `%LOCALAPPDATA%\Flashbang`).
+The UI and API are at `http://127.0.0.1:11434/`: the port is a setting (Settings, Server), which `--port` overrides
+for a run. Double-click the tray icon for a status window (throughput, expert cache hits and MTP drafts over the last
+10 s; right-click it to keep it on top); its Model button loads or downloads a package, its Dashboard button brings
+an open dashboard tab forward or opens one. Logs go to `local/flashbang/` in the data folder (the repository itself
+for a checkout, else `%LOCALAPPDATA%\Flashbang`).
 
 Standalone engine modes (unload the tray's model first; `--model <package>` picks the model, TUNING.md has the
 details):
@@ -195,9 +196,15 @@ and changed live from the dashboard's Memory and Settings pages, which save back
   mtp_streams: 12
 ```
 
+The front end's own settings are in `desktop.json` in the data folder: the models and KV cache folders (Model page,
+Storage), and the port and model alias (Settings, Server).
+
 ## Coding clients
 
-Use `http://127.0.0.1:11434/v1` as an OpenAI-compatible endpoint, any API key, and the model id from `/v1/models`.
+Use `http://127.0.0.1:11434/v1` (or the port set in Settings, Server) as an OpenAI-compatible endpoint, any API key,
+and a model id from `/v1/models`: the loaded package's name (`Qwen-3.8-Flash-Next-Q3`), or the alias `current`,
+which names whichever model is loaded, so a client set up with it keeps working when the model changes (Settings,
+Server: another alias, or none). A request's `model` does not select a model: every request goes to the loaded one.
 Set the client's context window to the engine's `context` setting and leave room for output. Context overflow is
 reported as `context_length_exceeded`. `reasoning_effort: none` disables thinking; reasoning shares the output
 budget, and past the reasoning budget (Settings, or a request's `reasoning_budget_tokens` as in llama.cpp) the thinking

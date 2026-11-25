@@ -50,6 +50,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/engine", get(engine_get).post(engine_post))
         .route("/catalog", get(catalog_get).post(catalog_post))
         .route("/paths", post(paths_post))
+        .route("/server", get(server_get).post(server_post))
         .route("/pick-folder", post(pick_folder))
         .route("/update", post(update_post))
         .route("/restart", post(restart))
@@ -87,10 +88,17 @@ async fn health(State(app): State<Arc<App>>) -> Response {
 }
 async fn models(State(app): State<Arc<App>>) -> Result<Json<Value>> {
     let (session, meta) = app.backend.ready()?;
-    Ok(Json(
-        json!({"object":"list","data":[{"id":session.model,"object":"model","created":0,"owned_by":"flashbang","context_length":meta["ctx"],
-            "meta":{"n_ctx":meta["ctx"],"n_ctx_train":meta["ctx"]}}]}),
-    ))
+    Ok(Json(model_list(&session.model, crate::paths::alias(), &meta["ctx"])))
+}
+// the loaded model's name, and the alias that names whichever model is loaded; a request's model field does not
+// select a model: every request goes to the loaded one
+pub fn model_list(name: &str, alias: Option<String>, ctx: &Value) -> Value {
+    let names = std::iter::once(name.to_owned()).chain(alias.filter(|a| a != name));
+    let data: Vec<Value> = names
+        .map(|id| json!({"id":id,"object":"model","created":0,"owned_by":"flashbang","context_length":ctx,
+            "meta":{"n_ctx":ctx,"n_ctx_train":ctx}}))
+        .collect();
+    json!({"object":"list","data":data})
 }
 // llama.cpp's server properties, which llama.cpp-style clients read for the context length; n_predict -1: the
 // output may run to the end of the context (clients like oh-my-pi otherwise assume a 32k output limit)
@@ -169,6 +177,37 @@ async fn paths_post(State(app): State<Arc<App>>, request: JsonBody) -> Result<Js
     let value = if dir.is_empty() { Value::Null } else { json!(dir) };
     crate::paths::set(key, value).map_err(|e| ApiError::unavailable(e.to_string()))?;
     Ok(catalog_get(State(app)).await)
+}
+// the server settings (desktop.json): the port, and the model alias /v1/models lists
+async fn server_get(State(app): State<Arc<App>>) -> Json<Value> {
+    let model = app.backend.ready().ok().map(|(s, _)| s.model.clone());
+    Json(json!({"port":crate::paths::port(), "serving":app.port.load(Ordering::Relaxed), "flag":app.port_flag,
+        "alias":crate::paths::alias().unwrap_or_default(), "model":model}))
+}
+// an alias ("" for none); a port, served at once (requests in flight finish on the old one) unless --port holds it
+async fn server_post(State(app): State<Arc<App>>, request: JsonBody) -> Result<Json<Value>> {
+    let request = body(request)?;
+    let save = |key, value| crate::paths::set(key, value).map_err(|e| ApiError::unavailable(e.to_string()));
+    if let Some(alias) = request.get("alias") {
+        let alias = alias.as_str().ok_or_else(|| ApiError::bad("Expected an alias", "alias"))?.trim();
+        save("model_alias", if alias == "current" { Value::Null } else { json!(alias) })?;
+    }
+    if let Some(port) = request.get("port") {
+        let port = port.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|&n| n > 0);
+        let port = port.ok_or_else(|| ApiError::bad("Expected a port from 1 to 65535", "port"))?;
+        let listener = if !app.port_flag && port != app.port.load(Ordering::Relaxed) {
+            let bound = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await;
+            Some(bound.map_err(|e| ApiError::bad(format!("Cannot serve on port {port}: {e}"), "port"))?)
+        } else {
+            None
+        };
+        save("port", if port == crate::paths::PORT { Value::Null } else { json!(port) })?;
+        if let Some(listener) = listener {
+            let _ = app.actions.send(crate::Action::Serve(listener));
+            app.port.store(port, Ordering::Relaxed);
+        }
+    }
+    Ok(server_get(State(app)).await)
 }
 // a folder from the desktop's own dialog (null: cancelled)
 async fn pick_folder(request: JsonBody) -> Result<Json<Value>> {

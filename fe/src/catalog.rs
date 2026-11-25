@@ -65,10 +65,16 @@ pub fn machine() -> (u64, u64) {
 
 const GIB: u64 = 1 << 30;
 
-// A package runs at full speed here: QFN's weights in RAM and VRAM with room for the system, a dense model's in VRAM
+// an MoE's experts that miss VRAM run from RAM; a dense model's weights must fit in VRAM
+fn moe(key: &str) -> bool {
+    key.starts_with("qfn-") || key.starts_with("dsf-")
+}
+
+// A package runs at full speed here: an MoE's weights in RAM and VRAM with room for the system, a dense model's in
+// VRAM
 pub fn fits(e: &Entry) -> bool {
     let (ram, vram) = machine();
-    if e.key.starts_with("qfn-") {
+    if moe(&e.key) {
         e.core + 16 * GIB <= ram + vram
     } else {
         e.core + 4 * GIB <= vram
@@ -420,7 +426,7 @@ pub fn status(downloads: &Downloads, loaded: Option<&str>) -> Value {
             json!({"key":p.key, "model":p.model.id, "model_name":p.model.name, "quant":p.quant, "name":p.name(),
                 "file":p.path.file_name().map(|f| f.to_string_lossy().into_owned()), "installed":installed, "loaded":loaded == Some(p.key.as_str()),
                 "size":e.map(|e| e.size), "core":e.map(|e| e.core), "source":e.map(|e| e.source.clone()),
-                "published":e.is_some_and(|e| !e.url.is_empty()), "fits":e.map(fits), "recommended":rec.as_deref() == Some(p.key.as_str()),
+                "published":e.is_some_and(|e| !e.url.is_empty()), "fits":e.map(fits), "moe":moe(&p.key), "recommended":rec.as_deref() == Some(p.key.as_str()),
                 "partial":partial && job.is_none(),
                 "job":job.map(|j| json!({"state":j.state(), "done":j.done.load(Ordering::Relaxed), "total":j.total, "rate":j.rate()}))})
         })
