@@ -2,9 +2,9 @@
 
 Flashbang is an LLM inference engine for running large models on a workstation: consumer GPUs plus the CPU. It runs
 Qwen3.8 Flash Next (a 125B hybrid MoE with 6B active parameters and a 51B n-gram embedding) with its non-resident
-experts on the CPU, dense Qwen hybrids (Qwen3.8 27B, Qwen3.5 9B) on the same machinery, and DeepSeek V4.1 Flash 1017
+experts on the CPU, dense Qwen hybrids (Qwen3.8 27B, Qwen3.5 9B) on the same machinery, DeepSeek V4.1 Flash 1017
 (a 552B MoE with 197B of Engram n-gram tables, larger than RAM and VRAM together: its experts stream through a DRAM
-cache). It serves an OpenAI-compatible API with images and code completion, and a live dashboard that shows every job
+cache), and Inkling 2 Mini (a 26B MoE whose middle 12 layers run three times a token, entirely on the GPUs). It serves an OpenAI-compatible API with images and code completion, and a live dashboard that shows every job
 of every step.
 
 - `rt/`: the engine, C++20 and CUDA
@@ -19,8 +19,8 @@ This is research code: simple, measured, and changing.
 ## Features
 
 - **Engine**: pipeline stages by layer range over 1-4 GPUs, several steps in flight, continuous batching of decode
-  tokens and prompt chunks, CUDA graphs, speculative decoding (QFN's MTP layer, DeepSeek's DSpark block drafter with
-  verify lengths that follow the measured cost of a row), NUMA-aware CPU expert workers (SSE4.2 through
+  tokens and prompt chunks, CUDA graphs, speculative decoding (QFN's MTP layer, DeepSeek's and Inkling's DSpark block
+  drafters with verify lengths that follow the measured cost of a row), NUMA-aware CPU expert workers (SSE4.2 through
   AVX-512 VNNI), optional demand upload of experts.
 - **Memory**: paged KV cache with timeslicing under load (streams park in host memory at page boundaries), whole-
   state prefix snapshots in DRAM and on disk that share their KV pages (free pages keep theirs in VRAM, so a tool
@@ -36,7 +36,8 @@ APIs, serving beyond localhost, authentication.
 
 ## Models
 
-Three quants of each model, which the app's Model page (or its status window) downloads from the Hugging Face Hub:
+Three quants of each model (Inkling: four), which the app's Model page (or its status window) downloads from the
+Hugging Face Hub:
 
 | model (id) | Q2 | Q3 | Q4 |
 |---|---|---|---|
@@ -44,6 +45,13 @@ Three quants of each model, which the app's Model page (or its status window) do
 | Qwen3.8 27B (`27b`) | ISTA-DASLab GSQ-RCO IQ2_S, 11 GB | ISTA-DASLab GSQ-RCO IQ3_S, 13 GB | LM Studio Q4_K_M, 18 GB |
 | Qwen3.5 9B (`9b`) | Unsloth UD-Q2_K_XL, 5.4 GB | Unsloth Q3_K_M, 5.8 GB | Unsloth Q4_K_M, 6.8 GB |
 | DeepSeek V4.1 Flash 1017 (`dsf`) | ISTA-DASLab GSQ-RCO IQ2_XXS, 258 GB | Unsloth UD-IQ3_S, 433 GB | Unsloth UD-Q4_K_XL, 468 GB |
+| Inkling 2 Mini (`ink`) | Unsloth UD-Q2_K_XL, 10.3 GB | Unsloth UD-Q3_K_XL, 14.8 GB | Unsloth UD-Q4_K_XL, 18.8 GB |
+
+Inkling's Q8 (Unsloth UD-Q8_K_XL, 24.0 GB: bf16 beside the NVFP4 experts) is its fourth. Its Q4 and Q8 keep the
+model's NVFP4 experts as they are (the GPU kernels decode NVFP4 on Ampere and Ada too); Q3 and Q2 requantize part or
+most of them. Requantizing Q4's experts to Q4_K would double its KL divergence from Q8 (0.0075 to 0.015 over 8K
+tokens; Q8_0 experts: 0.0079, but 58% more bytes) for 3% more decode speed on a 3090 (12% at eight streams). Its
+packages carry Unsloth's Q8_0 DSpark drafter (0.5 GB) and the vision encoder.
 
 DeepSeek's packages hold the backbone, an Engram table (Q2: ISTA-DASLab's IQ4_NL; Q3 and Q4: Unsloth's Q6_K, the
 UD-IQ3_S one, as the engine does not read UD-Q4_K_XL's own), the vision encoder, sirfyyn's Q2_K DSpark drafter
@@ -51,8 +59,9 @@ UD-IQ3_S one, as the engine does not read UD-Q4_K_XL's own), the vision encoder,
 
 They are on the Hub at [StuartRiffle/Qwen3.8-Flash-Next-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang),
 [StuartRiffle/Qwen3.8-27B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang),
-[StuartRiffle/Qwen3.5-9B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.5-9B-Flashbang) and
-[StuartRiffle/DeepSeek-V4.1-Flash-1017-Flashbang](https://huggingface.co/StuartRiffle/DeepSeek-V4.1-Flash-1017-Flashbang),
+[StuartRiffle/Qwen3.5-9B-Flashbang](https://huggingface.co/StuartRiffle/Qwen3.5-9B-Flashbang),
+[StuartRiffle/DeepSeek-V4.1-Flash-1017-Flashbang](https://huggingface.co/StuartRiffle/DeepSeek-V4.1-Flash-1017-Flashbang) and
+[StuartRiffle/Inkling-2-Mini-Flashbang](https://huggingface.co/StuartRiffle/Inkling-2-Mini-Flashbang),
 each package with a `.torrent`
 whose web seed is the Hub. QFN's Q2 and Q4 are the GGUFs Strata runs, for comparisons. A package is `<stem>-<quant>.flashbang.zip`
 (`Qwen-3.8-Flash-Next-Q3.flashbang.zip`), one uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer,
@@ -71,8 +80,8 @@ Downloads go to `models/.downloads/` and are deleted after the package verifies 
 `--gguf-dir` reuses local files; `--out` changes the destination). Allow room for the GGUFs and the package.
 
 QFN keeps its non-resident experts and n-gram rows in DRAM caches in front of the package (`expert_dram_mib`,
-16 GiB, and `ngram_dram_mib`, 4 GiB, by default); a fast NVMe drive and more RAM both help. The dense models must
-fit in VRAM. DeepSeek's defaults (`model/deepseek-v4.1-flash.h`) size its expert cache to the machine
+16 GiB, and `ngram_dram_mib`, 4 GiB, by default); a fast NVMe drive and more RAM both help. The dense models and
+Inkling must fit in VRAM (Inkling Q2 - Q4 on one 24 GB GPU, Q8 on two). DeepSeek's defaults (`model/deepseek-v4.1-flash.h`) size its expert cache to the machine
 (`expert_dram_mib -1`: what the RAM available at the start allows beside the other caches, keeping an eighth of RAM
 and at least 16 GiB free) with an 8 GiB Engram row cache; a full preload falls back to the cache when the experts do
 not fit. Developed on a 4090 + 3090 with 128 GB of RAM and the package on NVMe.

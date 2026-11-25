@@ -8,6 +8,16 @@ settings, packages or the engine protocol.
 
 ### Added
 
+- **Inkling 2 Mini** (`ink`, llama.cpp's `inkling2_loop`): a 26B MoE (3B active) whose layers 6-17 run three times a
+  token, each visit with its own KV and convolution state; window and global attention with relative-position bias
+  and sinks, depth mixes over block inputs, gated loop messages, NVFP4 experts with per-expert scales. Packages from
+  Unsloth's UD-Q2_K_XL, UD-Q3_K_XL, UD-Q4_K_XL and UD-Q8_K_XL (`ink-q2` .. `ink-q8`), every expert resident on the
+  GPUs. Its vision encoder (`rt/ink_vision.h`, llama.cpp's inkling2v), and its DSpark drafter: blocks of 8 drafts
+  from three dense layers over context K and V mixed from the target's features, with a recurrent Markov head; the
+  drafts' chances are learned from how often drafts of their probability stood.
+- Inkling's replies in the API: thinking blocks as `reasoning_content`, text blocks as content, JSON tool calls with
+  their arguments streamed; `reasoning_effort` as its template takes it (none is effort 0, up to max, or 0 - 0.99).
+- `tool/model_zip.py` builds Q8 packages; the app lists them beside Q2 - Q4.
 - A `port` setting (Settings, Server card; 11434 by default, `--port` overrides it for a run): a new port is served at
   once, requests in flight finish on the old one, and the dashboard follows.
 - A model alias (`model_alias`, `current` by default, empty for none) that `/v1/models` lists beside the loaded
@@ -15,6 +25,7 @@ settings, packages or the engine protocol.
 
 ### Changed
 
+- Slots grown beside a resident model stop where they fit: past the context's minimum the KV pages grow with them.
 - The Model page is a row per model with a cell per quant (size colored by fit, installed, loaded or a download's
   progress) and the selected package's details and actions beside them.
 - DeepSeek V4.1 Flash packages fit a PC as QFN's do (their weights in RAM plus VRAM), no longer as a dense model's
