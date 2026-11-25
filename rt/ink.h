@@ -337,12 +337,14 @@ struct Model {
         CK(cudaGetDevice(&d0));
         CK(cudaSetDevice(g->device));
         CK(cudaMemcpy(xs, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice));
-        for (int l = std::max(l0, CS); l < std::min(l1, CE); l++)   // each gate's gain rows, then its forget rows
+        for (int l = std::max(l0, CS); l < std::min(l1, CE); l++)   // each gate's gain rows, then its forget rows (f32 or bf16)
             for (int c = 0; c < 4; c++) {
-                float* dst = gfw + ((size_t)(l - CS) * 4 + c) * 2 * D * RANK;
-                CK(cudaMemcpy(dst, L[l].gain[c].p, (size_t)D * RANK * 4, cudaMemcpyDeviceToDevice));
-                CK(cudaMemcpy(dst + (size_t)D * RANK, L[l].forget[c].p, (size_t)D * RANK * 4, cudaMemcpyDeviceToDevice));
-                L[l].gf[c] = { (const uint8_t*)dst, fb::T_F32, (size_t)RANK * 4, RANK, 2 * D };
+                const Wt& gn = L[l].gain[c];
+                const size_t n = (size_t)D * gn.ld;
+                uint8_t* dst = (uint8_t*)gfw + ((size_t)(l - CS) * 4 + c) * 2 * D * RANK * 4;
+                CK(cudaMemcpy(dst, gn.p, n, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(dst + n, L[l].forget[c].p, n, cudaMemcpyDeviceToDevice));
+                L[l].gf[c] = { dst, gn.type, gn.ld, RANK, 2 * D };
             }
         CK(cudaSetDevice(d0));
         enorm.resize(D);
@@ -514,17 +516,26 @@ struct Model {
         ink_route(lg, fp(lw.bias), rscale, gs + NE, T, ids, wts, xl.dslot, ng, gslot, goff, rows, pos, nmiss, st);
         const int A = T * TOPK, gmax = std::min({ A, (int)xl.ex.size(), NE });
         const bool mma = T >= MMA_T;   // many rows an expert: each expert's weights read once, on the tensor cores
-        cu_quant(xl.tg, xf, T, D, act);
-        if (mma)
-            cu_mma_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, T, act, gu, 2 * FF, D);
-        else
-            cu_gemv_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
+        if (xl.tg == fb::T_BF16) {
+            ink_gemv_bf16_grouped(xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, xf, gu, 2 * FF, D, st);
+        } else {
+            cu_quant(xl.tg, xf, T, D, act);
+            if (mma)
+                cu_mma_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, T, act, gu, 2 * FF, D);
+            else
+                cu_gemv_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
+        }
         ink_situ(gu, hh, ids, pos, gs, beta, lbeta, T, st);
-        cu_quant(xl.td, hh, A, FF, act);
-        if (mma)
-            cu_mma_grouped(xl.td, xl.slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, T, act, yd, D, FF);
-        else
-            cu_gemv_grouped(xl.td, xl.slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
+        const uint8_t* wd = xl.slab + 2 * FF * xl.ldg;
+        if (xl.td == fb::T_BF16) {
+            ink_gemv_bf16_grouped(wd, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, hh, yd, D, FF, st);
+        } else {
+            cu_quant(xl.td, hh, A, FF, act);
+            if (mma)
+                cu_mma_grouped(xl.td, wd, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, T, act, yd, D, FF);
+            else
+                cu_gemv_grouped(xl.td, wd, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
+        }
         ink_fres(yd, pos, wts, yg, ring_at(vv, CF_), sR, fp(lw.fconv), s1, cur, T, md, st);
         ink_keep(kr, vr, ao, yg, ring_at(vv, 0), sR, T, md, st);
 
@@ -836,7 +847,7 @@ struct Pipe {
                     edge(down, bd);
                     Job* bu = copy(*m, C_RESIDUAL, l, 1, m->blk + b * S, hb, (size_t)T * D * 4);
                     edge(bd, bu);
-                    edge(bu, prev);
+                    edge(prev, bu);
                     prev = bu;
                 }
                 if (src == stages[0]) {

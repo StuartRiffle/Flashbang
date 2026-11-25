@@ -690,6 +690,44 @@ __global__ void __launch_bounds__(256) k_sgemm(const float* W, const float* X, f
                 Y[(size_t)(m0 + tm + i) * N + n0 + tn + j] = acc[i][j];
 }
 
+// bf16 experts (Q8's last layers): a block 8 output rows of group z (a warp each), its activation rows 4 at a time,
+// each lane 8 weights a step (K % 8 == 0)
+__global__ void k_gemv_bf16_g(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
+                              const float* X, float* Y, int N, int K) {
+    const int z = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31, n = blockIdx.x * 8 + w;
+    if (z >= *ng || n >= N)
+        return;
+
+    const __nv_bfloat16* wr = (const __nv_bfloat16*)(W + (size_t)gslot[z] * wstride + (size_t)n * ldw);
+    const int p1 = off[z + 1];
+    for (int pb = off[z]; pb < p1; pb += 4) {
+        const int np = min(4, p1 - pb);
+        const float* x[4];
+        for (int r = 0; r < 4; r++)
+            x[r] = X + (size_t)(r < np ? rows ? rows[pb + r] : pb + r : 0) * K;
+        float acc[4] = {};
+        for (int k = l * 8; k < K; k += 256) {
+            const uint4 raw = *(const uint4*)(wr + k);
+            const __nv_bfloat162* h2 = (const __nv_bfloat162*)&raw;
+            float wf[8];
+            for (int i = 0; i < 4; i++) {
+                const float2 f = __bfloat1622float2(h2[i]);
+                wf[2 * i] = f.x;
+                wf[2 * i + 1] = f.y;
+            }
+            for (int r = 0; r < np; r++) {
+                const float4 a = *(const float4*)(x[r] + k), b = *(const float4*)(x[r] + k + 4);
+                acc[r] += wf[0] * a.x + wf[1] * a.y + wf[2] * a.z + wf[3] * a.w + wf[4] * b.x + wf[5] * b.y + wf[6] * b.z + wf[7] * b.w;
+            }
+        }
+        for (int r = 0; r < np; r++) {
+            const float s = warp_sum(acc[r]);
+            if (!l)
+                Y[(size_t)(pb + r) * N + n] = s;
+        }
+    }
+}
+
 __global__ void k_softcap(float* lg, int rows, int nv, int nvu, float cap) {
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * nv)
@@ -764,4 +802,9 @@ void ink_softcap(float* lg, int rows, int nv, int nvu, float cap, cudaStream_t s
 
 void ink_sgemm(const float* W, const float* X, float* Y, int M, int N, int K, cudaStream_t st) {
     cu_launch(k_sgemm, dim3((N + 63) / 64, (M + 63) / 64), 256, 0, st, W, X, Y, M, N, K);
+}
+
+void ink_gemv_bf16_grouped(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows, int gmax,
+                           const float* X, float* Y, int N, int K, cudaStream_t st) {
+    cu_launch(k_gemv_bf16_g, dim3((N + 7) / 8, gmax), 256, 0, st, W, ldw, wstride, ng, gslot, off, rows, X, Y, N, K);
 }

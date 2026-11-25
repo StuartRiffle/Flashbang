@@ -67,3 +67,6 @@ void ink_keep(const float* k, const float* v, const float* ao, const float* yg, 
 void ink_softcap(float* lg, int rows, int nv, int nvu, float cap, cudaStream_t st);
 // Y[M][N] = X[M][K] W[N][K]^T with f32 weights, tiled for many rows (K % 16 == 0)
 void ink_sgemm(const float* W, const float* X, float* Y, int M, int N, int K, cudaStream_t st);
+// cu_gemv_grouped for bf16 experts (fbcu has no kernel for them), on f32 activation rows X
+void ink_gemv_bf16_grouped(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows, int gmax,
+                           const float* X, float* Y, int N, int K, cudaStream_t st);
