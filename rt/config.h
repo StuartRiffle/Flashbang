@@ -154,7 +154,7 @@ struct Config {
             "the bundled vision encoder: images in chat requests; its weights and workspace take VRAM from its GPU (vision_gpu): from "
             "QFN's expert cache, from a dense model's slots");
         add("vision_max_tokens", "1024", "restart", "Model and server", "int", "",
-            "the largest image, in tokens (2 x 2 patches of 16 pixels each); the front end scales bigger ones down");
+            "the largest image, in tokens (2 x 2 patches of 16 pixels each; Inkling's of 20); the front end scales bigger ones down");
         add("vision_gpu", "-1", "restart", "Model and server", "int", "",
             "the GPU the vision encoder runs on, between that GPU's steps (-1: the one with the most SMs)");
         add("stats", "", "restart", "Model and server", "str", "",

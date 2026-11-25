@@ -546,7 +546,12 @@ tokens.
   sides multiples of 32, up to `vision_max_tokens`), expands each `<|image_pad|>` to nx x ny pads and sends the RGB.
   The encoder (Qwen3-VL ViT, 27 blocks of 1152, 2 x 2 merger to the model's width) runs as a step on `vision_gpu`;
   its rows replace the pads' embeddings. Positions: an image's tokens share t and add (row, column); text after it
-  continues max(nx, ny) later.
+  continues max(nx, ny) later. The front end picks the plan and pad token by the chat template (`vision::Kind`).
+  DeepSeek's: 2.3. Inkling's (`rt/ink_vision.h`, llama.cpp's inkling2v): the image as it is (resized only past
+  `vision_max_tokens`, to sides of multiples of 40), its `<|unused_200054|>` (after `<|content_image|>`) expanded to
+  (w / 40) x (h / 40) pads, rounded up; the encoder pads it right and bottom (a ViT of 23 blocks of 1024 over 20 x 20
+  patches with a CLS token, 2-D rotary embedding and layer scales; a 2 x 2 merge and a GELU MLP to 2304), and the text
+  model takes its rows as they are, at consecutive positions.
 - **UI** (`ui/`, plain JS modules, Canvas 2D / WebGL 2, no build step; the front end embeds the files at build
   time): timeline of every lane, the experts' marks and the KV store's copies and files, load strip (right-click: the
   pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;
