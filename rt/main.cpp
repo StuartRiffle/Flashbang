@@ -106,11 +106,13 @@ struct InkArch {
     static constexpr bool qfn = false, dsf = false, ink = true;
     static constexpr const char* kind = "ink";
     static constexpr int NL = ink::NL, NE = ink::NE, TOPK = ink::TOPK, NV = ink::NV, D = ink::D, DONE = ink::DONE;
-    // a token's K and V rows of the 48 visits; a slot's convolution rings
-    static size_t token_bytes(int kvt) { return (size_t)ink::NVIS * 2 * ink::KVD * kv_bytes(kvt); }
+    // a token's K and V rows of the 8 global visits; a slot's window rings (40 visits) and convolution rings
+    static size_t token_bytes(int kvt) { return (size_t)(ink::NVIS - ink::Model::windows_before(ink::NVIS)) * 2 * ink::KVD * kv_bytes(kvt); }
     static size_t page_extra() { return 0; }
-    static size_t slot_bytes(int, int) { return (size_t)ink::NVIS * ink::NRB * 4; }
-    static size_t slot_auto(int sfmt, int kvt, int ndev) { return (slot_bytes(sfmt, kvt) + 3 * KP * token_bytes(kvt)) / ndev; }
+    static size_t slot_bytes(int, int kvt) {
+        return (size_t)ink::NVIS * ink::NRB * 4 + (size_t)ink::Model::windows_before(ink::NVIS) * ink::NWB * kv_bytes(kvt);
+    }
+    static size_t slot_auto(int sfmt, int kvt, int ndev) { return (slot_bytes(sfmt, kvt) + 12 * KP * token_bytes(kvt)) / ndev; }
     // a stage boundary outside the loop: its passes share their layers' weights
     static bool cut_ok(const Model&, int b) { return b <= ink::CS || b >= ink::CE; }
     static const char* gemv_weight() { return "attn_q"; }
@@ -1363,8 +1365,8 @@ int main(int argc, char** argv) {
         }
 
         const bool more_slots = slots <= 0;
-        if (slots <= 0)
-            slots = auto_slots();
+        if (slots <= 0)   // INK: from 2, as many as fit beside every expert (grow_slots)
+            slots = A::ink ? 2 : auto_slots();
         set_n2();
         for (auto& [name, t] : tc.model.t)
             if (TensorCache::dense(name))
@@ -1470,9 +1472,14 @@ int main(int argc, char** argv) {
         if (more_slots)
             grow_slots();
 
-        // the residency: the hottest experts that fit
+        // the residency: the hottest experts that fit (INK: every expert, or nothing runs)
         cap = caps();
         xc.fill(gpu_of(), cap, true);
+        if (A::ink && xc.resident() < A::NL * A::NE) {
+            fprintf(stderr, "%s needs every expert on the GPUs: %d of %d fit; more GPUs, fewer slots or a smaller context (or quant)\n",
+                    info->name, xc.resident(), A::NL * A::NE);
+            return 1;
+        }
         spark_fill();
         for (int l = 0; l < A::NL; l++)
             xc.L[l].gpu = stage_of(l);

@@ -11,8 +11,9 @@
 //   position), clipped q and k, normed v, causal short convolutions on k, v and the output, a sigmoid output gate
 //   MoE: 8 of 128 experts by sigmoid scores with a bias, SiTU (softcapped SwiGLU), NVFP4 experts' per-expert scales
 //   logits = 30 tanh(W_out RMSNorm(mix(blocks, x)) / 30)
-// The state of a slot: each visit's convolution ring (positional, as DSF's windows). A KV page holds every visit's K
-// and V rows of its 128 positions.
+// The state of a slot: each window visit's K and V ring and each visit's convolution ring (positional, as DSF's
+// windows: a rejected token's rows are overwritten when it runs again). A KV page holds the global visits' K and V rows
+// of its 128 positions.
 #include "qfn.h"
 #include "ink_ops.h"
 #include "../model/inkling-2-mini.h"
@@ -30,7 +31,8 @@ using XCache = ExpertCacheT<NL, NE, FF, D>;
 
 constexpr int TMAX = MT, LMAX = MS;   // tokens, logit rows a step
 constexpr int NBLK = NL / BLK;        // block inputs at most (x0, x6, x12, x18)
-constexpr int NVB = 2 * KP * KVD;     // a page's K and V elements of one visit
+constexpr int NVB = 2 * KP * KVD;     // a page's K and V elements of one global visit
+constexpr int NWB = INK_RING * 2 * KVD;   // a slot's ring elements of one window visit
 constexpr int NRB = INK_NCR * NCH;    // a slot's convolution ring floats of one visit
 constexpr int CK_ = 0, CV_ = KVD, CO_ = 2 * KVD, CF_ = 2 * KVD + D;   // the ring's channel offsets: k, v, attention, FFN
 
@@ -95,10 +97,13 @@ struct Model {
 
     // ---- the sequence state of nslot slots (wave 0's; strides in elements)
     float* ring = nullptr;   // the convolution rings [slot][visit][INK_NCR][NCH]
-    void* kvp = nullptr;     // [page][visit][K, V][KP][KVD], format kvt
+    void* wkv = nullptr;     // the window visits' K and V rings [slot][window visit][INK_RING][K, V][KVD], format kvt
+    void* kvp = nullptr;     // [page][global visit][K, V][KP][KVD], format kvt
     int kvt = KV_F16;
     int sfmt = 2, n2 = 0, nbuf = 2;   // (no recurrent state buffers: the rings are positional)
-    size_t sR = 0;                    // per slot: ring floats
+    size_t sR = 0, sW = 0;            // per slot: convolution ring floats, K / V ring elements
+    int vidx[NVIS] = {};              // a visit's index among the stage's window visits, or its global ones
+    int nwin = 0, nglob = 0;
     bool has_mtp = false;
     vector<int> dvoc;
 
@@ -117,6 +122,8 @@ struct Model {
     Model(TensorCache& t, GpuLane* gl, CpuLane* c, XCache* x_, int a_, int b_, int ns) : tc(t), g(gl), cpu(c), xc(x_), l0(a_), l1(b_), nslot(ns) {
         v0 = visit_of(l0, 0);
         v1 = l1 >= NL ? NVIS : visit_of(l1, 0);
+        for (int vv = v0; vv < v1; vv++)
+            vidx[vv] = global_layer(layer_of(vv)) ? nglob++ : nwin++;
     }
 
     // the first visit of layer l in pass p
@@ -133,14 +140,18 @@ struct Model {
 
     static auto space_dv(Space* sp) { return qfn::Model::space_dv(sp); }
 
-    void sizes() { sR = (size_t)nvis() * NRB; }
+    void sizes() {
+        sR = (size_t)nvis() * NRB;
+        sW = (size_t)nwin * NWB;
+    }
 
-    size_t page_elems() const { return (size_t)nvis() * NVB; }
+    size_t page_elems() const { return (size_t)nglob * NVB; }
 
     template <class F> void state_buffers(F dv) {
         sizes();
         const size_t kb = kv_bytes(kvt);
         ring = dv(nslot * sR + 1, "Convolution rings");
+        wkv = dv((nslot * sW * kb + 3) / 4 + 1, "KV cache: window rings");
         kvp = dv(((size_t)npage * page_elems() * kb + 3) / 4 + 1, "KV cache");
     }
 
@@ -150,6 +161,7 @@ struct Model {
         kvt = w0.kvt;
         sizes();
         ring = w0.ring;
+        wkv = w0.wkv;
         kvp = w0.kvp;
     }
 
@@ -396,6 +408,11 @@ struct Model {
     }
 
     float* ring_at(int vv, int ch) const { return ring + (size_t)(vv - v0) * NRB + ch; }
+    InkKV kv_of(int vv) const {
+        if (global_layer(layer_of(vv)))
+            return { kvp, 0, nglob, vidx[vv], kvt };
+        return { (uint8_t*)wkv + (size_t)vidx[vv] * NWB * kv_bytes(kvt), sW, 0, 0, kvt };
+    }
     static const float* fp(const Wt& t) { return (const float*)t.p; }
 
     // x = x - tanh(forget) x + tanh(gain) msg, with layer l's gate c
@@ -471,8 +488,8 @@ struct Model {
         ink_conv_keep(kr, KVD, ring_at(vv, CK_), sR, T, md, st);
         ink_conv_keep(vr, KVD, ring_at(vv, CV_), sR, T, md, st);
         ink_qkvr(q, k, v, r, fp(lw.qclip), fp(lw.relclip), thr, rthr, eps, glob, lalpha, lfloor, T, md, st);
-        ink_kv_put(k, v, kvp, nvis(), vv - v0, kvt, T, md, st);
-        ink_attn(q, r, sink, fp(lw.relb), kvp, nvis(), vv - v0, kvt, glob, o, T, md, st);
+        ink_kv_put(k, v, kv_of(vv), T, md, st);
+        ink_attn(q, r, sink, fp(lw.relb), kv_of(vv), glob, o, T, md, st);
         op_sigmul(o, gate, (size_t)T * AH * HD, st);
         gemm(lw.wo, o, ao, T, st);
         ink_conv(ao, D, ring_at(vv, CO_), sR, fp(lw.oconv), nullptr, 1, s1, ac, T, md, st);
@@ -640,22 +657,33 @@ struct Model {
         }
     }
 
-    // ---- snapshots (rt/kvstore.h), in visit order so they restore under any split: a slot's convolution rings; a
-    // page's K and V rows of every visit
+    // ---- snapshots (rt/kvstore.h), in visit order so they restore under any split: a slot's convolution rings, then
+    // its window rings; a page's K and V rows of every global visit
+
+    static int windows_before(int vv) {
+        int n = 0;
+        for (int u = 0; u < vv; u++)
+            n += !global_layer(layer_of(u));
+        return n;
+    }
 
     template <class Stages> static size_t snap_state(Stages& st0, int slot, uint8_t* h, vector<kvs::Piece>* ps) {
+        const size_t wb = (size_t)NWB * kv_bytes(st0[0]->kvt), cr = (size_t)NVIS * NRB * 4;
         if (ps)
-            for (auto* m : st0)
+            for (auto* m : st0) {
                 ps->push_back({ m->g->device, (uint8_t*)(m->ring + slot * m->sR), m->sR * 4, h + (size_t)m->v0 * NRB * 4 });
-        return (size_t)NVIS * NRB * 4;
+                ps->push_back({ m->g->device, (uint8_t*)m->wkv + slot * m->nwin * wb, m->nwin * wb, h + cr + windows_before(m->v0) * wb });
+            }
+        return cr + windows_before(NVIS) * wb;
     }
 
     template <class Stages> static size_t snap_page(Stages& st0, int page, uint8_t* h, vector<kvs::Piece>* ps) {
         const size_t kb = kv_bytes(st0[0]->kvt), vb = (size_t)NVB * kb;
         if (ps)
             for (auto* m : st0)
-                ps->push_back({ m->g->device, (uint8_t*)m->kvp + (size_t)page * m->page_elems() * kb, m->nvis() * vb, h + m->v0 * vb });
-        return NVIS * vb;
+                ps->push_back({ m->g->device, (uint8_t*)m->kvp + (size_t)page * m->page_elems() * kb, m->nglob * vb,
+                                h + (m->v0 - windows_before(m->v0)) * vb });
+        return (NVIS - windows_before(NVIS)) * vb;
     }
 };
 

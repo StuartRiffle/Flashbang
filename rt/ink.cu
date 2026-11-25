@@ -232,25 +232,27 @@ __global__ void k_qkvr(float* q, float* k, float* v, float* r, const float* qc, 
     }
 }
 
-__device__ __forceinline__ size_t kv_at(const Meta* m, int g, int p, int nvis, int vi, int which) {
+__device__ __forceinline__ size_t kv_at(const Meta* m, int g, int p, const InkKV& c, int which) {
+    if (c.rstride)
+        return m->sslot[g] * c.rstride + ((size_t)(p % INK_RING) * 2 + which) * KVD;
     const int pg = m->page[m->poff[g] + p / KP];
-    return ((size_t)pg * nvis * 2 + vi * 2 + which) * KP * KVD + (size_t)(p % KP) * KVD;
+    return (((size_t)pg * c.npv + c.vi) * 2 + which) * KP * KVD + (size_t)(p % KP) * KVD;
 }
 
-__global__ void k_kv_put(const float* k, const float* v, void* kv, int nvis, int vi, int kvt, int T, const Meta* m) {
+__global__ void k_kv_put(const float* k, const float* v, InkKV c, int T, const Meta* m) {
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)T * KVD)
         return;
 
     const int t = (int)(i / KVD), e = (int)(i % KVD), g = m->tseg[t];
-    stk(kv, kv_at(m, g, m->pos[t], nvis, vi, 0) + e, kvt, k[i]);
-    stk(kv, kv_at(m, g, m->pos[t], nvis, vi, 1) + e, kvt, v[i]);
+    stk(c.kv, kv_at(m, g, m->pos[t], c, 0) + e, c.kvt, k[i]);
+    stk(c.kv, kv_at(m, g, m->pos[t], c, 1) + e, c.kvt, v[i]);
 }
 
 // a block (4 warps) a token and KV head: its G query heads; the keys spread over the warps, an online softmax each,
 // merged at the end with the virtual sink
-__global__ void k_attn(const float* q, const float* r, const float* sink, const float* rel, const void* kv, int nvis, int vi, int kvt,
-                       bool global, float* out, int T, const Meta* m) {
+__global__ void k_attn(const float* q, const float* r, const float* sink, const float* rel, InkKV c, bool global, float* out, int T,
+                       const Meta* m) {
     __shared__ float tab[G][EXT];
     __shared__ float wm[4][G], wl[4][G], wacc[4][G][HD];
     const int t = blockIdx.x, kh = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31;
@@ -282,11 +284,11 @@ __global__ void k_attn(const float* q, const float* r, const float* sink, const 
     }
 
     for (int j = j0 + w; j <= p; j += 4) {
-        const size_t ko = kv_at(m, g, j, nvis, vi, 0) + kh * HD, vo = kv_at(m, g, j, nvis, vi, 1) + kh * HD;
+        const size_t ko = kv_at(m, g, j, c, 0) + kh * HD, vo = kv_at(m, g, j, c, 1) + kh * HD;
         float kk[4], vv[4];
         for (int i = 0; i < 4; i++) {
-            kk[i] = ldk(kv, ko + l + 32 * i, kvt);
-            vv[i] = ldk(kv, vo + l + 32 * i, kvt);
+            kk[i] = ldk(c.kv, ko + l + 32 * i, c.kvt);
+            vv[i] = ldk(c.kv, vo + l + 32 * i, c.kvt);
         }
         const int d = p - j;
         for (int h = 0; h < G; h++) {
@@ -497,13 +499,13 @@ void ink_qkvr(float* q, float* k, float* v, float* r, const float* qc, const flo
     cu_launch(k_qkvr, T, 256, 0, st, q, k, v, r, qc, rc, thr, rthr, eps, global, alpha, floor_, T, m);
 }
 
-void ink_kv_put(const float* k, const float* v, void* kv, int nvis, int vi, int kvt, int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_kv_put, blocks((size_t)T * KVD, 256), 256, 0, st, k, v, kv, nvis, vi, kvt, T, m);
+void ink_kv_put(const float* k, const float* v, InkKV kv, int T, const Meta* m, cudaStream_t st) {
+    cu_launch(k_kv_put, blocks((size_t)T * KVD, 256), 256, 0, st, k, v, kv, T, m);
 }
 
-void ink_attn(const float* q, const float* r, const float* sink, const float* rel, const void* kv, int nvis, int vi, int kvt, bool global,
-              float* out, int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_attn, dim3(T, AKV), 128, 0, st, q, r, sink, rel, kv, nvis, vi, kvt, global, out, T, m);
+void ink_attn(const float* q, const float* r, const float* sink, const float* rel, InkKV kv, bool global, float* out, int T, const Meta* m,
+              cudaStream_t st) {
+    cu_launch(k_attn, dim3(T, AKV), 128, 0, st, q, r, sink, rel, kv, global, out, T, m);
 }
 
 void ink_route(const float* lg, const float* b, float scale, const float* ds, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot,
