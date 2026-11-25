@@ -54,6 +54,7 @@ struct Model {
         Wt qclip, relclip, relb, kconv, vconv, oconv, fconv;
         Wt res_q, ffn_res_q, ffn_norm, router, bias;
         Wt msg_q, down[4], gain[4], forget[4];   // loop layers: the message queries, the q, k, v and FFN gates
+        Wt gf[4];                                // a gate's gain and forget rows together (gfw)
     };
 
     TensorCache& tc;
@@ -71,6 +72,7 @@ struct Model {
     Layer L[NL];
     Wt out_norm, out, out_res_q;
     float* xs = nullptr;   // per layer: the experts' gate/up and down scales, [NL][2][NE] (1 without)
+    float* gfw = nullptr;  // the loop gates' gain and forget rows, [layer][gate][2 D][RANK]: one GEMV
     vector<float> enorm;   // the embedding's norm (host: the CPU embeds)
 
     // ---- device workspace (this wave's), rows of up to TMAX + 2 tokens
@@ -80,9 +82,9 @@ struct Model {
     float* bank;                 // the previous pass's last block input and output [2][T2][D]
     float* msg;                  // the messages [4][T2][D]
     float* xin;                  // the attention's q, k, v inputs [3][T2][D]
-    float *cat, *gd, *gg, *gf;   // a loop gate's input, its rank-64 rows, gain and forget
-    float *q, *kr, *vr, *k, *v, *r, *gate, *sink, *kt, *vt, *o, *ao, *ac;
-    float *xf, *lg, *wts, *gu, *hh, *yd, *yg, *yc;
+    float *cat, *gd, *gg;        // a loop gate's input, its rank-64 rows, its gain and forget rows
+    float *q, *kr, *vr, *r, *gate, *sink, *kt, *vt, *o, *ao;
+    float *xf, *lg, *wts, *gu, *hh, *yd, *yg;
     int *ids, *pos, *rows, *ng, *gslot, *goff, *nmiss;
     float *hb, *mh;   // the head's rows: the logit rows' blocks and stream, their mix
     float* logits = nullptr;
@@ -116,6 +118,7 @@ struct Model {
     GraphCache graphs;
 
     static constexpr int ER = 16;                     // embedding rows per work item
+    static constexpr int MMA_T = 64;                  // tokens a step from which the experts run on the tensor cores
     static constexpr size_t A2 = (TMAX + 2) * TOPK;   // routing entries
     static constexpr size_t CARRY = 1 + NBLK;         // rows a token carries over a stage boundary: cur, the blocks
 
@@ -185,13 +188,10 @@ struct Model {
         xin = dv(3 * T2 * D, "workspace: attention inputs");
         cat = dv(T2 * 2 * D, "workspace: gate input");
         gd = dv(T2 * RANK, "workspace: gate rank");
-        gg = dv(T2 * D, "workspace: gain");
-        gf = dv(T2 * D, "workspace: forget");
+        gg = dv(T2 * 2 * D, "workspace: gain and forget");
         q = dv(T2 * AH * HD, "workspace: q");
         kr = dv(T2 * KVD, "workspace: k raw");
         vr = dv(T2 * KVD, "workspace: v raw");
-        k = dv(T2 * KVD, "workspace: k");
-        v = dv(T2 * KVD, "workspace: v");
         r = dv(T2 * AH * NREL, "workspace: r");
         gate = dv(T2 * AH * HD, "workspace: gate");
         sink = dv(T2 * AH, "workspace: sink");
@@ -199,11 +199,11 @@ struct Model {
         vt = dv(T2 * AKV * NC, "workspace: v taps");
         o = dv(T2 * AH * HD, "workspace: o");
         ao = dv(T2 * D, "workspace: ao");
-        ac = dv(T2 * D, "workspace: ac");
         xf = dv(T2 * D, "workspace: xf");
         lg = dv(T2 * NE, "workspace: lg");
         yg = dv(T2 * D, "workspace: yg");
-        yc = dv(T2 * D, "workspace: yc");
+        if (l0 < CE && l1 > CS)
+            gfw = dv((size_t)(CE - CS) * 4 * 2 * D * RANK, "Loop gates");
         if (l1 == NL) {
             logits = dv((LMAX + 2) * (size_t)NV, "Logits");
             hb = dv((NBLK + 1) * LMAX * (size_t)D, "workspace: hb");
@@ -336,6 +336,13 @@ struct Model {
         CK(cudaGetDevice(&d0));
         CK(cudaSetDevice(g->device));
         CK(cudaMemcpy(xs, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice));
+        for (int l = std::max(l0, CS); l < std::min(l1, CE); l++)   // each gate's gain rows, then its forget rows
+            for (int c = 0; c < 4; c++) {
+                float* dst = gfw + ((size_t)(l - CS) * 4 + c) * 2 * D * RANK;
+                CK(cudaMemcpy(dst, L[l].gain[c].p, (size_t)D * RANK * 4, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(dst + (size_t)D * RANK, L[l].forget[c].p, (size_t)D * RANK * 4, cudaMemcpyDeviceToDevice));
+                L[l].gf[c] = { (const uint8_t*)dst, fb::T_F32, (size_t)RANK * 4, RANK, 2 * D };
+            }
         CK(cudaSetDevice(d0));
         enorm.resize(D);
         m.get("token_embd_norm.weight").read(0, D * 4, enorm.data());
@@ -364,7 +371,7 @@ struct Model {
     // nothing to clear: every state row is written before it is read
     void reset(int, cudaStream_t) {}
 
-    // ---- CUDA graphs: keys visit * 8 + job (0 the visit), the head NVIS * 8
+    // ---- CUDA graphs: the stage's visits STAGE (each visit vv * 8 when a prompt chunk chains them), the head NVIS * 8
 
     void clear_graphs() { graphs.clear(); }
 
@@ -377,10 +384,16 @@ struct Model {
         graphs.run((uint64_t)key << 16 | T, st, f, key % 1024);
     }
 
+    static constexpr int STAGE = NVIS * 8 + 1;
+
+    void visits(int T, cudaStream_t st) {
+        for (int vv = v0; vv < v1; vv++)
+            visit(vv, T, st);
+    }
+
     void prepare_graphs(int T, cudaStream_t st) {
         graphs.preparing = true;
-        for (int vv = v0; vv < v1; vv++)
-            run(vv * 8, T, st, [&](cudaStream_t sq) { visit(vv, T, sq); });
+        run(STAGE, T, st, [&](cudaStream_t sq) { visits(T, sq); });
         if (l1 == NL && T <= LMAX) {
             run(NVIS * 8, T, st, [&](cudaStream_t sq) { head(T, sq); });
             run(NVIS * 8 + 6, T, st, [&](cudaStream_t sq) { head_cand(T, sq); });
@@ -415,14 +428,13 @@ struct Model {
     }
     static const float* fp(const Wt& t) { return (const float*)t.p; }
 
-    // x = x - tanh(forget) x + tanh(gain) msg, with layer l's gate c
-    void control(int l, int c, float* x, const float* m, int T, cudaStream_t st) {
+    // x = x - tanh(forget) x + tanh(gain) msg with layer l's gate c, then RMS-normed with nw (if given)
+    void control(int l, int c, float* x, const float* m, const float* nw, int T, cudaStream_t st) {
         Layer& lw = L[l];
         ink_gate_in(x, m, cat, T, st);
         gemm(lw.down[c], cat, gd, T, st);
-        gemm(lw.gain[c], gd, gg, T, st);
-        gemm(lw.forget[c], gd, gf, T, st);
-        ink_gate_out(x, m, gg, gf, T, st);
+        gemm(lw.gf[c], gd, gg, T, st);
+        ink_gate_out(x, m, gg, nw, eps, T, st);
     }
 
     // one visit: attention, then the FFN
@@ -443,86 +455,73 @@ struct Model {
             }
         }
         if (msgs)   // the q, k, v and FFN messages: a mix of the bank
-            ink_mix(bank, 1, S, bank + S, fp(lw.msg_q), 4, msg, S, T, st);
+            ink_mix(bank, 1, S, bank + S, fp(lw.msg_q), 4, msg, S, InkNorm{}, T, st);
 
-        // the attention's inputs: the depth mix (one for a window layer, q / k / v for a global one), the messages
+        // the attention's inputs: the depth mix (one for a window layer, q / k / v for a global one) and its norms; with
+        // messages the norms follow the gates
         float* xq = xin;
         float *xk = xin + S, *xv = xin + 2 * S;
+        const float* an[3] = { glob ? fp(lw.q_norm) : fp(lw.attn_norm), glob ? fp(lw.k_norm) : fp(lw.attn_norm),
+                               glob ? fp(lw.v_norm) : fp(lw.attn_norm) };
+        const InkNorm mn = msgs ? InkNorm{} : InkNorm{ { an[0], an[1], an[2] }, eps };
         if (l > 0)
-            ink_mix(blk, nb, S, cur, fp(lw.res_q), glob ? 3 : 1, xin, S, T, st);
-        else
-            op_copy(xin, cur, (size_t)T * D, st);
-        const bool same = !glob && !msgs;
-        if (!same && !glob) {
-            op_copy(xk, xq, (size_t)T * D, st);
-            op_copy(xv, xq, (size_t)T * D, st);
-        }
-        if (msgs)
+            ink_mix(blk, nb, S, cur, fp(lw.res_q), glob ? 3 : 1, xin, S, mn, T, st);
+        else   // layer 0: its input as it is (a window layer outside the loop)
+            op_rms(cur, D, xin, D, an[0], 1, T, D, eps, st);
+        if (msgs) {
+            if (!glob) {
+                op_copy(xk, xq, (size_t)T * D, st);
+                op_copy(xv, xq, (size_t)T * D, st);
+            }
             for (int c = 0; c < 3; c++)
-                control(l, c, xin + c * S, msg + c * S, T, st);
-        if (glob) {
-            op_rms(xq, D, xq, D, fp(lw.q_norm), 1, T, D, eps, st);
-            op_rms(xk, D, xk, D, fp(lw.k_norm), 1, T, D, eps, st);
-            op_rms(xv, D, xv, D, fp(lw.v_norm), 1, T, D, eps, st);
-        } else {
-            for (int c = 0; c < (same ? 1 : 3); c++)
-                op_rms(xin + c * S, D, xin + c * S, D, fp(lw.attn_norm), 1, T, D, eps, st);
-            if (same)
-                xk = xv = xq;
+                control(l, c, xin + c * S, msg + c * S, an[c], T, st);
         }
+        if (!glob && !msgs)
+            xk = xv = xq;
 
-        // q, k, v, r, the gate and the sinks; k and v through their convolutions (global layers: with input taps)
+        // q, k, v, r, the gate and the sinks; k and v through their convolutions (global layers: with input taps) into
+        // the KV; the attention; its output through its convolution into the stream
         gemm(lw.wq, xq, q, T, st);
         gemm(lw.wgate, xq, gate, T, st, &lw.wq);
         gemm(lw.wrel, xq, r, T, st, &lw.wgate);
         gemm(lw.wsink, xq, sink, T, st, &lw.wrel);
-        gemm(lw.wk, xk, kr, T, st);
+        gemm(lw.wk, xk, kr, T, st, xk == xq ? &lw.wrel : nullptr);
         gemm(lw.wv, xv, vr, T, st, xv == xk ? &lw.wk : nullptr);
         if (glob) {
             gemm(lw.kproj, xk, kt, T, st);
             gemm(lw.vproj, xv, vt, T, st);
         }
         const float s1 = 1.f / sqrtf((float)NC + 1), s2 = 1.f / sqrtf(2.f * NC + 1);
-        ink_conv(kr, KVD, ring_at(vv, CK_), sR, fp(lw.kconv), glob ? kt : nullptr, AKV, glob ? s2 : s1, k, T, md, st);
-        ink_conv(vr, KVD, ring_at(vv, CV_), sR, fp(lw.vconv), glob ? vt : nullptr, AKV, glob ? s2 : s1, v, T, md, st);
-        ink_conv_keep(kr, KVD, ring_at(vv, CK_), sR, T, md, st);
-        ink_conv_keep(vr, KVD, ring_at(vv, CV_), sR, T, md, st);
-        ink_qkvr(q, k, v, r, fp(lw.qclip), fp(lw.relclip), thr, rthr, eps, glob, lalpha, lfloor, T, md, st);
-        ink_kv_put(k, v, kv_of(vv), T, md, st);
-        ink_attn(q, r, sink, fp(lw.relb), kv_of(vv), glob, o, T, md, st);
-        op_sigmul(o, gate, (size_t)T * AH * HD, st);
+        ink_kvq(kr, vr, ring_at(vv, CK_), sR, fp(lw.kconv), fp(lw.vconv), glob ? kt : nullptr, glob ? vt : nullptr, glob ? s2 : s1, q, r,
+                fp(lw.qclip), fp(lw.relclip), thr, rthr, eps, glob, lalpha, lfloor, kv_of(vv), T, md, st);
+        ink_attn(q, r, sink, fp(lw.relb), kv_of(vv), glob, gate, o, T, md, st);
         gemm(lw.wo, o, ao, T, st);
-        ink_conv(ao, D, ring_at(vv, CO_), sR, fp(lw.oconv), nullptr, 1, s1, ac, T, md, st);
-        ink_conv_keep(ao, D, ring_at(vv, CO_), sR, T, md, st);
+        const bool push = l % BLK == 0;   // a block's first layer: its input joins the blocks, the stream restarts
+        ink_ores(ao, ring_at(vv, CO_), sR, fp(lw.oconv), s1, cur, push ? blk + nb * S : nullptr, T, md, st);
 
-        // a block's first layer: its input joins the blocks and the stream restarts from the attention's output
-        if (l % BLK == 0) {
-            op_copy(blk + nb * S, cur, (size_t)T * D, st);
-            op_copy(cur, ac, (size_t)T * D, st);
-        } else {
-            op_add(cur, ac, (size_t)T * D, st);
-        }
-        const int nbf = nb + (l % BLK == 0);
-
-        // the FFN: its depth mix, message, norm, routing, the experts, the convolution, the residual
-        ink_mix(blk, nbf, S, cur, fp(lw.ffn_res_q), 1, xf, S, T, st);
+        // the FFN: its depth mix and norm (or message and norm), routing, the experts, the convolution, the residual
+        ink_mix(blk, nb + push, S, cur, fp(lw.ffn_res_q), 1, xf, S, msgs ? InkNorm{} : InkNorm{ { fp(lw.ffn_norm) }, eps }, T, st);
         if (msgs)
-            control(l, 3, xf, msg + 3 * S, T, st);
-        op_rms(xf, D, xf, D, fp(lw.ffn_norm), 1, T, D, eps, st);
+            control(l, 3, xf, msg + 3 * S, fp(lw.ffn_norm), T, st);
         gemm(lw.router, xf, lg, T, st);
         const XCache::Layer& xl = xc->L[l];
         const float* gs = xs + (size_t)l * 2 * NE;
         ink_route(lg, fp(lw.bias), rscale, gs + NE, T, ids, wts, xl.dslot, ng, gslot, goff, rows, pos, nmiss, st);
         const int A = T * TOPK, gmax = std::min({ A, (int)xl.ex.size(), NE });
+        const bool mma = T >= MMA_T;   // many rows an expert: each expert's weights read once, on the tensor cores
         cu_quant(xl.tg, xf, T, D, act);
-        cu_gemv_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
+        if (mma)
+            cu_mma_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, T, act, gu, 2 * FF, D);
+        else
+            cu_gemv_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
         ink_situ(gu, hh, ids, pos, gs, beta, lbeta, T, st);
         cu_quant(xl.td, hh, A, FF, act);
-        cu_gemv_grouped(xl.td, xl.slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
-        ink_moe_gather(yd, pos, wts, yg, T, st);
-        ink_conv(yg, D, ring_at(vv, CF_), sR, fp(lw.fconv), nullptr, 1, s1, yc, T, md, st);
-        ink_conv_keep(yg, D, ring_at(vv, CF_), sR, T, md, st);
-        op_add(cur, yc, (size_t)T * D, st);
+        if (mma)
+            cu_mma_grouped(xl.td, xl.slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, T, act, yd, D, FF);
+        else
+            cu_gemv_grouped(xl.td, xl.slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
+        ink_fres(yd, pos, wts, yg, ring_at(vv, CF_), sR, fp(lw.fconv), s1, cur, T, md, st);
+        ink_keep(kr, vr, ao, yg, ring_at(vv, 0), sR, T, md, st);
 
         // FB_INK_DUMP=<prefix> (with --graphs 0): each step's stream after visit vv into <prefix>.<T>.<vv>.f32, for
         // tool/ink_ref.py --dump
@@ -545,8 +544,7 @@ struct Model {
         for (int b = 0; b < NBLK; b++)
             op_gather_rows(blk + b * S, D, nlog, hb + b * LS, md, st);
         op_gather_rows(cur, D, nlog, hb + NBLK * LS, md, st);
-        ink_mix(hb, NBLK, LS, hb + NBLK * LS, fp(out_res_q), 1, mh, LS, nlog, st);
-        op_rms(mh, D, mh, D, fp(out_norm), 1, nlog, D, eps, st);
+        ink_mix(hb, NBLK, LS, hb + NBLK * LS, fp(out_res_q), 1, mh, LS, InkNorm{ { fp(out_norm) }, eps }, nlog, st);
         gemm(out, mh, logits, nlog, st);
         ink_softcap(logits, nlog, NV, NVU, cap, st);
     }
@@ -856,7 +854,13 @@ struct Pipe {
                 }
             }
 
-            Job* vj = gpu(*m, K_QSA, l, [m, vv, T](cudaStream_t q) { m->run(vv * 8, T, q, [=](cudaStream_t sq) { m->visit(vv, T, sq); }); });
+            Job* vj;
+            if (!after && !sig) {   // the stage's visits in one graph
+                vj = gpu(*m, K_QSA, l, [m, T](cudaStream_t q) { m->run(Model::STAGE, T, q, [=](cudaStream_t sq) { m->visits(T, sq); }); });
+                vv = m->v1 - 1;
+            } else {
+                vj = gpu(*m, K_QSA, l, [m, vv, T](cudaStream_t q) { m->run(vv * 8, T, q, [=](cudaStream_t sq) { m->visit(vv, T, sq); }); });
+            }
             enter(m, vj);
             edge(prev, vj);
             if (after)   // a prompt's next chunk: each visit after the chunk before's
@@ -869,8 +873,8 @@ struct Pipe {
                 };
                 edge(vj, t);
             }
-            m->xc->n_hit += T * TOPK;
-            m->xc->n_all += T * TOPK;
+            m->xc->n_hit += (uint64_t)T * TOPK * (after || sig ? 1 : m->nvis());
+            m->xc->n_all += (uint64_t)T * TOPK * (after || sig ? 1 : m->nvis());
             prev = vj;
         }
 

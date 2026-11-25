@@ -910,8 +910,15 @@ template <int T> struct Stage {
     static constexpr size_t SMEM = (size_t)BN * LD + (size_t)(2 * BM + BN) * LDS + 4 * (2 * (FA + FM) + FW);
 };
 
-template <int T> __global__ void __launch_bounds__(NT)
-    k_mma(const uint8_t* __restrict__ W, size_t ldw, CuAct a, float* __restrict__ C, int M, int N, int K) {
+// grouped (MoE experts, k_mma<T, true>): block z takes group z < *ng, its rows off[z] .. off[z + 1] (activation rows
+// rows[p], or p if rows is null), weights at W + gslot[z] * wstride, output rows C[p]; no split K
+struct Groups {
+    const int *ng, *gslot, *off, *rows;
+    size_t wstride;
+};
+
+template <int T, bool GR = false> __global__ void __launch_bounds__(NT)
+    k_mma(const uint8_t* __restrict__ W, size_t ldw, CuAct a, float* __restrict__ C, int M, int N, int K, Groups gp = {}) {
     using F = Fmt<T>;
     using S = Stage<T>;
     constexpr int G = F::G, QK = F::QK, BY = F::BY, FL = S::FL, FS = S::FS;
@@ -922,12 +929,25 @@ template <int T> __global__ void __launch_bounds__(NT)
     int* sWi = (int*)(sWm + (F::MIN ? BN * BK / G : 0));
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 2, wn = warp & 3, g = lane >> 2, t = lane & 3;
     const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN, nc = K / 32;
+    int rb = 0;   // grouped: the group's first position
+    if (GR) {
+        const int z = blockIdx.z;
+        if (z >= *gp.ng)
+            return;
+        rb = gp.off[z];
+        M = gp.off[z + 1] - rb;
+        if (m0 >= M)
+            return;
+        W += (size_t)gp.gslot[z] * gp.wstride;
+    }
+    auto arow = [&](int r) { return GR ? (gp.rows ? gp.rows[rb + r] : rb + r) : r; };
 
     // split-K: block z takes the whole units (raw stages and scale spans) [z nu / KS, (z + 1) nu / KS), its partial
     // sums to C + z M N
     constexpr int US = (S::SK > FL ? S::SK : FL) / BK;
-    const int nu = K / BK / US, it0 = blockIdx.z * nu / gridDim.z * US, it1 = (blockIdx.z + 1) * nu / gridDim.z * US;
-    if (gridDim.z > 1)
+    const int kz = GR ? 0 : blockIdx.z, kn = GR ? 1 : gridDim.z;
+    const int nu = K / BK / US, it0 = kz * nu / kn * US, it1 = (kz + 1) * nu / kn * US;
+    if (!GR && gridDim.z > 1)
         C += (size_t)blockIdx.z * M * N;
     const uint8_t* W0 = W + (size_t)n0 * ldw;
     const int wlead = (int)((uintptr_t)W0 & 15);
@@ -946,21 +966,21 @@ template <int T> __global__ void __launch_bounds__(NT)
         for (int u = 0; u < BM * BK / 16 / NT; u++) {
             const int r = tid / (BK / 16) + u * (NT * 16 / BK), cb = tid % (BK / 16);
             const bool ok = m0 + r < M;
-            cp16(dA + r * LDS + 16 * cb, a.q + (size_t)(ok ? m0 + r : 0) * K + k0 + 16 * cb, ok);
+            cp16(dA + r * LDS + 16 * cb, a.q + (size_t)arow(ok ? m0 + r : 0) * K + k0 + 16 * cb, ok);
         }
 
         float* df = sAf + buf * (S::FA + S::FM);
         for (int u = 0; u < BM * BK / 32 / NT; u++) {
             const int r = tid / (BK / 32) + u * (NT * 32 / BK), j = tid % (BK / 32);
             const bool ok = m0 + r < M;
-            cp4(df + r * (BK / 32) + j, a.s + (size_t)(ok ? m0 + r : 0) * nc + k0 / 32 + j, ok);
+            cp4(df + r * (BK / 32) + j, a.s + (size_t)arow(ok ? m0 + r : 0) * nc + k0 / 32 + j, ok);
         }
 
         if (F::MIN)
             for (int u = 0; u < BM * BK / G / NT; u++) {
                 const int r = tid / (BK / G) + u * (NT * G / BK), j = tid % (BK / G);
                 const bool ok = m0 + r < M;
-                cp4(df + S::FA + r * (BK / G) + j, a.m + (size_t)(ok ? m0 + r : 0) * (K / G) + k0 / G + j, ok);
+                cp4(df + S::FA + r * (BK / G) + j, a.m + (size_t)arow(ok ? m0 + r : 0) * (K / G) + k0 / G + j, ok);
             }
     };
 
@@ -1091,9 +1111,9 @@ template <int T> __global__ void __launch_bounds__(NT)
         for (int nj = 0; nj < 4; nj++) {
             const int r = m0 + wm * 64 + mi * 16 + g, c = n0 + wn * 32 + nj * 8 + 2 * t;
             if (r < M)
-                *(float2*)(C + (size_t)r * N + c) = make_float2(acc[mi][nj][0], acc[mi][nj][1]);
+                *(float2*)(C + (size_t)(rb + r) * N + c) = make_float2(acc[mi][nj][0], acc[mi][nj][1]);
             if (r + 8 < M)
-                *(float2*)(C + (size_t)(r + 8) * N + c) = make_float2(acc[mi][nj][2], acc[mi][nj][3]);
+                *(float2*)(C + (size_t)(rb + r + 8) * N + c) = make_float2(acc[mi][nj][2], acc[mi][nj][3]);
         }
 }
 
@@ -1218,7 +1238,7 @@ template <int T> static void launch(const uint8_t* W, size_t ldw, CuAct a, float
         }
 
         cu_launch(k_mma<T>, dim3(N / BN, (M + BM - 1) / BM, ks), NT, Stage<T>::SMEM, cu_default_stream, W, ldw, a, ks > 1 ? g_ws[dev] : C,
-                  M, N, K);
+                  M, N, K, Groups{});
         if (ks > 1)
             cu_launch(k_ksum, (M * N / 4 + 255) / 256, 256, 0, cu_default_stream, g_ws[dev], C, (size_t)M * N, ks);
     }
@@ -1250,6 +1270,30 @@ void cu_gemv_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const 
 #define X(T)                                                                                                                               \
     if (w == T)                                                                                                                            \
         return launch_g<T>(W, ldw, wstride, ng, gslot, off, rows, gmax, a, C, N, K);
+    CU_TYPES(X)
+#undef X
+}
+
+template <int T> static void launch_mg(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off,
+                                       const int* rows, int gmax, int mmax, CuAct a, float* C, int N, int K) {
+    static bool attr[16] = {};   // per device
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    if (!attr[dev]) {
+        CK(cudaFuncSetAttribute(k_mma<T, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Stage<T>::SMEM));
+        attr[dev] = true;
+    }
+    cu_launch(k_mma<T, true>, dim3(N / BN, (mmax + BM - 1) / BM, gmax), NT, Stage<T>::SMEM, cu_default_stream, W, ldw, a, C, 0, N, K,
+              Groups{ ng, gslot, off, rows, wstride });
+    if (!cu_recorder)
+        CK(cudaGetLastError());
+}
+
+void cu_mma_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
+                    int gmax, int mmax, CuAct a, float* C, int N, int K) {
+#define X(T)                                                                                                                               \
+    if (w == T)                                                                                                                            \
+        return launch_mg<T>(W, ldw, wstride, ng, gslot, off, rows, gmax, mmax, a, C, N, K);
     CU_TYPES(X)
 #undef X
 }

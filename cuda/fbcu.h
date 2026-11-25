@@ -26,3 +26,6 @@ void cu_gemm(int w, const uint8_t* W, size_t ldw, CuAct a, float* C, int M, int 
 // ldw bytes) with the activation rows of positions off[g] .. off[g + 1] (rows[p], or p if rows is null) into C[p][N]
 void cu_gemv_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
                      int gmax, CuAct a, float* C, int N, int K);
+// the same on the tensor cores (k_mma, for groups of many rows): up to mmax rows a group, N % 128 == 0
+void cu_mma_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
+                    int gmax, int mmax, CuAct a, float* C, int N, int K);

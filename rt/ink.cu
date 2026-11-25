@@ -1,4 +1,4 @@
-// GPU ops of Inkling 2 Mini (rt/ink_ops.h). Straightforward kernels: correctness first, tuned later.
+// GPU ops of Inkling 2 Mini (rt/ink_ops.h). A visit is about twenty launches: the fused kernels below and the GEMVs.
 #include "ink_ops.h"
 #include "../model/inkling-2-mini.h"
 #include "../cuda/launch.h"
@@ -9,6 +9,7 @@ namespace {
 
 using namespace ink;
 constexpr int G = AH / AKV;   // query heads a KV head
+constexpr int AW = 8;         // attention warps a block
 
 __device__ __forceinline__ float sigm(float x) {
     return 1.f / (1.f + expf(-x));
@@ -20,8 +21,7 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-
-// the sums over the block of n values a thread (n <= 32), in every thread's v
+// the sums over the block of n values a thread (n <= N), in every thread's v
 template <int N> __device__ void block_sums(float* v, int n) {
     __shared__ float s[32][N];
     const int l = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
@@ -62,57 +62,73 @@ __device__ __forceinline__ void stk(void* p, size_t i, int t, float v) {
         ((float*)p)[i] = v;
 }
 
-// ---- embedding, depth mix, loop gates
+// ---- depth mix, loop gates
 
-constexpr int DT = D / 256;   // a row's floats per thread (blocks of 256)
+constexpr int MO = (3 * D + 511) / 512;   // the mix's outputs a thread (512 threads, up to 3 normed outputs)
 
-// one block of 256 a token: the states in registers, their norms and query dots in one block reduction
+// one block of 512 a token: each warp a state's sum of squares or a state . query dot (over D, lanes striding), then
+// the softmax weights and the mix; an output with a norm weight is RMS-normed with it
 __global__ void k_mix(const float* blocks, int nb, size_t bstride, const float* cur, const float* query, int nq, float* out, size_t ostride,
-                      int T) {
-    const int t = blockIdx.x;
+                      InkNorm nw, int T) {
+    __shared__ float red[6 * 5], p[4][6];
+    const int t = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31, ns = nb + 1, np = ns * (1 + nq);
     if (t >= T)
         return;
 
-    const int ns = nb + 1;
-    float x[6][DT];
-    float red[6 * 5];
-    for (int s = 0; s < ns; s++) {
-        const float* src = (s < nb ? blocks + s * bstride : cur) + (size_t)t * D;
-        red[s] = 0;
-        for (int i = 0; i < DT; i++) {
-            x[s][i] = src[threadIdx.x + i * 256];
-            red[s] += x[s][i] * x[s][i];
+    auto state = [&](int s) { return (s < nb ? blocks + s * bstride : cur) + (size_t)t * D; };
+    for (int k = w; k < np; k += blockDim.x >> 5) {
+        const int st = k % ns, q = k / ns;   // q 0: the sum of squares, else query q - 1
+        const float* x = state(st);
+        const float* y = q ? query + (q - 1) * D : x;
+        float a = 0;
+        for (int i = l; i < D; i += 32)
+            a += x[i] * y[i];
+        a = warp_sum(a);
+        if (!l)
+            red[k] = a;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < nq) {
+        const int q = threadIdx.x;
+        float mx = -INFINITY, sum = 0, e[6];
+        for (int st = 0; st < ns; st++) {
+            e[st] = red[(1 + q) * ns + st] * rsqrtf(red[st] / D + 1e-6f) * rsqrtf((float)D);
+            mx = fmaxf(mx, e[st]);
         }
-        for (int q = 0; q < nq; q++) {
-            float d = 0;
-            for (int i = 0; i < DT; i++)
-                d += x[s][i] * query[q * D + threadIdx.x + i * 256];
-            red[ns + s * nq + q] = d;
+        for (int st = 0; st < ns; st++)
+            sum += e[st] = expf(e[st] - mx);
+        for (int st = 0; st < ns; st++)
+            p[q][st] = e[st] / sum * rsqrtf(red[st] / D + 1e-6f);
+    }
+    __syncthreads();
+
+    if (!nw.w[0]) {
+        for (int i = threadIdx.x; i < nq * D; i += blockDim.x) {
+            const int q = i / D, d = i % D;
+            float a = 0;
+            for (int st = 0; st < ns; st++)
+                a += p[q][st] * state(st)[d];
+            out[q * ostride + (size_t)t * D + d] = a;
         }
+        return;
     }
 
-    block_sums<30>(red, ns * (1 + nq));
-    float inv[6];
-    for (int s = 0; s < ns; s++)
-        inv[s] = rsqrtf(red[s] / D + 1e-6f);
-    const float sc = rsqrtf((float)D);
-    for (int q = 0; q < nq; q++) {
-        float p[6], mx = -INFINITY, sum = 0;
-        for (int s = 0; s < ns; s++) {
-            p[s] = red[ns + s * nq + q] * inv[s] * sc;
-            mx = fmaxf(mx, p[s]);
+    float o[MO], ss[3] = { 0, 0, 0 };
+    for (int k = 0; k < MO; k++) {
+        const int i = threadIdx.x + k * 512, q = i / D, d = i % D;
+        o[k] = 0;
+        if (q < nq) {
+            for (int st = 0; st < ns; st++)
+                o[k] += p[q][st] * state(st)[d];
+            ss[q] += o[k] * o[k];
         }
-        for (int s = 0; s < ns; s++) {
-            p[s] = expf(p[s] - mx);
-            sum += p[s];
-        }
-        float* o = out + q * ostride + (size_t)t * D;
-        for (int i = 0; i < DT; i++) {
-            float a = 0;
-            for (int s = 0; s < ns; s++)
-                a += p[s] * inv[s] * x[s][i];
-            o[threadIdx.x + i * 256] = a / sum;
-        }
+    }
+    block_sums<3>(ss, 3);
+    for (int k = 0; k < MO; k++) {
+        const int i = threadIdx.x + k * 512, q = i / D, d = i % D;
+        if (q < nq)
+            out[q * ostride + (size_t)t * D + d] = o[k] * rsqrtf(ss[q] / D + nw.eps) * nw.w[q][d];
     }
 }
 
@@ -136,101 +152,73 @@ __global__ void k_gate_in(const float* x, const float* msg, float* cat, int T) {
     }
 }
 
-__global__ void k_gate_out(float* x, const float* msg, const float* g, const float* f, size_t n) {
-    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
-    if (i < n)
-        x[i] = x[i] - tanhf(f[i]) * x[i] + tanhf(g[i]) * msg[i];
+// x = x - tanh(f) x + tanh(g) msg (gf rows: gain, then forget), then RMS-normed with nw (if given)
+__global__ void k_gate_out(float* x, const float* msg, const float* gf, const float* nw, float eps, int T) {
+    const int t = blockIdx.x;
+    if (t >= T)
+        return;
+
+    float* r = x + (size_t)t * D;
+    const float* m = msg + (size_t)t * D;
+    const float* g = gf + (size_t)t * 2 * D;
+    float o[D / 256], ss[1] = { 0 };
+    for (int k = 0; k < D / 256; k++) {
+        const int i = threadIdx.x + k * 256;
+        o[k] = r[i] - tanhf(g[D + i]) * r[i] + tanhf(g[i]) * m[i];
+        ss[0] += o[k] * o[k];
+    }
+    if (nw)
+        block_sums<1>(ss, 1);
+    const float s = nw ? rsqrtf(ss[0] / D + eps) : 1.f;
+    for (int k = 0; k < D / 256; k++) {
+        const int i = threadIdx.x + k * 256;
+        r[i] = nw ? o[k] * s * nw[i] : o[k];
+    }
 }
 
 // ---- short convolutions (the ring holds raw inputs, NCH floats a row)
 
-__device__ __forceinline__ float conv_in(const float* x, int C, const float* ring, size_t rstride, int t, int j, const Meta* m, int c) {
+// the input j tokens before token t (j > 0): its row of x inside the segment, else the slot's ring row of that position
+__device__ __forceinline__ float conv_in(const float* x, int ld, const float* ring, size_t rstride, int t, int j, const Meta* m, int c) {
     const int g = m->tseg[t];
     if (t - j >= m->s0[g])
-        return x[(size_t)(t - j) * C + c];
+        return x[(size_t)(t - j) * ld + c];
     const int p = m->pos[t] - j;
     return p < 0 ? 0.f : ring[m->sslot[g] * rstride + (size_t)(p % INK_NCR) * NCH + c];
 }
 
-__global__ void k_conv(const float* x, int C, const float* ring, size_t rstride, const float* w, const float* taps, int heads, float scale,
-                       float* out, int T, const Meta* m) {
-    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
-    if (i >= (size_t)T * C)
-        return;
-
-    const int t = (int)(i / C), c = (int)(i % C);
+// (x + sum_k w[k] in(t - 3 + k) + sum_lag tap[lag] in(t - lag)) scale, in(0) = x
+__device__ __forceinline__ float conv(const float* x, int ld, const float* ring, size_t rstride, int t, const Meta* m, int c, const float* w,
+                                      const float* tap, float scale) {
     float in[NC];
-    for (int j = 0; j < NC; j++)
-        in[j] = j ? conv_in(x, C, ring, rstride, t, j, m, c) : x[i];   // in[j]: the input j tokens back
+    in[0] = x[(size_t)t * ld + c];
+    for (int j = 1; j < NC; j++)
+        in[j] = conv_in(x, ld, ring, rstride, t, j, m, c);
     float s = in[0];
     for (int k = 0; k < NC; k++)
         s += w[c * NC + k] * in[NC - 1 - k];
-    if (taps) {
-        const float* tp = taps + ((size_t)t * heads + c / (C / heads)) * NC;
+    if (tap)
         for (int lag = 0; lag < NC; lag++)
-            s += tp[lag] * in[lag];
-    }
-    out[i] = s * scale;
+            s += tap[lag] * in[lag];
+    return s * scale;
 }
 
-__global__ void k_conv_keep(const float* x, int C, float* ring, size_t rstride, int T, const Meta* m) {
+// every segment's last INK_NCR rows of k, v, the attention's output and the FFN's into the slot's ring (after the visit
+// read them)
+__global__ void k_keep(const float* k, const float* v, const float* ao, const float* yg, float* ring, size_t rstride, int T, const Meta* m) {
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
-    if (i >= (size_t)T * C)
+    if (i >= (size_t)T * NCH)
         return;
 
-    const int t = (int)(i / C), c = (int)(i % C), g = m->tseg[t];
+    const int t = (int)(i / NCH), c = (int)(i % NCH), g = m->tseg[t];
     if (t < m->s0[g] + m->sn[g] - INK_NCR)
         return;
-    ring[m->sslot[g] * rstride + (size_t)(m->pos[t] % INK_NCR) * NCH + c] = x[i];
+    const float x = c < KVD ? k[(size_t)t * KVD + c] : c < 2 * KVD ? v[(size_t)t * KVD + c - KVD]
+                  : c < 2 * KVD + D ? ao[(size_t)t * D + c - 2 * KVD] : yg[(size_t)t * D + c - 2 * KVD - D];
+    ring[m->sslot[g] * rstride + (size_t)(m->pos[t] % INK_NCR) * NCH + c] = x;
 }
 
-// ---- attention inputs, KV pages, attention
-
-// one warp a head: 24 q, 8 k, 8 v, 24 r heads a token
-__global__ void k_qkvr(float* q, float* k, float* v, float* r, const float* qc, const float* rc, float thr, float rthr, float eps, bool global,
-                       float alpha, float floor_, int T, const Meta* m) {
-    const int t = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31;
-    if (t >= T)
-        return;
-
-    const float tau = global ? 1.f + alpha * logf(fmaxf(1.f, (m->pos[t] + 1) / floor_)) : 1.f;
-    for (int h = w; h < AH + 2 * AKV + AH; h += blockDim.x >> 5) {
-        if (h < AH) {   // q: 128 a head, 4 a lane
-            float* x = q + ((size_t)t * AH + h) * HD;
-            float a[4], ss = 0;
-            for (int i = 0; i < 4; i++) {
-                a[i] = x[l + 32 * i] * qc[h * HD + l + 32 * i];
-                ss += a[i] * a[i];
-            }
-            const float f = thr / fmaxf(sqrtf(warp_sum(ss)), thr) * tau;
-            for (int i = 0; i < 4; i++)
-                x[l + 32 * i] = a[i] * f;
-        } else if (h < AH + AKV) {
-            float* x = k + ((size_t)t * AKV + h - AH) * HD;
-            float ss = 0;
-            for (int i = 0; i < 4; i++)
-                ss += x[l + 32 * i] * x[l + 32 * i];
-            const float f = thr / fmaxf(sqrtf(warp_sum(ss)), thr);
-            for (int i = 0; i < 4; i++)
-                x[l + 32 * i] *= f;
-        } else if (h < AH + 2 * AKV) {
-            float* x = v + ((size_t)t * AKV + h - AH - AKV) * HD;
-            float ss = 0;
-            for (int i = 0; i < 4; i++)
-                ss += x[l + 32 * i] * x[l + 32 * i];
-            const float f = rsqrtf(warp_sum(ss) / HD + eps);
-            for (int i = 0; i < 4; i++)
-                x[l + 32 * i] *= f;
-        } else {   // r: 16 a head, lanes 0 .. 15
-            const int hh = h - AH - 2 * AKV;
-            float* x = r + ((size_t)t * AH + hh) * NREL;
-            const float a = l < NREL ? x[l] * rc[hh * NREL + l] : 0.f;
-            const float f = rthr / fmaxf(sqrtf(warp_sum(a * a)), rthr) * tau;
-            if (l < NREL)
-                x[l] = a * f;
-        }
-    }
-}
+// ---- attention inputs, KV, attention
 
 __device__ __forceinline__ size_t kv_at(const Meta* m, int g, int p, const InkKV& c, int which) {
     if (c.rstride)
@@ -239,22 +227,59 @@ __device__ __forceinline__ size_t kv_at(const Meta* m, int g, int p, const InkKV
     return (((size_t)pg * c.npv + c.vi) * 2 + which) * KP * KVD + (size_t)(p % KP) * KVD;
 }
 
-__global__ void k_kv_put(const float* k, const float* v, InkKV c, int T, const Meta* m) {
-    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
-    if (i >= (size_t)T * KVD)
+// a block of 256 a token, a warp a head: k and v through their convolutions (with input taps on a global layer), k
+// clipped, v RMS-normed, both into the KV; then q clipped (times tau) and r clipped (times tau)
+__global__ void k_kvq(const float* kr, const float* vr, const float* ring, size_t rstride, const float* kw, const float* vw, const float* kt,
+                      const float* vt, float scale, float* q, float* r, const float* qc, const float* rc, float thr, float rthr, float eps,
+                      bool global, float alpha, float floor_, InkKV c, int T, const Meta* m) {
+    const int t = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    if (t >= T)
         return;
 
-    const int t = (int)(i / KVD), e = (int)(i % KVD), g = m->tseg[t];
-    stk(c.kv, kv_at(m, g, m->pos[t], c, 0) + e, c.kvt, k[i]);
-    stk(c.kv, kv_at(m, g, m->pos[t], c, 1) + e, c.kvt, v[i]);
+    const int g = m->tseg[t];
+    {
+        float kk[4], vv[4], sk = 0, sv = 0;
+        for (int i = 0; i < 4; i++) {
+            const int ch = w * HD + l + 32 * i;
+            kk[i] = conv(kr, KVD, ring, rstride, t, m, ch, kw, kt ? kt + ((size_t)t * AKV + w) * NC : nullptr, scale);
+            vv[i] = conv(vr, KVD, ring + KVD, rstride, t, m, ch, vw, vt ? vt + ((size_t)t * AKV + w) * NC : nullptr, scale);
+            sk += kk[i] * kk[i];
+            sv += vv[i] * vv[i];
+        }
+        const float fk = thr / fmaxf(sqrtf(warp_sum(sk)), thr), fv = rsqrtf(warp_sum(sv) / HD + eps);
+        const size_t ko = kv_at(m, g, m->pos[t], c, 0) + w * HD, vo = kv_at(m, g, m->pos[t], c, 1) + w * HD;
+        for (int i = 0; i < 4; i++) {
+            stk(c.kv, ko + l + 32 * i, c.kvt, kk[i] * fk);
+            stk(c.kv, vo + l + 32 * i, c.kvt, vv[i] * fv);
+        }
+    }
+
+    const float tau = global ? 1.f + alpha * logf(fmaxf(1.f, (m->pos[t] + 1) / floor_)) : 1.f;
+    for (int h = w; h < AH; h += 8) {
+        float* x = q + ((size_t)t * AH + h) * HD;
+        float a[4], ss = 0;
+        for (int i = 0; i < 4; i++) {
+            a[i] = x[l + 32 * i] * qc[h * HD + l + 32 * i];
+            ss += a[i] * a[i];
+        }
+        const float f = thr / fmaxf(sqrtf(warp_sum(ss)), thr) * tau;
+        for (int i = 0; i < 4; i++)
+            x[l + 32 * i] = a[i] * f;
+
+        float* y = r + ((size_t)t * AH + h) * NREL;
+        const float b = l < NREL ? y[l] * rc[h * NREL + l] : 0.f;
+        const float fr = rthr / fmaxf(sqrtf(warp_sum(b * b)), rthr) * tau;
+        if (l < NREL)
+            y[l] = b * fr;
+    }
 }
 
-// a block (4 warps) a token and KV head: its G query heads; the keys spread over the warps, an online softmax each,
-// merged at the end with the virtual sink
-__global__ void k_attn(const float* q, const float* r, const float* sink, const float* rel, InkKV c, bool global, float* out, int T,
-                       const Meta* m) {
+// a block (AW warps) a token and KV head: its G query heads; the keys spread over the warps, an online softmax each,
+// merged at the end with the virtual sink; out times sigmoid(gate)
+__global__ void k_attn(const float* q, const float* r, const float* sink, const float* rel, InkKV c, bool global, const float* gate, float* out,
+                       int T, const Meta* m) {
     __shared__ float tab[G][EXT];
-    __shared__ float wm[4][G], wl[4][G], wacc[4][G][HD];
+    __shared__ float wm[AW][G], wl[AW][G], wacc[AW][G][HD];
     const int t = blockIdx.x, kh = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31;
     if (t >= T)
         return;
@@ -265,8 +290,8 @@ __global__ void k_attn(const float* q, const float* r, const float* sink, const 
         const int h = kh * G + i / nd, d = i % nd;
         const float* rr = r + ((size_t)t * AH + h) * NREL;
         float s = 0;
-        for (int c = 0; c < NREL; c++)
-            s += rr[c] * rel[d * NREL + c];
+        for (int k = 0; k < NREL; k++)
+            s += rr[k] * rel[d * NREL + k];
         tab[i / nd][d] = s - sink[(size_t)t * AH + h];
     }
     __syncthreads();
@@ -283,7 +308,7 @@ __global__ void k_attn(const float* q, const float* r, const float* sink, const 
             acc[h][i] = 0;
     }
 
-    for (int j = j0 + w; j <= p; j += 4) {
+    for (int j = j0 + w; j <= p; j += AW) {
         const size_t ko = kv_at(m, g, j, c, 0) + kh * HD, vo = kv_at(m, g, j, c, 1) + kh * HD;
         float kk[4], vv[4];
         for (int i = 0; i < 4; i++) {
@@ -316,76 +341,95 @@ __global__ void k_attn(const float* q, const float* r, const float* sink, const 
     for (int i = threadIdx.x; i < G * HD; i += blockDim.x) {
         const int h = i / HD, e = i % HD;
         float M = 0;   // the virtual sink's logit
-        for (int k = 0; k < 4; k++)
+        for (int k = 0; k < AW; k++)
             M = fmaxf(M, wm[k][h]);
         float L = expf(-M), A = 0;
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < AW; k++) {
             if (wm[k][h] == -INFINITY)
                 continue;
             const float f = expf(wm[k][h] - M);
             L += wl[k][h] * f;
             A += wacc[k][h][e] * f;
         }
-        out[((size_t)t * AH + kh * G + h) * HD + e] = A / L;
+        const size_t o = ((size_t)t * AH + kh * G + h) * HD + e;
+        out[o] = A / L * sigm(gate[o]);
+    }
+}
+
+// the attention's output through its convolution into the stream: a block's first layer pushes the stream as a block
+// input (push, may be null) and restarts it from the result; the others add it
+__global__ void k_ores(const float* ao, const float* ring, size_t rstride, const float* w, float scale, float* cur, float* push, int T,
+                       const Meta* m) {
+    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (i >= (size_t)T * D)
+        return;
+
+    const int t = (int)(i / D), c = (int)(i % D);
+    const float y = conv(ao, D, ring, rstride, t, m, c, w, nullptr, scale);
+    if (push) {
+        push[i] = cur[i];
+        cur[i] = y;
+    } else {
+        cur[i] += y;
     }
 }
 
 // ---- MoE
 
-__global__ void k_topk(const float* lg, const float* b, float scale, const float* ds, int T, int* ids, float* wts) {
-    const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (t >= T)
-        return;
-
-    float s[NE / 32], v[NE / 32];
-    for (int j = 0; j < NE / 32; j++) {
-        const int e = j * 32 + lane;
-        s[j] = sigm(lg[(size_t)t * NE + e]);
-        v[j] = s[j] + b[e];
-    }
-
-    float top[TOPK];
-    int ix[TOPK];
-    for (int k = 0; k < TOPK; k++) {
-        float bvv = -INFINITY, bs = 0;
-        int bi = 1 << 30;
-        for (int j = 0; j < NE / 32; j++)
-            if (v[j] > bvv) {
-                bvv = v[j];
-                bs = s[j];
-                bi = j * 32 + lane;
-            }
-        for (int o = 16; o; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bvv, o), os = __shfl_xor_sync(0xffffffffu, bs, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (ov > bvv || (ov == bvv && oi < bi)) {
-                bvv = ov;
-                bs = os;
-                bi = oi;
-            }
-        }
-
-        top[k] = bs;
-        ix[k] = bi;
-        if ((bi & 31) == lane)
-            v[bi >> 5] = -INFINITY;
-    }
-
-    if (!lane) {
-        float sum = 0;
-        for (int k = 0; k < TOPK; k++)
-            sum += top[k];
-        for (int k = 0; k < TOPK; k++) {
-            ids[t * TOPK + k] = ix[k];
-            wts[t * TOPK + k] = top[k] / fmaxf(sum, 1e-20f) * scale * (ds ? ds[ix[k]] : 1.f);
-        }
-    }
-}
-
-// as rt/dsf.cu's: one block of NE threads, groups of resident experts (ascending id), their rows, pos per assignment
-__global__ void k_moe_plan(const int* ids, const int* slot, int n, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss) {
+// one block of NE threads: each warp the best TOPK of a token's sigmoid scores (by score + bias), their scores over the
+// sum times scale times the expert's down scale; then the resident experts' plan (as rt/dsf.cu's: groups in ascending
+// id, their rows, pos per assignment)
+__global__ void k_route(const float* lg, const float* b, float scale, const float* ds, int T, int* ids, float* wts, const int* slot, int* ng,
+                        int* gslot, int* off, int* rows, int* pos, int* nmiss) {
     __shared__ int cnt[NE], sc[NE], base[NE], miss;
-    const int e = threadIdx.x;
+    const int lane = threadIdx.x & 31, e = threadIdx.x;
+    for (int t = threadIdx.x >> 5; t < T; t += NE / 32) {
+        float s[NE / 32], v[NE / 32];
+        for (int j = 0; j < NE / 32; j++) {
+            const int x = j * 32 + lane;
+            s[j] = sigm(lg[(size_t)t * NE + x]);
+            v[j] = s[j] + b[x];
+        }
+
+        float top[TOPK];
+        int ix[TOPK];
+        for (int k = 0; k < TOPK; k++) {
+            float bvv = -INFINITY, bs = 0;
+            int bi = 1 << 30;
+            for (int j = 0; j < NE / 32; j++)
+                if (v[j] > bvv) {
+                    bvv = v[j];
+                    bs = s[j];
+                    bi = j * 32 + lane;
+                }
+            for (int o = 16; o; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bvv, o), os = __shfl_xor_sync(0xffffffffu, bs, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bvv || (ov == bvv && oi < bi)) {
+                    bvv = ov;
+                    bs = os;
+                    bi = oi;
+                }
+            }
+
+            top[k] = bs;
+            ix[k] = bi;
+            if ((bi & 31) == lane)
+                v[bi >> 5] = -INFINITY;
+        }
+
+        if (!lane) {
+            float sum = 0;
+            for (int k = 0; k < TOPK; k++)
+                sum += top[k];
+            for (int k = 0; k < TOPK; k++) {
+                ids[t * TOPK + k] = ix[k];
+                wts[t * TOPK + k] = top[k] / fmaxf(sum, 1e-20f) * scale * (ds ? ds[ix[k]] : 1.f);
+            }
+        }
+    }
+
+    const int n = T * TOPK;
     cnt[e] = 0;
     if (!e)
         miss = 0;
@@ -447,7 +491,7 @@ __global__ void k_situ(const float* gu, float* h, const int* ids, const int* pos
     h[(size_t)p * FF + c] = beta * tanhf(gv / beta) * sigm(gv) * lbeta * tanhf(uv / lbeta);
 }
 
-__global__ void k_moe_gather(const float* yd, const int* pos, const float* wts, float* y, int T) {
+__global__ void k_gather(const float* yd, const int* pos, const float* wts, float* y, int T) {
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)T * D)
         return;
@@ -462,6 +506,16 @@ __global__ void k_moe_gather(const float* yd, const int* pos, const float* wts, 
     y[i] = s;
 }
 
+// the FFN's output through its convolution, added to the stream
+__global__ void k_fres(const float* yg, const float* ring, size_t rstride, const float* w, float scale, float* cur, int T, const Meta* m) {
+    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (i >= (size_t)T * D)
+        return;
+
+    const int t = (int)(i / D), c = (int)(i % D);
+    cur[i] += conv(yg, D, ring, rstride, t, m, c, w, nullptr, scale);
+}
+
 __global__ void k_softcap(float* lg, int rows, int nv, int nvu, float cap) {
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * nv)
@@ -472,54 +526,52 @@ __global__ void k_softcap(float* lg, int rows, int nv, int nvu, float cap) {
 
 }   // namespace
 
-void ink_mix(const float* blocks, int nb, size_t bstride, const float* cur, const float* query, int nq, float* out, size_t ostride, int T,
-             cudaStream_t st) {
-    cu_launch(k_mix, T, 256, 0, st, blocks, nb, bstride, cur, query, nq, out, ostride, T);
+void ink_mix(const float* blocks, int nb, size_t bstride, const float* cur, const float* query, int nq, float* out, size_t ostride, InkNorm nw,
+             int T, cudaStream_t st) {
+    cu_launch(k_mix, T, 512, 0, st, blocks, nb, bstride, cur, query, nq, out, ostride, nw, T);
 }
 
 void ink_gate_in(const float* x, const float* msg, float* cat, int T, cudaStream_t st) {
     cu_launch(k_gate_in, T, 256, 0, st, x, msg, cat, T);
 }
 
-void ink_gate_out(float* x, const float* msg, const float* g, const float* f, int T, cudaStream_t st) {
-    cu_launch(k_gate_out, blocks((size_t)T * D, 256), 256, 0, st, x, msg, g, f, (size_t)T * D);
+void ink_gate_out(float* x, const float* msg, const float* gf, const float* nw, float eps, int T, cudaStream_t st) {
+    cu_launch(k_gate_out, T, 256, 0, st, x, msg, gf, nw, eps, T);
 }
 
-void ink_conv(const float* x, int C, const float* ring, size_t rstride, const float* w, const float* taps, int heads, float scale, float* out,
-              int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_conv, blocks((size_t)T * C, 256), 256, 0, st, x, C, ring, rstride, w, taps, heads, scale, out, T, m);
+void ink_kvq(const float* kr, const float* vr, const float* ring, size_t rstride, const float* kw, const float* vw, const float* kt, const float* vt,
+             float scale, float* q, float* r, const float* qc, const float* rc, float thr, float rthr, float eps, bool global, float alpha, float floor_,
+             InkKV kv, int T, const Meta* m, cudaStream_t st) {
+    cu_launch(k_kvq, T, 256, 0, st, kr, vr, ring, rstride, kw, vw, kt, vt, scale, q, r, qc, rc, thr, rthr, eps, global, alpha, floor_, kv, T, m);
 }
 
-void ink_conv_keep(const float* x, int C, float* ring, size_t rstride, int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_conv_keep, blocks((size_t)T * C, 256), 256, 0, st, x, C, ring, rstride, T, m);
+void ink_attn(const float* q, const float* r, const float* sink, const float* rel, InkKV kv, bool global, const float* gate, float* out, int T,
+              const Meta* m, cudaStream_t st) {
+    cu_launch(k_attn, dim3(T, AKV), 32 * AW, 0, st, q, r, sink, rel, kv, global, gate, out, T, m);
 }
 
-void ink_qkvr(float* q, float* k, float* v, float* r, const float* qc, const float* rc, float thr, float rthr, float eps, bool global,
-              float alpha, float floor_, int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_qkvr, T, 256, 0, st, q, k, v, r, qc, rc, thr, rthr, eps, global, alpha, floor_, T, m);
-}
-
-void ink_kv_put(const float* k, const float* v, InkKV kv, int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_kv_put, blocks((size_t)T * KVD, 256), 256, 0, st, k, v, kv, T, m);
-}
-
-void ink_attn(const float* q, const float* r, const float* sink, const float* rel, InkKV kv, bool global, float* out, int T, const Meta* m,
+void ink_ores(const float* ao, const float* ring, size_t rstride, const float* w, float scale, float* cur, float* push, int T, const Meta* m,
               cudaStream_t st) {
-    cu_launch(k_attn, dim3(T, AKV), 128, 0, st, q, r, sink, rel, kv, global, out, T, m);
+    cu_launch(k_ores, blocks((size_t)T * D, 256), 256, 0, st, ao, ring, rstride, w, scale, cur, push, T, m);
 }
 
 void ink_route(const float* lg, const float* b, float scale, const float* ds, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot,
                int* off, int* rows, int* pos, int* nmiss, cudaStream_t st) {
-    cu_launch(k_topk, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, scale, ds, T, ids, wts);
-    cu_launch(k_moe_plan, 1, NE, 0, st, ids, slot, T * TOPK, ng, gslot, off, rows, pos, nmiss);
+    cu_launch(k_route, 1, NE, 0, st, lg, b, scale, ds, T, ids, wts, slot, ng, gslot, off, rows, pos, nmiss);
 }
 
 void ink_situ(const float* gu, float* h, const int* ids, const int* pos, const float* gs, float beta, float lbeta, int T, cudaStream_t st) {
     cu_launch(k_situ, blocks((size_t)T * TOPK * FF, 256), 256, 0, st, gu, h, ids, pos, gs, beta, lbeta, T);
 }
 
-void ink_moe_gather(const float* yd, const int* pos, const float* wts, float* y, int T, cudaStream_t st) {
-    cu_launch(k_moe_gather, blocks((size_t)T * D, 256), 256, 0, st, yd, pos, wts, y, T);
+void ink_fres(const float* yd, const int* pos, const float* wts, float* yg, const float* ring, size_t rstride, const float* w, float scale,
+              float* cur, int T, const Meta* m, cudaStream_t st) {
+    cu_launch(k_gather, blocks((size_t)T * D, 256), 256, 0, st, yd, pos, wts, yg, T);
+    cu_launch(k_fres, blocks((size_t)T * D, 256), 256, 0, st, yg, ring, rstride, w, scale, cur, T, m);
+}
+
+void ink_keep(const float* k, const float* v, const float* ao, const float* yg, float* ring, size_t rstride, int T, const Meta* m, cudaStream_t st) {
+    cu_launch(k_keep, blocks((size_t)T * NCH, 256), 256, 0, st, k, v, ao, yg, ring, rstride, T, m);
 }
 
 void ink_softcap(float* lg, int rows, int nv, int nvu, float cap, cudaStream_t st) {
