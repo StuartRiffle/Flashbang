@@ -11,8 +11,9 @@ ROOT = HERE.parent
 SOURCES = json.loads((HERE / "model_sources.json").read_text())
 CATALOG = ROOT / "fe/catalog.json"
 REPOS = {"qfn": "Qwen3.8-Flash-Next-Flashbang", "27b": "Qwen3.8-27B-Flashbang", "9b": "Qwen3.5-9B-Flashbang",
-         "dsf": "DeepSeek-V4.1-Flash-1017-Flashbang"}
-BASE = {"qfn": "Qwen/Qwen3.8-Flash-Next", "27b": "Qwen/Qwen3.8-27B", "9b": "Qwen/Qwen3.5-9B", "dsf": "deepseek-ai/DeepSeek-V4.1-Flash-1017"}
+         "dsf": "DeepSeek-V4.1-Flash-1017-Flashbang", "ink": "Inkling-2-Mini-Flashbang"}
+BASE = {"qfn": "Qwen/Qwen3.8-Flash-Next", "27b": "Qwen/Qwen3.8-27B", "9b": "Qwen/Qwen3.5-9B", "dsf": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "ink": "thinkingmachines/Inkling-2-Mini"}
 PIECE = 16 << 20   # torrent piece length
 
 
@@ -62,9 +63,9 @@ tags: [flashbang]
 # {REPOS[model].removesuffix('-Flashbang')} for Flashbang
 
 Packages of [{BASE[model]}](https://huggingface.co/{BASE[model]}) for the Flashbang inference engine: each is one
-uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer (DeepSeek's: a Q2_K DSpark drafter), the
-vision encoder, the tokenizer and the chat template. The Flashbang app downloads them; a `.torrent` beside
-each uses this repository as its web seed.
+uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer (DeepSeek's: a Q2_K DSpark drafter;
+Inkling's: its Q8_0 DSpark drafter), the vision encoder, the tokenizer and the chat template. The Flashbang app
+downloads them; a `.torrent` beside each uses this repository as its web seed.
 
 | quant | package | repackages |
 |---|---|---|
