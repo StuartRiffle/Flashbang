@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-24
+
 ### Added
 
 - **DSpark** speculative decoding for DeepSeek V4.1 Flash (the drafter in its packages): blocks of up to 5 drafts,
@@ -14,13 +16,25 @@ settings, packages or the engine protocol.
   them on the last GPU, the rest on the CPU).
 - `tool/dspark_ref.py`: a numpy reference of the drafter that measures its acceptance offline over the engine's
   target rows (`FB_DSPARK_DUMP`).
+- `tool/model_zip.py --update-mtp`: swaps an existing package's MTP group for its recipe's in place, rewriting only
+  what follows it.
 
 ### Changed
 
+- DeepSeek V4.1 Flash packages carry sirfyyn's Q2_K DSpark drafter (5.2 GB, Q8_0 dense weights) instead of
+  Unsloth's MXFP4 one (8.0 GB): about the same acceptance, more of its experts on the GPU, a smaller DRAM copy. The
+  packages on the Hub were updated in place; a package downloaded before keeps its drafter and still runs.
+- `tool/model_zip.py` checks a finished archive's layout and its small entries, not every tensor's SHA-256 again (the
+  hashes are of the bytes it wrote), and does not hash an aria2 download a second time.
 - DeepSeek V4.1 Flash: a stream's few CPU-side experts each split over up to 16 workers, as QFN's: one stream of Q2
   decodes at 12.0 tok/s instead of 8.2 on a 4090 + 3090.
 - DeepSeek V4.1 Flash snapshots keep the compressor state of a few groups (and DSpark's window): older ones are
   ignored.
+
+### Fixed
+
+- QFN's chained MTP drafts (`mtp_depth` above 1): the chain's row copies ran once while its CUDA graph was recorded
+  and never in replays, so every draft after the first came from stale rows; they are kernels now.
 
 ## [0.1.0] - 2026-11-24
 
@@ -50,5 +64,6 @@ The first release.
   benchmark against Flashbang or llama-server (`tool/bench_api.py`), the fbop and fbcu kernel libraries with their
   verifiers.
 
-[Unreleased]: https://github.com/StuartRiffle/Flashbang/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/StuartRiffle/Flashbang/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/StuartRiffle/Flashbang/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/StuartRiffle/Flashbang/releases/tag/v0.1.0

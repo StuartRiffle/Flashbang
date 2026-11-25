@@ -83,7 +83,8 @@ python tool\load.py --n 16                                        the same throu
 - **DSF** (DeepSeek V4.1 Flash): its 134 GB of experts (8 - 10 MB bundles) exceed RAM and VRAM together, so the DRAM
   cache never holds every CPU expert and the routing statistics (`expert-stats-dsf.bin` beside the package, saved
   while serving and at the end of a bench) decide what the GPUs and the cache hold: a first start without them
-  preloads arbitrary experts. `expert_dram_mib -1` (its default) takes what the RAM available at the start allows;
+  preloads arbitrary experts: on four RTX 5090s one stream of Q2 decoded 36 tok/s on a first start and 52 with the
+  statistics of the runs before (95% of routings then on the GPUs), Q3 24.5 and 29.8. `expert_dram_mib -1` (its default) takes what the RAM available at the start allows;
   set a number to leave room for other programs. Its split may only fall at layers 8, 14 or 20 (the startup line
   says when the benchmark's was moved), so it runs on at most 4 GPUs. Long prompts run the decoder only near their end and their cache points
   (RUNTIME.md 2.3): a 16K-token prompt's first token in 213 s instead of 343 s (`FB_DSF_FULL_PREFILL=1` runs every
@@ -105,7 +106,8 @@ python tool\load.py --n 16                                        the same throu
 - **Waves**: two per GPU when CPU legs leave gaps, one otherwise; DSF four in all, for one stream: on four 4090s (Q2),
   four waves decode one stream at 9.0 tok/s and eight at 7.3 (each wave's workspaces cost resident experts), while
   eight carry 8 streams at 54 tok/s and four at 39 (32 streams: 133 and 127). `--waves 8` there for parallel agents;
-  on two GPUs four beat two at 8 streams (14 and 9 tok/s) and tie at one. More waves add weight reads; a count that
+  on two GPUs four beat two at 8 streams (14 and 9 tok/s) and tie at one. On four 5090s (32 GB) four beat eight at
+  every count: Q2 175 / 335 tok/s at 8 / 32 streams against 121 / 248, Q3 99 / 148 against 58 / 44. More waves add weight reads; a count that
   is not a multiple of the GPUs convoys. `stage0_waves` bounds how many enter the first GPU at once. Sweep both on
   new hardware.
 - **MTP**: drafts pay while the GPUs have slack (light load) and cost VRAM (the layer, the draft head, second state

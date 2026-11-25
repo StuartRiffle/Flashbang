@@ -79,38 +79,61 @@ not fit. Developed on a 4090 + 3090 with 128 GB of RAM and the package on NVMe.
 
 ## Performance
 
-DeepSeek V4.1 Flash 1017 on four RTX 4090s (24 GB, PCIe 3.0) of a rented machine used by nothing else: two Xeon
-Gold 6133 (40 cores at 2.5 GHz), 378 GB of DDR4, the packages on one NVMe drive. Flashbang 0.1.0 with its defaults
-(split, waves and caches sized automatically) against llama.cpp v1.0.0 on the same GGUFs (`--fit on -np 32 -t 40`),
-the same requests through each server's API (`tool/bench_api.py`: streamed completions, greedy, 256 tokens each,
-every prompt its own; prefill: the time to the first token of a 4,652-token prompt). Tokens per second:
+Four RTX 5090s (32 GB, PCIe 4.0) of a rented machine used by nothing else: two EPYC 7R13 (96 cores), 504 GB of
+DDR4, the packages and GGUFs on one NVMe drive. Flashbang 0.2.0 against llama.cpp v1.0.0 on the same GGUFs and vLLM
+0.34.0 on the closest checkpoint it runs, the same requests through each server's API (`tool/bench_api.py`: streamed
+completions, greedy, 256 tokens each, every prompt its own). One stream: its decode rate; 8 and 32 streams: the
+aggregate rate. Tokens per second:
 
-| quant | engine | decode, 1 stream | prefill, 4.6K-token prompt | aggregate, 8 streams | aggregate, 32 streams | per stream at 32 |
-|---|---|---:|---:|---:|---:|---:|
-| Q2 (IQ2_XXS) | Flashbang | 9.0 tok/s | 164 tok/s | 38.8 tok/s | 127.2 tok/s | 4.4 tok/s |
-| Q2 (IQ2_XXS) | Flashbang `--waves 8` | 7.3 tok/s | 162 tok/s | 54.4 tok/s | 132.8 tok/s | 4.7 tok/s |
-| Q2 (IQ2_XXS) | llama.cpp | 14.7 tok/s | 62 tok/s | 30.8 tok/s | 12.6 tok/s | 0.4 tok/s |
-| Q3 (UD-IQ3_S) | Flashbang | 5.0 tok/s | 94 tok/s | 31.8 tok/s | 54.0 tok/s | 1.9 tok/s |
-| Q3 (UD-IQ3_S) | llama.cpp | 7.2 tok/s | 30 tok/s | 12.9 tok/s | 11.1 tok/s | 0.4 tok/s |
-| Q4 (UD-Q4_K_XL) | Flashbang | 7.1 tok/s | 94 tok/s | 33.6 tok/s | 62.1 tok/s | 2.2 tok/s |
-| Q4 (UD-Q4_K_XL) | llama.cpp | 6.5 tok/s | 19 tok/s | 11.0 tok/s | 4.2 tok/s | 0.1 tok/s |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/perf-qfn-dark.svg">
+  <img alt="Qwen3.8 Flash Next on four RTX 5090s: Flashbang, llama.cpp and vLLM at 1, 8 and 32 streams" src="img/perf-qfn-light.svg">
+</picture>
 
-| Flashbang / llama.cpp | decode, 1 stream | prefill | aggregate, 8 streams | aggregate, 32 streams |
-|---|---:|---:|---:|---:|
-| Q2 | 0.6x | 2.7x | 1.3x | 10.1x |
-| Q3 | 0.7x | 3.1x | 2.5x | 4.9x |
-| Q4 | 1.1x | 5.0x | 3.0x | 15.0x |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/perf-dsf-dark.svg">
+  <img alt="DeepSeek V4.1 Flash 1017 on four RTX 5090s: Flashbang and llama.cpp at 1, 8 and 32 streams" src="img/perf-dsf-light.svg">
+</picture>
 
-- Flashbang serves many streams at once far better: the streams' tokens in a step share each expert's weight read,
-  and the experts the GPUs do not hold stay in a DRAM cache of its own (Q3: 73 GiB on the GPUs, 167 GiB in DRAM)
-  even where the GGUFs outgrow RAM (Q3's 424 GB and Q4's 459 GB on 378 GB). llama.cpp's aggregate falls from 8 to
-  32 streams on every quant.
-- One stream of Q2 or Q3 decodes faster in llama.cpp on this machine: each Flashbang token crosses four pipeline
-  stages with a CPU leg in most layers. Flashbang's Q3 decodes slower than its Q4 here at every stream count.
-  `--waves 8` trades single-stream speed for throughput at 8 streams (the Q2 rows).
+What each stream gets as more share the machine:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/scaling-qfn-dark.svg">
+  <img alt="Qwen3.8 Flash Next on four RTX 5090s: tokens per second per stream at 1, 8 and 32 streams, by engine" src="img/scaling-qfn-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/scaling-dsf-dark.svg">
+  <img alt="DeepSeek V4.1 Flash 1017 on four RTX 5090s: tokens per second per stream at 1, 8 and 32 streams, by engine" src="img/scaling-dsf-light.svg">
+</picture>
+
+| model | quant | engine | 1 stream | 8 streams | 32 streams |
+|---|---|---|---:|---:|---:|
+| Qwen3.8 Flash Next | Q3 (GSQ-RCO IQ3_S) | Flashbang | 178.0 | 887 | 1551 |
+| | | llama.cpp | 99.7 | 284 | 435 |
+| | Q4 (UD-Q4_K_XL) | Flashbang | 145.1 | 713 | 1225 |
+| | | llama.cpp | 108.9 | 303 | 410 |
+| | Q4 (AWQ INT4) | vLLM | 109.5 | 479 | 926 |
+| DeepSeek V4.1 Flash 1017 | Q2 (GSQ-RCO IQ2_XXS) | Flashbang | 52.0 | 175 | 335 |
+| | | llama.cpp | 37.9 | 101 | 61 |
+| | Q3 (UD-IQ3_S) | Flashbang | 29.8 | 99 | 148 |
+| | | llama.cpp | 19.5 | 30 | 31 |
+
+- Flashbang ran its defaults, with `--mtp_depth 3` (chained MTP drafts) for one stream of Qwen; DeepSeek with DSpark
+  drafting on and the routing statistics of the runs before in place, as an installed app starts from its seed.
+  llama.cpp ran `--fit on -c 32768 -np 32 -t 96 --numa distribute` (DeepSeek Q3 with `--load-mode none`), vLLM
+  `-tp 4` with its n-gram tables on the CPU; neither drafts.
+- vLLM does not load these GGUFs and has nothing between 2 and 4 bits, so it ran Qwen Q4 only, from cyankiwi's AWQ
+  INT4 checkpoint. DeepSeek V4.1 does not run on vLLM or SGLang on these GPUs: their sparse attention has no sm_120
+  kernel for its shapes ([vllm#56837](https://github.com/vllm-project/vllm/issues/56837)), and the smallest
+  checkpoint they load (510 GB) is four times the VRAM.
+- Qwen's experts all fit on the GPUs. DeepSeek's Q2 keeps two thirds of its experts on the GPUs (95% of routings)
+  and the rest in a 42 GiB DRAM cache; Q3 43% (83% of routings) and 138 GiB. Its layers 20 - 39 read layer 20's
+  latents and so share one GPU, which leaves two of the four about 10 GB short of full.
 - Agreement of greedy tokens with llama.cpp's (short goldens in test, `--incr 1` and `--batch 5` modes; long, with
-  2,300 - 3,900-token prompts): Q2 98.0 / 99.0 / 99.0 %, long 95.3 %; Q3 97.5 / 96.5 / 97.0 %, long 96.4 %; Q4 96.0 /
-  97.5 / 98.5 %, long 95.3 %. The misses are near-ties of differently rounded activations.
+  2,300 - 3,900-token prompts): DeepSeek Q2 98.0 / 99.0 / 99.0 %, long 97.4 % (4090 + 3090); Q3 97.5 / 96.5 /
+  97.0 %, long 96.4 %; Q4 96.0 / 97.5 / 98.5 %, long 95.3 % (four 4090s). The misses are near-ties of differently
+  rounded activations.
 
 ## Build
 
