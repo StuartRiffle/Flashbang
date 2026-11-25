@@ -6,6 +6,11 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Removed
+
+- The Memory page's Optimize button: fixed rules for QFN on one or two GPUs that tested nothing and overrode what the
+  engine sizes or measures itself (slots, waves, the layer split).
+
 ## [0.2.0] - 2026-11-24
 
 ### Added

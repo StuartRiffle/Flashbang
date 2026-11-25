@@ -545,9 +545,9 @@ tokens.
 - **UI** (`ui/`, plain JS modules, Canvas 2D / WebGL 2, no build step; the front end embeds the files at build
   time): timeline of every lane, the experts' marks and the KV store's copies and files, load strip (right-click: the
   pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;
-  "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars, budgets,
-  Optimize; redrawn once a second), Model (packages: fit, download, load, delete; folders; updates), Tensors (tensor
-  viewer), Settings. During startup the conductor keeps the telemetry going while a helper thread runs the long
+  "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars, budgets
+  and DRAM caches; redrawn once a second), Model (packages: fit, download, load, delete; folders; updates), Tensors
+  (tensor viewer), Settings. During startup the conductor keeps the telemetry going while a helper thread runs the long
   phases (`expert_preload_all`'s reads, a span per expert on the IO rows; building the stages), so the timeline moves.
   Telemetry arrives batched over `/ws?batch=1`.
 - **Tray** (`fe/src/desktop/windows.rs`, Windows): the installed packages' menu (and an update when there is one), and
