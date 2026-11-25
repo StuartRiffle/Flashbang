@@ -409,6 +409,10 @@ struct Model {
     void gemm(const Wt& wt, const float* X, float* Y, int M, cudaStream_t st, const Wt* prev = nullptr) {
         if (wt.type == fb::T_BF16 && op_gemvb(wt.p, wt.N, Y, nullptr, 0, nullptr, X, M, wt.K, st))
             return;
+        if (wt.type == fb::T_F32 && M > 8 && wt.N >= 1024 && wt.K % 16 == 0) {   // the loop gates' gain and forget at many rows
+            ink_sgemm((const float*)wt.p, X, Y, M, wt.N, wt.K, st);
+            return;
+        }
         if (wt.type == fb::T_F32 || wt.type == fb::T_F16 || wt.type == fb::T_BF16) {
             op_gemvf(wt.p, wt.type == fb::T_F32 ? 0 : wt.type == fb::T_F16 ? 1 : 2, X, Y, M, wt.N, wt.K, st);
             return;

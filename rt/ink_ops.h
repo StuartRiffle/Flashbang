@@ -65,3 +65,5 @@ void ink_fres(const float* yd, const int* pos, const float* wts, float* yg, cons
 void ink_keep(const float* k, const float* v, const float* ao, const float* yg, float* ring, size_t rstride, int T, const Meta* m, cudaStream_t st);
 // logits = cap tanh(x / cap) for the first nvu of each row of nv, -inf after (the padding)
 void ink_softcap(float* lg, int rows, int nv, int nvu, float cap, cudaStream_t st);
+// Y[M][N] = X[M][K] W[N][K]^T with f32 weights, tiled for many rows (K % 16 == 0)
+void ink_sgemm(const float* W, const float* X, float* Y, int M, int N, int K, cudaStream_t st);
