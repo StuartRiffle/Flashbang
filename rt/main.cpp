@@ -1465,7 +1465,18 @@ int main(int argc, char** argv) {
             int add = 64 - slots;
             for (int d = 0; d < ndev; d++)
                 add = std::min(add, c0[d] > need(d) ? (int)((c0[d] - need(d)) / std::max<size_t>(c0[d] - c1[d], 1)) : 0);
-            slots += add;
+            // then fewer while they do not fit: past the context's minimum the KV pages grow too (12 a slot)
+            const int s0 = slots;
+            for (; add > 0; add--) {
+                slots = s0 + add;
+                const vector<size_t> c = caps();
+                bool fit = true;
+                for (int d = 0; d < ndev; d++)
+                    fit &= c[d] >= need(d);
+                if (fit)
+                    break;
+            }
+            slots = s0 + add;
             set_n2();
         };
 
