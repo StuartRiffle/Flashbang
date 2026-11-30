@@ -36,7 +36,8 @@ tail padding.
 - **5-8 rows** (`k_gemv_w`): two W rows per warp, each activation chunk loaded once for both (at 8 rows the
   activation loads, not the weights, bound `k_gemv`).
 - **Grouped GEMV** (`k_gemv_g`): the same warp loop per (expert group, two W rows) for the MoE experts.
-- **GEMM** (`k_mma`, M > 8): 128 x 128 x 128 tiles, 8 warps of 64 x 32, `mma.sync` int8 (m16n8k32 / m16n8k16),
+- **GEMM** (`k_mma`, M > 8): 128 x 128 x 128 tiles (or 32 x 128 x 128: `CU_MMA32`, `cu_mma_grouped`'s `bm`), 8 warps
+  of 64 x 32 (16 x 32), `mma.sync` int8 (m16n8k32 / m16n8k16),
   `ldmatrix`. Raw W blocks are staged in shared memory with `cp.async`, prefetched under the previous step's MMA (A
   double buffered), and decoded there. int32 sums run over each span of one float scale, adding integer sub-scales
   with one IMAD per group; one fp32 multiply-add per output and span. Formats with a float scale per 32 elements
@@ -48,9 +49,12 @@ tail padding.
 - GEMV is memory-bound for 4-8 bit formats on GPUs at full clocks; on power-capped GPUs the SM clock drops under
   GEMV and decode instructions per byte set the speed.
 - GEMM time is flat for M = 9..128 (one 128-row tile). Flashbang therefore uses GEMV passes up to 16 rows (32 for
-  outputs up to 4096 wide) and the MMA above (`qfn::Model::gemm`).
-- GEMM is latency-bound: one 256-thread block per SM, decode and MMA phases do not overlap. Smaller tiles with two
-  blocks per SM measured slower.
+  outputs up to 4096 wide) and the MMA above (`qfn::Model::gemm`); Inkling uses the 32-row tiles for 9-32 rows
+  (`ink::Model::gemm`: 12 streams of Q4 on a 3090 at 280 W, 284 -> 309 tok/s).
+- GEMM is latency-bound: one 256-thread block per SM (128-row tiles), decode and MMA phases do not overlap. For full
+  tiles, smaller tiles with two blocks per SM measured slower. For MoE groups of a few dozen rows they are faster:
+  Inkling's prompt chunks give an expert 16 rows on average, and its grouped expert GEMM took 848 instead of 1405 us
+  a call in 32-row tiles (a 3090 at 280 W, Q4's NVFP4 experts, 2K-token prompt).
 
 ## Standalone bench (`fbcu_bench.cpp`)
 

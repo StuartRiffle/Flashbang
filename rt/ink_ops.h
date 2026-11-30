@@ -3,6 +3,7 @@
 // step's varying sizes from its Meta, so a captured graph serves every later step with the same token count.
 // Inkling uses Meta's pos, slots, segments and page tables.
 #include "ops.h"
+#include "../cuda/fbcu.h"
 
 // rows of the convolution ring a slot keeps per visit: a token reads the 3 inputs before it, a step writes its last
 // INK_NCR at their positions (mod INK_NCR), so a rejected draft's rows are overwritten before they are read
@@ -32,6 +33,21 @@ void ink_mix(const float* blocks, int nb, size_t bstride, const float* cur, cons
 // gain then forget), RMS-normed with nw if given
 void ink_gate_in(const float* x, const float* msg, float* cat, int T, cudaStream_t st);
 void ink_gate_out(float* x, const float* msg, const float* gf, const float* nw, float eps, int T, cudaStream_t st);
+// the same for decode rows (T <= INK_GTM), nc gates at once in three kernels: y[c] = gate(x[c], m[c]) with bf16
+// weights (wd [RANK][2 D] down rows, wg [2 D][RANK] gain then forget rows), RMS-normed with nw[c]; only y[0] may be
+// x[0]. dn: 3 T RANK floats, gss: 3 T 4 D / INK_GU
+constexpr int INK_GTM = 32, INK_GU = 64;   // rows at most; the up kernel's threads a block
+struct InkGates {
+    const float* x[3];
+    float* y[3];
+    const float* m[3];
+    const void* wd[3];
+    const void* wg[3];
+    const float* nw[3];
+};
+void ink_gates(const InkGates& gt, int nc, float* dn, float* gss, float eps, int T, cudaStream_t st);
+// n elements from f32 (st 0) or bf16 (st 2) to f16 (dt 1) or bf16 (dt 2)
+void ink_to16(const void* src, int st, void* dst, int dt, size_t n, cudaStream_t s);
 // The causal short convolutions of C channels: (x[t][c] + sum_k w[c][k] in(t - 3 + k) + sum_lag taps[t][h][lag]
 // in(t - lag)) scale, in(t - j) = x[t - j] inside the token's segment, else the slot's ring row of position pos - j
 // (ring + slot * rstride + (p % INK_NCR) * NCH + the channel's offset: k, v, the attention's output, the FFN's).
@@ -43,9 +59,10 @@ void ink_kvq(const float* kr, const float* vr, const float* ring, size_t rstride
              InkKV kv, int T, const Meta* m, cudaStream_t st);
 // attention of each query over its window (1024 positions) or, a global visit, every position before it: 24 heads
 // over 8 KV heads of 128, logit = q . k / sqrt(128) + r_h . rel[d] - sink_h for a distance d < 1024, else - sink_h;
-// a virtual sink logit 0. rel: [1024][16]; out rows of 24 x 128, times sigmoid(gate)
-void ink_attn(const float* q, const float* r, const float* sink, const float* rel, InkKV kv, bool global, const float* gate, float* out, int T,
-              const Meta* m, cudaStream_t st);
+// a virtual sink logit 0. rel: [1024][16]; out rows of 24 x 128, times sigmoid(gate). With qa.q (a 32-span format
+// without mins, decode rows) out is also quantized into qa as cu_quant would; true if it was
+bool ink_attn(const float* q, const float* r, const float* sink, const float* rel, InkKV kv, bool global, const float* gate, float* out,
+              int T, const Meta* m, CuAct qa, cudaStream_t st);
 // the attention's output ao through its convolution into the stream: cur += y, or (a block's first layer) push = cur
 // and cur = y
 void ink_ores(const float* ao, const float* ring, size_t rstride, const float* w, float scale, float* cur, float* push, int T, const Meta* m,
@@ -56,7 +73,10 @@ void ink_route(const float* lg, const float* b, float scale, const float* ds, in
                int* off, int* rows, int* pos, int* nmiss, cudaStream_t st);
 // SiTU of each assignment's gate|up row (times its expert's scale gs, may be null): beta tanh(g / beta) sigmoid(g)
 // lbeta tanh(u / lbeta), into h rows of FF
-void ink_situ(const float* gu, float* h, const int* ids, const int* pos, const float* gs, float beta, float lbeta, int T, cudaStream_t st);
+// and, with an activation format code (cu_act: span << 8 | min group; 0 none, span <= 128), the rows quantized into qa
+// as cu_quant would
+void ink_situ(const float* gu, float* h, const int* ids, const int* pos, const float* gs, float beta, float lbeta, int T, CuAct qa,
+              int code, cudaStream_t st);
 // yg[t] = sum over the token's resident experts k of wts * yd[pos], then through its convolution added to cur
 void ink_fres(const float* yd, const int* pos, const float* wts, float* yg, const float* ring, size_t rstride, const float* w, float scale,
               float* cur, int T, const Meta* m, cudaStream_t st);
@@ -67,6 +87,8 @@ void ink_keep(const float* k, const float* v, const float* ao, const float* yg, 
 void ink_softcap(float* lg, int rows, int nv, int nvu, float cap, cudaStream_t st);
 // Y[M][N] = X[M][K] W[N][K]^T with f32 weights, tiled for many rows (K % 16 == 0)
 void ink_sgemm(const float* W, const float* X, float* Y, int M, int N, int K, cudaStream_t st);
+// the same for few outputs and rows (the router, the sinks), weights wt 0 f32, 1 f16, 2 bf16 (K % 8 == 0)
+void ink_gemv_n(const void* W, int wt, const float* X, float* Y, int M, int N, int K, cudaStream_t st);
 // ---- DSpark (rt/ink.h, Model::spark_*). Its draft steps: nseg segments of SBS rows (s0, sn, sslot, pos, the page
 // tables); its Markov drafts and their probabilities position-major, did[i * INK_NDM + segment]
 constexpr int INK_NDM = MS / 8;   // drafting segments a step (blocks of 8)
