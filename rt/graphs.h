@@ -2,6 +2,7 @@
 #include "../src/std.h"
 #include "mem.h"
 #include "../cuda/launch.h"
+#include <algorithm>
 #include <unordered_map>
 
 struct GraphMemory {
@@ -61,7 +62,36 @@ struct GraphCache {
     struct Family;
     struct Plan {
         vector<Kernel> kernels;
+        vector<vector<int>> deps;   // each kernel's predecessors (the one before it, or its branch's: cu_mark)
         Family* family = nullptr;
+    };
+
+    // a recording's dependencies: the next kernel's, the fork's, and the ends of the branches since it
+    struct Branches {
+        Plan* plan;
+        vector<int> tail, fork, ends;
+        static void kernel(void* c, const cudaKernelNodeParams& p, const size_t* sizes, int n) {
+            auto& b = *(Branches*)c;
+            b.plan->kernels.emplace_back(p, sizes, n);
+            b.plan->deps.push_back(b.tail);
+            b.tail = { (int)b.plan->kernels.size() - 1 };
+        }
+        static void mark(void* c, int m) {
+            auto& b = *(Branches*)c;
+            if (m == CU_FORK) {
+                b.fork = b.tail;
+                b.ends.clear();
+                return;
+            }
+            b.ends.insert(b.ends.end(), b.tail.begin(), b.tail.end());
+            if (m == CU_BRANCH) {
+                b.tail = b.fork;
+            } else {
+                std::sort(b.ends.begin(), b.ends.end());
+                b.ends.erase(std::unique(b.ends.begin(), b.ends.end()), b.ends.end());
+                b.tail = b.ends;
+            }
+        }
     };
 
     struct Family {
@@ -149,9 +179,8 @@ struct GraphCache {
 
         Plan plan;
         {
-            CuLaunchRecorder recorder{ &plan, [](void* context, const cudaKernelNodeParams& p, const size_t* sizes, int n) {
-                                          ((Plan*)context)->kernels.emplace_back(p, sizes, n);
-                                      } };
+            Branches br{ &plan };
+            CuLaunchRecorder recorder{ &br, Branches::kernel, Branches::mark };
             cu_recorder = &recorder;
             f(st);
             cu_recorder = nullptr;
@@ -162,7 +191,7 @@ struct GraphCache {
             group = key >> 16;
         for (auto& family : families) {
             auto& old = family->current->kernels;
-            if (family->group != group || old.size() != plan.kernels.size())
+            if (family->group != group || old.size() != plan.kernels.size() || family->current->deps != plan.deps)
                 continue;
 
             bool same = true;
@@ -193,17 +222,18 @@ struct GraphCache {
         cudaError_t err;
         {
             err = cudaGraphCreate(&graph, 0);
-            cudaGraphNode_t tail = nullptr;
-            for (auto& kernel : plan.kernels) {
+            vector<cudaGraphNode_t> deps;
+            for (size_t i = 0; i < plan.kernels.size(); i++) {
                 if (err != cudaSuccess)
                     break;
 
+                deps.clear();
+                for (int d : plan.deps[i])
+                    deps.push_back(family->nodes[d]);
                 cudaGraphNode_t node;
-                err = cudaGraphAddKernelNode(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0, &kernel.params);
-                if (err == cudaSuccess) {
+                err = cudaGraphAddKernelNode(&node, graph, deps.data(), deps.size(), &plan.kernels[i].params);
+                if (err == cudaSuccess)
                     family->nodes.push_back(node);
-                    tail = node;
-                }
             }
         }
 #if CUDART_VERSION >= 12000

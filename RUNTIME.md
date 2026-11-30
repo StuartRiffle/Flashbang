@@ -225,6 +225,7 @@ after sampling, for each sampled segment (s: its last kept token's position, t: 
   SwiGLU FFN; logits = W_out RMSNorm(x) (the model's lm head)
   for i in 1..7: [h | c | k] = W_j [state | W_1[d_i-1] | hidden_i | f_rnn(s)] + b, d_0 = t
                  state = tanh(c) + sigmoid(h) (state - tanh(c)); d_i = argmax 30 tanh((logits_i + W_2 tanh(k) + b_2) / 30)
+                 over the candidates of logits_i + b_2 (at least its 256 best: W_2's rows for those only)
 ```
 
 Inkling's drafter has no confidence head: a draft's chance to stand is the share of verified drafts with its softmax
@@ -540,7 +541,10 @@ tokens.
   registers; decode rows' loop gates run in three kernels a set (down with the norms, up, norm; the q, k and v gates
   as one set, the FFN's as another) with bf16 weights (the packages' f32 gates hold bf16 values); routing ranks a
   row's experts in shared memory. SiTU writes the down GEMM's int8 activations itself, and decode attention those
-  of the output GEMM (for formats of 32-element spans), as `cu_quant` would.
+  of the output GEMM (for formats of 32-element spans), as `cu_quant` would. In a recorded graph a visit's six
+  attention projections run side by side (decode rows, the GEMV paths), as do its message mix and attention mix, the
+  routing and the experts' input quantization, and the drafter's projections. The drafter's attention splits its
+  context over blocks as decode attention does.
 - `src/` (fbop): the CPU experts through its int8 kernels (`rt/cpugemm.h`), highest ISA by default (`FB_CPU_ISA`
   caps it; `FB_CPU_DISPATCH=rows` prefers AVX2 for small calls on VNNI CPUs). `rt/glue.cpp` (baseline and AVX2):
   sampling scans, SwiGLU, axpy, activation quantization.
@@ -549,7 +553,9 @@ tokens.
   Unprepared shapes launch directly. Plans sharing a kernel sequence share an executable, updating only changed
   nodes. Below 128 MiB free VRAM no executable is created. A plan holds kernels only (`cu_launch` records them): a
   `cudaMemcpyAsync` or `cudaMemsetAsync` inside a graphed function runs once, while it records, and never again, so
-  such a copy is a kernel (`op_copy`).
+  such a copy is a kernel (`op_copy`). Kernels are a chain unless `cu_mark` splits them into branches (`CU_FORK`,
+  `CU_BRANCH`, `CU_JOIN`): those run concurrently, so they must not share memory one of them writes (fbcu's split-K
+  workspace included); direct launches ignore the markers.
 
 ## 9. Front end
 

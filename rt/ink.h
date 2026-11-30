@@ -93,6 +93,7 @@ struct Model {
     float* logits = nullptr;
     Meta* md;
     CuAct act{};
+    CuAct actk{}, actv{};   // a global or gated visit's k and v inputs quantized, beside q's in act (parallel projections)
 
     // sampling candidates (last stage), as QFN's
     static constexpr int CAND_K = 256, CCAP = 2048;
@@ -128,6 +129,7 @@ struct Model {
     float* sfr = nullptr;     // f_rnn rows [slot][INK_NCR][D]
     size_t sS = 0;            // sring elements a slot
     float *dx, *dxn, *dq, *dk, *dvv, *dao, *dg, *du;          // the draft rows (up to LMAX)
+    float* dsp = nullptr;                                     // their attention's split partials (ink_sattn)
     float *dst, *djn, *djo, *dmk, *dbias, *dconf, *dscr;     // the Markov head: state, input, gates, mk, columns, chances
     int* ddid = nullptr;                                     // the drafts [SBS][INK_NDM] (row 0: the sampled tokens)
     Meta *smd = nullptr, *hsm = nullptr;                     // the draft rows' meta (device, pinned)
@@ -287,6 +289,7 @@ struct Model {
             dk = dv(R * KVD, "DSpark: k");
             dvv = dv(R * KVD, "DSpark: v");
             dao = dv(R * AH * HD, "DSpark: attention");
+            dsp = dv((size_t)INK_SSPLIT * AKV * SBS * (AH / AKV) * (HD + 2), "DSpark: attention");
             dg = dv(R * SFF, "DSpark: FFN");
             du = dv(R * SFF, "DSpark: FFN");
             dst = dv(INK_NDM * SMR, "DSpark: Markov head");
@@ -321,6 +324,11 @@ struct Model {
         act.q = (int8_t*)dv(A2 * FF / 4 + T2 * AH * HD / 4, "workspace: act.q");
         act.s = dv(A2 * FF / 16 + T2 * AH * HD / 16, "workspace: act.s");
         act.m = dv(A2 * FF / 16 + T2 * AH * HD / 16, "workspace: act.m");
+        for (CuAct* x : { &actk, &actv }) {
+            x->q = (int8_t*)dv(T2 * D / 4, "workspace: act.q");
+            x->s = dv(T2 * D / 16, "workspace: act.s");
+            x->m = dv(T2 * D / 16, "workspace: act.m");
+        }
         wts = dv(A2, "workspace: wts");
         gu = dv(A2 * 2 * FF, "Expert gate/up rows");
         hh = dv(A2 * FF, "Expert hidden rows");
@@ -559,7 +567,9 @@ struct Model {
 
     // Y[M][N] = X[M][K] W^T: float weights by op_gemvf (few outputs and rows ink_gemv_n, bf16 decode sizes op_gemvb),
     // quantized ones by fbcu
-    void gemm(const Wt& wt, const float* X, float* Y, int M, cudaStream_t st, const Wt* prev = nullptr, bool quantized = false) {
+    void gemm(const Wt& wt, const float* X, float* Y, int M, cudaStream_t st, const Wt* prev = nullptr, bool quantized = false,
+              const CuAct* qa = nullptr) {
+        const CuAct& a = qa ? *qa : act;   // the activations (quantized: already there)
         const auto fl = [](int t) { return t == fb::T_F32 || t == fb::T_F16 || t == fb::T_BF16; };
         const int ft = wt.type == fb::T_F32 ? 0 : wt.type == fb::T_F16 ? 1 : 2;
         if (fl(wt.type) && wt.N <= 128 && M <= 32 && wt.K % 8 == 0) {   // the router, the sinks
@@ -578,10 +588,10 @@ struct Model {
         }
 
         if (!quantized && (!prev || fl(prev->type) || prev->K != wt.K || cu_act(prev->type) != cu_act(wt.type)))
-            cu_quant(wt.type, X, M, wt.K, act);
+            cu_quant(wt.type, X, M, wt.K, a);
         // the GEMV takes up to 8 rows a pass, each pass reading the weights again: more rows on the tensor cores, in
         // tiles of 32 rows up to 32
-        cu_gemm(wt.type, wt.p, wt.ld, act, Y, M, wt.N, wt.K, M <= 8 ? CU_GEMV : M <= 32 ? CU_MMA32 : CU_MMA);
+        cu_gemm(wt.type, wt.p, wt.ld, a, Y, M, wt.N, wt.K, M <= 8 ? CU_GEMV : M <= 32 ? CU_MMA32 : CU_MMA);
     }
 
     float* ring_at(int vv, int ch) const { return ring + (size_t)(vv - v0) * NRB + ch; }
@@ -643,8 +653,11 @@ struct Model {
                 op_copy(cur, pre, (size_t)T * D, st);
             }
         }
-        if (msgs)   // the q, k, v and FFN messages: a mix of the bank
+        if (msgs) {   // the q, k, v and FFN messages: a mix of the bank (beside the attention's mix: a graph branch)
+            cu_mark(CU_FORK);
             ink_mix(bank, 1, S, bank + S, fp(lw.msg_q), 4, msg, S, InkNorm{}, T, st);
+            cu_mark(CU_BRANCH);
+        }
 
         // the attention's inputs: the depth mix (one for a window layer, q / k / v for a global one) and its norms; with
         // messages the norms follow the gates
@@ -657,6 +670,8 @@ struct Model {
             ink_mix(blk, nb, S, cur, fp(lw.res_q), glob ? 3 : 1, xin, S, mn, T, st);
         else   // layer 0: its input as it is (a window layer outside the loop)
             op_rms(cur, D, xin, D, an[0], 1, T, D, eps, st);
+        if (msgs)
+            cu_mark(CU_JOIN);
         if (msgs) {   // the q, k and v gates (a window layer's all from its one mix)
             const float* gx[3] = { xq, glob ? xk : xq, glob ? xv : xq };
             float* gy[3] = { xq, xk, xv };
@@ -666,16 +681,47 @@ struct Model {
             xk = xv = xq;
 
         // q, k, v, r, the gate and the sinks; k and v through their convolutions (global layers: with input taps) into
-        // the KV; the attention; its output through its convolution into the stream
-        gemm(lw.wq, xq, q, T, st);
-        gemm(lw.wgate, xq, gate, T, st, &lw.wq);
-        gemm(lw.wrel, xq, r, T, st, &lw.wgate);
-        gemm(lw.wsink, xq, sink, T, st, &lw.wrel);
-        gemm(lw.wk, xk, kr, T, st, xk == xq ? &lw.wrel : nullptr);
-        gemm(lw.wv, xv, vr, T, st, xv == xk ? &lw.wk : nullptr);
-        if (glob) {
-            gemm(lw.kproj, xk, kt, T, st);
-            gemm(lw.vproj, xv, vt, T, st);
+        // the KV; the attention; its output through its convolution into the stream. Decode rows whose projections share
+        // an activation format: each distinct input quantized (k's and v's into their own buffers), then the six at once
+        // (graph branches; the GEMV paths only, as the MMA's split-K workspace is shared)
+        const int qf = cu_act(lw.wq.type);
+        if (T <= 8 && qf >= 0 && cu_act(lw.wgate.type) == qf && cu_act(lw.wrel.type) == qf && cu_act(lw.wk.type) == qf &&
+            cu_act(lw.wv.type) == qf) {
+            const CuAct* ak = xk == xq ? &act : &actk;
+            const CuAct* av = xv == xq ? &act : &actv;
+            cu_quant(lw.wq.type, xq, T, D, act);
+            if (xk != xq)
+                cu_quant(lw.wk.type, xk, T, D, actk);
+            if (xv != xq)
+                cu_quant(lw.wv.type, xv, T, D, actv);
+            cu_mark(CU_FORK);
+            gemm(lw.wq, xq, q, T, st, nullptr, true);
+            cu_mark(CU_BRANCH);
+            gemm(lw.wgate, xq, gate, T, st, nullptr, true);
+            cu_mark(CU_BRANCH);
+            gemm(lw.wrel, xq, r, T, st, nullptr, true);
+            cu_mark(CU_BRANCH);
+            gemm(lw.wsink, xq, sink, T, st);
+            cu_mark(CU_BRANCH);
+            gemm(lw.wk, xk, kr, T, st, nullptr, true, ak);
+            if (glob)
+                gemm(lw.kproj, xk, kt, T, st);
+            cu_mark(CU_BRANCH);
+            gemm(lw.wv, xv, vr, T, st, nullptr, true, av);
+            if (glob)
+                gemm(lw.vproj, xv, vt, T, st);
+            cu_mark(CU_JOIN);
+        } else {
+            gemm(lw.wq, xq, q, T, st);
+            gemm(lw.wgate, xq, gate, T, st, &lw.wq);
+            gemm(lw.wrel, xq, r, T, st, &lw.wgate);
+            gemm(lw.wsink, xq, sink, T, st, &lw.wrel);
+            gemm(lw.wk, xk, kr, T, st, xk == xq ? &lw.wrel : nullptr);
+            gemm(lw.wv, xv, vr, T, st, xv == xk ? &lw.wk : nullptr);
+            if (glob) {
+                gemm(lw.kproj, xk, kt, T, st);
+                gemm(lw.vproj, xv, vt, T, st);
+            }
         }
         const float s1 = 1.f / sqrtf((float)NC + 1), s2 = 1.f / sqrtf(2.f * NC + 1);
         ink_kvq(kr, vr, ring_at(vv, CK_), sR, fp(lw.kconv), fp(lw.vconv), glob ? kt : nullptr, glob ? vt : nullptr, glob ? s2 : s1, q, r,
@@ -694,10 +740,15 @@ struct Model {
             const float* fn[1] = { fp(lw.ffn_norm) };
             gates(l, 3, 1, fx, fy, msg + 3 * S, fn, T, st);
         }
-        gemm(lw.router, xf, lg, T, st);
         const XCache::Layer& xl = xc->L[l];
         const float* gs = xs + (size_t)l * 2 * NE;
+        cu_mark(CU_FORK);   // the routing beside the experts' input quantization (graph branches)
+        gemm(lw.router, xf, lg, T, st);
         ink_route(lg, fp(lw.bias), rscale, gs + NE, T, ids, wts, xl.dslot, ng, gslot, goff, rows, pos, nmiss, st);
+        cu_mark(CU_BRANCH);
+        if (xl.tg != fb::T_BF16)
+            cu_quant(xl.tg, xf, T, D, act);
+        cu_mark(CU_JOIN);
         const int A = T * TOPK, gmax = std::min({ A, (int)xl.ex.size(), NE });
         // many rows an expert: each expert's weights read once, on the tensor cores, in tiles of 32 rows while an expert
         // averages fewer (a 256-token chunk: 16)
@@ -706,7 +757,6 @@ struct Model {
         if (xl.tg == fb::T_BF16) {
             ink_gemv_bf16_grouped(xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, xf, gu, 2 * FF, D, st);
         } else {
-            cu_quant(xl.tg, xf, T, D, act);
             if (mma)
                 cu_mma_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, T, act, gu, 2 * FF, D, bm);
             else
@@ -868,32 +918,63 @@ struct Model {
         ink_skeep(smx + SNB * S, sfr, T, md, st);
     }
 
+    // dxn's rows through two or three projections sharing an activation format: one quantization, the GEMVs at once
+    // (graph branches; up to 8 rows, the GEMV paths); else one after another
+    void proj3(const Wt* a, float* ya, const Wt* b, float* yb, const Wt* c, float* yc, int n, cudaStream_t st) {
+        const int f = cu_act(a->type);
+        if (n > 8 || f < 0 || cu_act(b->type) != f || (c && cu_act(c->type) != f)) {
+            gemm(*a, dxn, ya, n, st);
+            gemm(*b, dxn, yb, n, st, a);
+            if (c)
+                gemm(*c, dxn, yc, n, st, b);
+            return;
+        }
+        cu_quant(a->type, dxn, n, a->K, act);
+        cu_mark(CU_FORK);
+        gemm(*a, dxn, ya, n, st, nullptr, true);
+        cu_mark(CU_BRANCH);
+        gemm(*b, dxn, yb, n, st, nullptr, true);
+        if (c) {
+            cu_mark(CU_BRANCH);
+            gemm(*c, dxn, yc, n, st, nullptr, true);
+        }
+        cu_mark(CU_JOIN);
+    }
+
     // the nd blocks of the draft rows (smd, dx): their drafts and the softmax probability of each in ddid, dconf
     void spark_pass(int nd, cudaStream_t st) {
         const int n = nd * SBS;
         for (int b = 0; b < SNB; b++) {
             const SLayer& sl = SB[b];
             op_rms(dx, D, dxn, D, fp(sl.attn_norm), 1, n, D, eps, st);
-            gemm(sl.wq, dxn, dq, n, st);
-            gemm(sl.wk, dxn, dk, n, st, &sl.wq);
-            gemm(sl.wv, dxn, dvv, n, st, &sl.wk);
+            proj3(&sl.wq, dq, &sl.wk, dk, &sl.wv, dvv, n, st);
             ink_sqk(dq, dk, fp(sl.q_norm), fp(sl.k_norm), eps, n, smd, st);
-            ink_sattn(dq, dk, dvv, spark_kv(b), b != 1, dao, nd, smd, st);
+            ink_sattn(dq, dk, dvv, spark_kv(b), b != 1, dao, nd, smd, dsp, st);
             gemm(sl.wo, dao, dxn, n, st);
             op_add(dx, dxn, (size_t)n * D, st);
             op_rms(dx, D, dxn, D, fp(sl.ffn_norm), 1, n, D, eps, st);
-            gemm(sl.gate, dxn, dg, n, st);
-            gemm(sl.up, dxn, du, n, st, &sl.gate);
+            proj3(&sl.gate, dg, &sl.up, du, nullptr, nullptr, n, st);
             op_silumul(du, dg, (size_t)n * SFF, st);
             gemm(sl.down, du, dxn, n, st);
             op_add(dx, dxn, (size_t)n * D, st);
         }
         op_rms(dx, D, dxn, D, fp(s_onorm), 1, n, D, eps, st);
-        gemm(out, dxn, logits, n, st);
+        gemm(out, dxn + D, logits + NV, n - 1, st);   // (rows 1 .. n - 1: the first's logits go unread)
+        // the Markov head's drafts among each row's candidates (at least the CAND_K best of its logits + b2): its W_2
+        // rows for those only, not the whole vocabulary's (100 MB) at each of the 7 steps. A bf16 W_2; else all of it
+        const bool cand = s_w2.type == fb::T_BF16;
+        if (cand) {
+            ink_sbias(logits, fp(s_b2), n, st);
+            op_sample_cand(logits, n, NV, CAND_K, chist, csel, CCAP, cval, cidx, ccnt, st);
+        }
         for (int i = 1; i < SBS; i++) {
             ink_sjoint(dst, s_w1.p, ddid, i, dxn, sfr, djn, nd, smd, st);
             gemm(s_jw, djn, djo, nd, st);
             ink_sgate(djo, fp(s_jb), dst, dmk, i, nd, st);
+            if (cand) {
+                ink_spick(cval, cidx, ccnt, CCAP, s_w2.p, dmk, cap, i, ddid, dconf, nd, st);
+                continue;
+            }
             gemm(s_w2, dmk, dbias, nd, st);
             ink_scol(logits, dbias, fp(s_b2), cap, i, nd, st);
             op_argmax_rows(dbias, nd, NVU, nullptr, ddid + i * INK_NDM, st, dconf + i * INK_NDM, dscr);

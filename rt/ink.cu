@@ -1320,10 +1320,14 @@ __global__ void k_sqk(float* q, float* k, const float* qn, const float* kn, floa
     }
 }
 
-// a block of 256 a draft block and KV head, as k_attn_pf: its SQR rows (query qi = row / G, head row % G), keys in
-// tiles of SKT staged in shared memory (f16), the context's before the block's; scores 3 rows x 1 key a thread, the
-// output 3 rows x 4 dims
-__global__ void __launch_bounds__(256) k_sattn(const float* q, const float* k, const float* v, InkKV c, bool window, float* out, const Meta* m) {
+// a block of 256 a draft block, KV head and key split, as k_attn_pf: its SQR rows (query qi = row / G, head row % G),
+// keys in tiles of SKT staged in shared memory (f16), the context's before the block's; scores 3 rows x 1 key a thread,
+// the output 3 rows x 4 dims. The tiles split over gridDim.z blocks, 4 tiles a block at least (the every-position
+// layer reads the whole context); each split's softmax partials (max, sum, values a row) into part, merged by the last
+// block of the (draft block, KV head) to finish
+__device__ unsigned g_scnt[INK_NDM * AKV];
+__global__ void __launch_bounds__(256)
+    k_sattn(const float* q, const float* k, const float* v, InkKV c, bool window, float* out, const Meta* m, float* part) {
     __shared__ __align__(16) float sq[SQR][SQ];
     __shared__ __align__(16) __half sk[SKT][KLD], sv[SKT][KLD];
     __shared__ float ss[SQR][SKT + 1];
@@ -1334,6 +1338,10 @@ __global__ void __launch_bounds__(256) k_sattn(const float* q, const float* k, c
 
     const int r0 = m->s0[g], P = m->pos[r0];
     const int j0 = window ? max(0, P - (SWIN - 1)) : 0, nc = P - j0, nk = nc + SBS;
+    const int nt = (nk + SKT - 1) / SKT, ne = min((int)gridDim.z, (nt + 3) / 4), sp = blockIdx.z;   // tiles, splits used
+    if (sp >= ne)
+        return;
+    const int kb = sp * nt / ne * SKT, ke = min(nk, (sp + 1) * nt / ne * SKT);
     for (int i = tid; i < SQR * HD; i += 256) {
         const int qi = i / (G * HD), h = i / HD % G, d = i % HD;
         sq[qi * G + h][d] = q[((size_t)(r0 + qi) * AH + kh * G + h) * HD + d] * rsqrtf((float)HD);
@@ -1344,7 +1352,7 @@ __global__ void __launch_bounds__(256) k_sattn(const float* q, const float* k, c
     }
 
     float acc[3][4] = {};
-    for (int k0 = 0; k0 < nk; k0 += SKT) {
+    for (int k0 = kb; k0 < ke; k0 += SKT) {
         __syncthreads();
         for (int kk = w; kk < SKT; kk += 8) {   // a warp a key row
             const int u = k0 + kk;
@@ -1409,10 +1417,48 @@ __global__ void __launch_bounds__(256) k_sattn(const float* q, const float* k, c
     }
 
     __syncthreads();
-    for (int i = 0; i < 3; i++) {
-        const int row = 3 * w + i, qi = row / G, h = row % G;
+    if (ne == 1) {
+        for (int i = 0; i < 3; i++) {
+            const int row = 3 * w + i, qi = row / G, h = row % G;
+            for (int u = 0; u < 4; u++)
+                out[((size_t)(r0 + qi) * AH + kh * G + h) * HD + 4 * lane + u] = acc[i][u] / sl[row];
+        }
+        return;
+    }
+
+    float* pb = part + (size_t)(g * AKV + kh) * gridDim.z * SQR * (HD + 2);   // this (draft block, KV head)'s partials
+    float* pp = pb + (size_t)sp * SQR * (HD + 2);
+    for (int i = 0; i < 3; i++)
         for (int u = 0; u < 4; u++)
-            out[((size_t)(r0 + qi) * AH + kh * G + h) * HD + 4 * lane + u] = acc[i][u] / sl[row];
+            pp[(3 * w + i) * (HD + 2) + 2 + 4 * lane + u] = acc[i][u];
+    for (int row = tid; row < SQR; row += 256) {
+        pp[row * (HD + 2)] = sm[row];
+        pp[row * (HD + 2) + 1] = sl[row];
+    }
+    __shared__ bool last;
+    __threadfence();
+    __syncthreads();
+    if (!tid) {
+        last = atomicAdd(&g_scnt[g * AKV + kh], 1u) == (unsigned)ne - 1;
+        if (last)
+            g_scnt[g * AKV + kh] = 0;
+    }
+    __syncthreads();
+    if (!last)
+        return;
+
+    for (int i = tid; i < SQR * HD; i += 256) {
+        const int row = i / HD, e = i % HD, qi = row / G, h = row % G;
+        float M = -INFINITY, L = 0, A = 0;
+        for (int s = 0; s < ne; s++)
+            M = fmaxf(M, __ldcg(pb + ((size_t)s * SQR + row) * (HD + 2)));
+        for (int s = 0; s < ne; s++) {
+            const float* x = pb + ((size_t)s * SQR + row) * (HD + 2);
+            const float f = expf(__ldcg(x) - M);
+            L += __ldcg(x + 1) * f;
+            A += __ldcg(x + 2 + e) * f;
+        }
+        out[((size_t)(r0 + qi) * AH + kh * G + h) * HD + e] = A / L;
     }
 }
 
@@ -1447,6 +1493,93 @@ __global__ void k_scol(const float* lg, float* bias, const float* b2, float cap,
 
     const int g = (int)(idx / NVU), v = (int)(idx % NVU);
     bias[idx] = cap * tanhf((lg[((size_t)g * SBS + i) * NV + v] + bias[idx] + b2[v]) / cap);
+}
+
+// the draft rows' logits plus the Markov head's bias (-inf past the real vocabulary), for their candidates
+__global__ void k_sbias(float* lg, const float* b2, int n) {
+    const size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= (size_t)n * NV)
+        return;
+
+    const int v = (int)(idx % NV);
+    lg[idx] = v < NVU ? lg[idx] + b2[v] : -INFINITY;
+}
+
+// a Markov step over each draft block's candidates (row i's logits + b2, op_sample_cand): candidate v's score cap
+// tanh((x_v + W_2[v] . mk) / cap), a thread a candidate (W_2 bf16 [NVU][SMR]); the draft the best (ties: the lower id),
+// its softmax probability over the candidates
+constexpr int SPK = 8;   // candidates a thread at most (op_sample_cand's cap / 256)
+__global__ void __launch_bounds__(256) k_spick(const float* cval, const int* cidx, const int* ccnt, int ccap, const __nv_bfloat16* w2,
+                                               const float* mk, float cap, int i, int* did, float* conf) {
+    __shared__ __align__(16) float smk[SMR];
+    __shared__ float bv[8], bs[8];
+    __shared__ int bi[8];
+    const int g = blockIdx.x, r = g * SBS + i, tid = threadIdx.x, l = tid & 31, w = tid >> 5;
+    for (int k = tid; k < SMR; k += 256)
+        smk[k] = mk[g * SMR + k];
+    __syncthreads();
+
+    const int n = min(ccnt[r], ccap);
+    float sc[SPK], best = -INFINITY;
+    int bix = 0x7fffffff;
+#pragma unroll
+    for (int k = 0; k < SPK; k++) {
+        const int c = tid + 256 * k;
+        sc[k] = -INFINITY;
+        if (c >= n)
+            continue;
+        const int v = cidx[(size_t)r * ccap + c];
+        const uint4* wr = (const uint4*)(w2 + (size_t)v * SMR);
+        float d = 0;
+        for (int j = 0; j < SMR / 8; j++) {
+            float wf[8];
+            cvt8<2>(__ldg(wr + j), wf);
+            const float4 a = *(const float4*)&smk[8 * j], b = *(const float4*)&smk[8 * j + 4];
+            d += dot8(wf, a, b);
+        }
+        sc[k] = cap * tanhf((cval[(size_t)r * ccap + c] + d) / cap);
+        if (sc[k] > best || (sc[k] == best && v < bix)) {
+            best = sc[k];
+            bix = v;
+        }
+    }
+
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+        if (ov > best || (ov == best && oi < bix)) {
+            best = ov;
+            bix = oi;
+        }
+    }
+    if (!l) {
+        bv[w] = best;
+        bi[w] = bix;
+    }
+    __syncthreads();
+    best = bv[0];
+    bix = bi[0];
+    for (int k = 1; k < 8; k++)
+        if (bv[k] > best || (bv[k] == best && bi[k] < bix)) {
+            best = bv[k];
+            bix = bi[k];
+        }
+
+    float s = 0;
+#pragma unroll
+    for (int k = 0; k < SPK; k++)
+        s += sc[k] > -INFINITY ? __expf(sc[k] - best) : 0.f;
+    s = warp_sum(s);
+    if (!l)
+        bs[w] = s;
+    __syncthreads();
+    if (!tid) {
+        float t = 0;
+        for (int k = 0; k < 8; k++)
+            t += bs[k];
+        did[i * INK_NDM + g] = bix;
+        conf[i * INK_NDM + g] = 1.f / t;
+    }
 }
 
 }   // namespace
@@ -1569,8 +1702,9 @@ void ink_sqk(float* q, float* k, const float* qn, const float* kn, float eps, in
     cu_launch(k_sqk, n, 256, 0, st, q, k, qn, kn, eps, n, m);
 }
 
-void ink_sattn(const float* q, const float* k, const float* v, InkKV kv, bool window, float* o, int nd, const Meta* m, cudaStream_t st) {
-    cu_launch(k_sattn, dim3(nd, AKV), 256, 0, st, q, k, v, kv, window, o, m);
+void ink_sattn(const float* q, const float* k, const float* v, InkKV kv, bool window, float* o, int nd, const Meta* m, float* part,
+               cudaStream_t st) {
+    cu_launch(k_sattn, dim3(nd, AKV, std::max(1, INK_SSPLIT / nd)), 256, 0, st, q, k, v, kv, window, o, m, part);
 }
 
 void ink_sjoint(const float* state, const void* w1, const int* did, int i, const float* hidden, const float* fring, float* joint, int nd,
@@ -1584,4 +1718,15 @@ void ink_sgate(const float* jo, const float* jb, float* state, float* mk, int i,
 
 void ink_scol(const float* logits, float* bias, const float* b2, float cap, int i, int nd, cudaStream_t st) {
     cu_launch(k_scol, blocks((size_t)nd * NVU, 256), 256, 0, st, logits, bias, b2, cap, i, nd);
+}
+
+void ink_sbias(float* logits, const float* b2, int n, cudaStream_t st) {
+    cu_launch(k_sbias, blocks((size_t)n * NV, 256), 256, 0, st, logits, b2, n);
+}
+
+void ink_spick(const float* cval, const int* cidx, const int* ccnt, int ccap, const void* w2, const float* mk, float cap, int i, int* did,
+               float* conf, int nd, cudaStream_t st) {
+    if (ccap > 256 * SPK)
+        abort();
+    cu_launch(k_spick, nd, 256, 0, st, cval, cidx, ccnt, ccap, (const __nv_bfloat16*)w2, mk, cap, i, did, conf);
 }

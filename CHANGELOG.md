@@ -8,17 +8,22 @@ settings, packages or the engine protocol.
 
 ### Changed
 
-- Inkling 2 Mini decodes and prefills faster. Q4 on one RTX 3090 at 280 W (`--mode bench --preload wait`, 256
-  tokens a stream, without drafts unless noted): one stream 76.6 -> 99.3 tok/s (with drafts 91.0 -> 105), 8 streams
-  256 -> 277, 12 streams 282 -> 318; one stream after a 2K / 8K / 16K-token prompt 52.3 / 40.2 / 30.6 -> 92.1 / 89.6 /
-  84.8 tok/s, those prompts' first tokens after 2.17 / 9.51 / 20.4 -> 1.56 / 7.0 / 15.5 s.
+- Inkling 2 Mini is faster throughout: a third more tokens a second for one stream, a fifth more for eight, two to
+  three times as many after long prompts (8K - 16K tokens), prompts processed 1.4x as fast, and its DSpark drafts
+  gain more, most after long prompts.
   - Decode attention splits each row's keys over blocks (a key a lane) instead of a block per KV head walking every
     key in turn (at 8K tokens it took half of each step).
   - The depth mix, the K / V convolutions, routing and the FFN's gather run in fewer, wider kernels; decode rows' loop
     gates in six kernels a visit (were sixteen), their weights in bf16 (the packages' f32 gates hold bf16 values);
     SiTU and decode attention quantize the next GEMM's activations themselves.
+  - Independent kernels run side by side in the CUDA graphs (`cu_mark` branches): a visit's six attention
+    projections, its message mix beside its attention mix, the routing beside the experts' input quantization, and
+    the drafter's projections.
   - Dense projections of 9 - 32 rows run on the tensor cores in 32-row tiles (`CU_MMA32`) instead of GEMV passes of 8
     rows, and prompt chunks' experts in 32-row tiles (`cu_mma_grouped`'s `bm`).
+  - The drafter's Markov head scores each draft position's candidates (at least the 256 best of its logits and bias)
+    instead of the whole vocabulary at each of its 7 steps, its attention splits the context over blocks, and its lm
+    head skips the row it does not read.
 
 ## [0.3.0] - 2026-11-24
 
