@@ -68,6 +68,9 @@ __global__ void add_value(int* p, int n) {
 __global__ void scale_value(int* p, int n) {
     *p *= n;
 }
+__global__ void sum_values(int* out, const int* a, const int* b) {
+    *out = *a + *b;
+}
 
 int main() {
     Space space;
@@ -220,10 +223,42 @@ int main() {
     if (actual != 15 || memory.bypassed != 1)
         return 1;
 
+    // branches (cu_mark): two kernels from the fork, the one after the join waits for both; the same kernels in a chain
+    // do not share its executable; direct launches ignore the markers
     cache.clear();
     memory.reset();
+    int* v3;
+    CK(cudaMalloc(&v3, 3 * sizeof(int)));
+    CK(cudaMemsetAsync(v3, 0, 3 * sizeof(int), st));
+    auto body = [&](cudaStream_t s, bool marks) {
+        cu_launch(add_value, 1, 1, 0, s, v3, 5);
+        if (marks)
+            cu_mark(CU_FORK);
+        cu_launch(sum_values, 1, 1, 0, s, v3 + 1, (const int*)v3, (const int*)v3);
+        if (marks)
+            cu_mark(CU_BRANCH);
+        cu_launch(sum_values, 1, 1, 0, s, v3 + 2, (const int*)v3, (const int*)v3);
+        if (marks)
+            cu_mark(CU_JOIN);
+        cu_launch(sum_values, 1, 1, 0, s, v3, (const int*)(v3 + 1), (const int*)(v3 + 2));
+    };
+    cache.run(20, st, [&](cudaStream_t s) { body(s, true); });
+    cache.run(20, st, [&](cudaStream_t s) { body(s, true); });   // ((0 + 5) 4 + 5) 4
+    const vector<vector<int>> deps = { {}, { 0 }, { 0 }, { 1, 2 } };
+    if (cache.plans[20].deps != deps)
+        return 1;
+    cache.run(21, st, [&](cudaStream_t s) { body(s, false); });   // (100 + 5) 4
+    body(st, true);                                               // (420 + 5) 4, launched directly
+    CK(cudaStreamSynchronize(st));
+    CK(cudaMemcpy(&actual, v3, sizeof(int), cudaMemcpyDeviceToHost));
+    if (actual != 1700 || memory.captured != 2)
+        return 1;
+
+    cache.clear();
+    memory.reset();
+    CK(cudaFree(v3));
     CK(cudaStreamDestroy(st));
     CK(cudaFree(value));
-    puts("graph cache: dependencies/replay, queued updates, prepare without execution, sealed admission, low headroom, "
+    puts("graph cache: dependencies/replay, branches, queued updates, prepare without execution, sealed admission, low headroom, "
          "create/node/instantiate/upload/update OOM, clear/retry passed");
 }

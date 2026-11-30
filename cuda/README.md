@@ -18,8 +18,9 @@ cu_gemv_grouped(w, W, ldw, wstride, ng, gslot, off, rows, gmax, act, C, N, K)
 
 Kernels launch on the calling thread's default stream. The engine builds `fbcu.cu` with `--default-stream
 per-thread`, so each GPU lane's kernels go to its own stream, and all launches go through `cu_launch`
-(`launch.h`), so CUDA graph capture (`rt/graphs.h`) sees them. W must be 16-byte aligned with 16 bytes of readable
-tail padding.
+(`launch.h`), so CUDA graph capture (`rt/graphs.h`) sees them; `cu_mark` there splits a recording into branches that
+run concurrently (the MMA's split-K workspace is one per device: no two branches may use it). W must be 16-byte
+aligned with 16 bytes of readable tail padding.
 
 ## Kernels (`fbcu.cu`)
 

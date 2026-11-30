@@ -107,7 +107,10 @@ void ink_skeep(const float* f, float* ring, int T, const Meta* m, cudaStream_t s
 void ink_sqk(float* q, float* k, const float* qn, const float* kn, float eps, int n, const Meta* m, cudaStream_t st);
 // each draft block's attention: its rows over the context before it (window: the last SWIN - 1 positions, else every
 // one) and over all of the block's own rows; o rows of 24 x 128
-void ink_sattn(const float* q, const float* k, const float* v, InkKV kv, bool window, float* o, int nd, const Meta* m, cudaStream_t st);
+// (its keys split over up to INK_SSPLIT / nd blocks a draft block and KV head; part: INK_SSPLIT AKV SBS 24 130 floats)
+constexpr int INK_SSPLIT = 16;
+void ink_sattn(const float* q, const float* k, const float* v, InkKV kv, bool window, float* o, int nd, const Meta* m, float* part,
+               cudaStream_t st);
 // the Markov head's input at block position i: [state | W1[the draft before] | the block's hidden row i | f_rnn of
 // the position before the block] (state zero at i = 1); then its gates: state = c + sigmoid(g) (state - c), c =
 // tanh(.), mk = tanh(.); then col = cap tanh((logits of row i + bias + b2) / cap) over the first NVU
@@ -115,6 +118,12 @@ void ink_sjoint(const float* state, const void* w1, const int* did, int i, const
                 const Meta* m, cudaStream_t st);
 void ink_sgate(const float* jo, const float* jb, float* state, float* mk, int i, int nd, cudaStream_t st);
 void ink_scol(const float* logits, float* bias, const float* b2, float cap, int i, int nd, cudaStream_t st);
+// the same over each block's candidates: the draft rows' logits + b2 (ink_sbias: -inf past NVU, n rows of NV), their
+// candidates (op_sample_cand: cval, cidx, ccnt, ccap a row), then a step's col for those only (W_2 bf16 [NVU][SMR],
+// mk [nd][SMR]) and its best, did[i INK_NDM + g], with its probability over the candidates, conf[i INK_NDM + g]
+void ink_sbias(float* logits, const float* b2, int n, cudaStream_t st);
+void ink_spick(const float* cval, const int* cidx, const int* ccnt, int ccap, const void* w2, const float* mk, float cap, int i, int* did,
+               float* conf, int nd, cudaStream_t st);
 // cu_gemv_grouped for bf16 experts (fbcu has no kernel for them), on f32 activation rows X
 void ink_gemv_bf16_grouped(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows, int gmax,
                            const float* X, float* Y, int N, int K, cudaStream_t st);
