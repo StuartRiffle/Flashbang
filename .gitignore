@@ -6,6 +6,7 @@ local/
 flashbang.yaml
 __pycache__/
 .vs/
+.claude/worktrees/
 
 *.exe
 *.pdb
