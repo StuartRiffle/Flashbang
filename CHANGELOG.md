@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-30
+
 ### Changed
 
 - Inkling 2 Mini is faster throughout: a third more tokens a second for one stream, a fifth more for eight, two to
