@@ -14,7 +14,7 @@ struct CuAct {
     float* m;
 };
 
-enum CuPath { CU_AUTO, CU_MMA, CU_GEMV };
+enum CuPath { CU_AUTO, CU_MMA, CU_GEMV, CU_MMA32 };   // CU_MMA32: the MMA in tiles of 32 rows (few rows)
 
 bool cu_supported(int w);                                      // weight type w has a GPU kernel
 void cu_init();                                                // on each device before use: the IQ codebooks, the split-K workspace
@@ -26,6 +26,7 @@ void cu_gemm(int w, const uint8_t* W, size_t ldw, CuAct a, float* C, int M, int 
 // ldw bytes) with the activation rows of positions off[g] .. off[g + 1] (rows[p], or p if rows is null) into C[p][N]
 void cu_gemv_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
                      int gmax, CuAct a, float* C, int N, int K);
-// the same on the tensor cores (k_mma, for groups of many rows): up to mmax rows a group, N % 128 == 0
+// the same on the tensor cores (k_mma, for groups of many rows): up to mmax rows a group, N % 128 == 0; tiles of bm
+// rows, 128 or 32 (groups of a few dozen rows: less padding, two blocks an SM)
 void cu_mma_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
-                    int gmax, int mmax, CuAct a, float* C, int N, int K);
+                    int gmax, int mmax, CuAct a, float* C, int N, int K, int bm);

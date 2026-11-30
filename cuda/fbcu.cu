@@ -871,7 +871,8 @@ template <int T, int MR> __global__ void __launch_bounds__(128)
 }
 
 // ---------------------------------------------------------------------------------------------
-// GEMM on int8 tensor cores (mma.sync, sm_80+). Block 128 x 128, K step 128, 8 warps of 64 x 32. Raw weight blocks
+// GEMM on int8 tensor cores (mma.sync, sm_80+). Block BMT x 128 (BMT 128, or 32 for few rows: a MoE group's), K step
+// 128, 8 warps of BMT / 2 x 32. Raw weight blocks
 // are staged in shared memory (cp.async, prefetched under the previous step's MMA, like the double-buffered A tile),
 // then decoded there to int8 + scales. int32 sums run over each span of one float scale (up to 256, so across two
 // K steps): mma accumulates directly, or with IS adds sub-scale * group sum. Each span then takes one fp32
@@ -899,15 +900,15 @@ __device__ __forceinline__ void mma_k16(uint32_t a0, uint32_t a1, uint32_t b0, i
 // raw weight stage: whole blocks covering at least BK elements. Rows are copied as the 16-byte pieces around them,
 // keeping their alignment (decode starts at the row's offset lead; reads up to 15 bytes past the last row, so W
 // needs 16 bytes of tail padding).
-template <int T> struct Stage {
+template <int T, int BMT = BM> struct Stage {
     using F = Fmt<T>;
     static constexpr int SK = F::QK > BK ? F::QK : BK, BYTES = F::BY * SK / F::QK;
     static constexpr bool V16 = BYTES % 16 == 0;
     static constexpr int NV = V16 ? BYTES / 16 : (BYTES + 30) / 16, LD = 16 * (NV | 1);   // odd: rows on distinct banks
     // FL: span of one fp32 step, FS: its slots per K step. Weight scales: s [BK / FS][BN], m (MIN), is (IS) [BK / G][BN]
     static constexpr int FL = F::SG, FS = FL < BK ? FL : BK;
-    static constexpr int FA = BM * BK / 32, FM = F::MIN ? BM * BK / F::G : 0, FW = BN * (BK / FS + (F::MIN + F::IS) * BK / F::G);
-    static constexpr size_t SMEM = (size_t)BN * LD + (size_t)(2 * BM + BN) * LDS + 4 * (2 * (FA + FM) + FW);
+    static constexpr int FA = BMT * BK / 32, FM = F::MIN ? BMT * BK / F::G : 0, FW = BN * (BK / FS + (F::MIN + F::IS) * BK / F::G);
+    static constexpr size_t SMEM = (size_t)BN * LD + (size_t)(2 * BMT + BN) * LDS + 4 * (2 * (FA + FM) + FW);
 };
 
 // grouped (MoE experts, k_mma<T, true>): block z takes group z < *ng, its rows off[z] .. off[z + 1] (activation rows
@@ -917,18 +918,19 @@ struct Groups {
     size_t wstride;
 };
 
-template <int T, bool GR = false> __global__ void __launch_bounds__(NT)
+template <int T, bool GR = false, int BMT = BM> __global__ void __launch_bounds__(NT)
     k_mma(const uint8_t* __restrict__ W, size_t ldw, CuAct a, float* __restrict__ C, int M, int N, int K, Groups gp = {}) {
     using F = Fmt<T>;
-    using S = Stage<T>;
+    using S = Stage<T, BMT>;
     constexpr int G = F::G, QK = F::QK, BY = F::BY, FL = S::FL, FS = S::FS;
+    constexpr int WR = BMT / 2, MI = BMT / 32;   // a warp's rows, its 16-row slices
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t* sRaw = smem;
-    int8_t *sA = (int8_t*)(smem + BN * S::LD), *sB = sA + 2 * BM * LDS;
+    int8_t *sA = (int8_t*)(smem + BN * S::LD), *sB = sA + 2 * BMT * LDS;
     float *sAf = (float*)(sB + BN * LDS), *sWs = sAf + 2 * (S::FA + S::FM), *sWm = sWs + BN * BK / FS;
     int* sWi = (int*)(sWm + (F::MIN ? BN * BK / G : 0));
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 2, wn = warp & 3, g = lane >> 2, t = lane & 3;
-    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN, nc = K / 32;
+    const int m0 = blockIdx.y * BMT, n0 = blockIdx.x * BN, nc = K / 32;
     int rb = 0;   // grouped: the group's first position
     if (GR) {
         const int z = blockIdx.z;
@@ -960,32 +962,35 @@ template <int T, bool GR = false> __global__ void __launch_bounds__(NT)
         }
     };
 
-    // per thread: A rows tid / (BK / 16) + 32 u, scale rows tid / (BK / 32) + 64 u, min rows tid / (BK / G) + ...
+    // per thread: A pieces i = tid + NT u (row i / (BK / 16)), scales (row i / (BK / 32)), mins (row i / (BK / G))
     auto load_a = [&](int k0, int buf) {
-        int8_t* dA = sA + buf * BM * LDS;
-        for (int u = 0; u < BM * BK / 16 / NT; u++) {
-            const int r = tid / (BK / 16) + u * (NT * 16 / BK), cb = tid % (BK / 16);
+        int8_t* dA = sA + buf * BMT * LDS;
+        for (int u = 0; u < (BMT * BK / 16 + NT - 1) / NT; u++) {
+            const int i = tid + NT * u, r = i / (BK / 16), cb = i % (BK / 16);
             const bool ok = m0 + r < M;
-            cp16(dA + r * LDS + 16 * cb, a.q + (size_t)arow(ok ? m0 + r : 0) * K + k0 + 16 * cb, ok);
+            if (i < BMT * BK / 16)
+                cp16(dA + r * LDS + 16 * cb, a.q + (size_t)arow(ok ? m0 + r : 0) * K + k0 + 16 * cb, ok);
         }
 
         float* df = sAf + buf * (S::FA + S::FM);
-        for (int u = 0; u < BM * BK / 32 / NT; u++) {
-            const int r = tid / (BK / 32) + u * (NT * 32 / BK), j = tid % (BK / 32);
+        for (int u = 0; u < (BMT * BK / 32 + NT - 1) / NT; u++) {
+            const int i = tid + NT * u, r = i / (BK / 32), j = i % (BK / 32);
             const bool ok = m0 + r < M;
-            cp4(df + r * (BK / 32) + j, a.s + (size_t)arow(ok ? m0 + r : 0) * nc + k0 / 32 + j, ok);
+            if (i < BMT * BK / 32)
+                cp4(df + r * (BK / 32) + j, a.s + (size_t)arow(ok ? m0 + r : 0) * nc + k0 / 32 + j, ok);
         }
 
         if (F::MIN)
-            for (int u = 0; u < BM * BK / G / NT; u++) {
-                const int r = tid / (BK / G) + u * (NT * G / BK), j = tid % (BK / G);
+            for (int u = 0; u < (BMT * BK / G + NT - 1) / NT; u++) {
+                const int i = tid + NT * u, r = i / (BK / G), j = i % (BK / G);
                 const bool ok = m0 + r < M;
-                cp4(df + S::FA + r * (BK / G) + j, a.m + (size_t)arow(ok ? m0 + r : 0) * (K / G) + k0 / G + j, ok);
+                if (i < BMT * BK / G)
+                    cp4(df + S::FA + r * (BK / G) + j, a.m + (size_t)arow(ok ? m0 + r : 0) * (K / G) + k0 / G + j, ok);
             }
     };
 
-    float acc[4][4][4] = {};
-    int ia[4][4][4] = {};
+    float acc[MI][4][4] = {};
+    int ia[MI][4][4] = {};
     load_w(it0 * BK);
     load_a(it0 * BK, 0);
     cp_commit();
@@ -1027,21 +1032,21 @@ template <int T, bool GR = false> __global__ void __launch_bounds__(NT)
             cp_commit();
         }
 
-        const int8_t* cA = sA + buf * BM * LDS;
+        const int8_t* cA = sA + buf * BMT * LDS;
         const float *cAs = sAf + buf * (S::FA + S::FM), *cAm = cAs + S::FA;
         const int cc = wn * 32 + 2 * t;   // + 8 nj: this thread's column pair
         auto flush = [&](int kf) {        // span done: int32 -> fp32 with the scales at kf in this step
-            float sa[4][2], sw[4][2];
-            for (int mi = 0; mi < 4; mi++)
+            float sa[MI][2], sw[4][2];
+            for (int mi = 0; mi < MI; mi++)
                 for (int e = 0; e < 2; e++)   // constant over FL
-                    sa[mi][e] = cAs[(wm * 64 + mi * 16 + g + 8 * e) * (BK / 32) + kf / 32];
+                    sa[mi][e] = cAs[(wm * WR + mi * 16 + g + 8 * e) * (BK / 32) + kf / 32];
             for (int nj = 0; nj < 4; nj++) {
                 const float2 v = *(const float2*)(sWs + kf / FS * BN + cc + 8 * nj);
                 sw[nj][0] = v.x;
                 sw[nj][1] = v.y;
             }
 
-            for (int mi = 0; mi < 4; mi++)
+            for (int mi = 0; mi < MI; mi++)
                 for (int nj = 0; nj < 4; nj++)
                     for (int e = 0; e < 4; e++) {
                         const int x = ia[mi][nj][e];
@@ -1051,9 +1056,9 @@ template <int T, bool GR = false> __global__ void __launch_bounds__(NT)
         };
 
         for (int ch = 0; ch < BK / 32; ch++) {
-            uint32_t af[4][4], bf[4][2];
-            for (int mi = 0; mi < 4; mi++)
-                ldsm4(af[mi], cA + (wm * 64 + mi * 16 + (lane & 15)) * LDS + 32 * ch + (lane >> 4) * 16);
+            uint32_t af[MI][4], bf[4][2];
+            for (int mi = 0; mi < MI; mi++)
+                ldsm4(af[mi], cA + (wm * WR + mi * 16 + (lane & 15)) * LDS + 32 * ch + (lane >> 4) * 16);
             for (int p = 0; p < 2; p++) {
                 uint32_t x[4];
                 ldsm4(x, sB + (wn * 32 + p * 16 + (lane >> 4) * 8 + (lane & 7)) * LDS + 32 * ch + (lane >> 3 & 1) * 16);
@@ -1072,7 +1077,7 @@ template <int T, bool GR = false> __global__ void __launch_bounds__(NT)
                         is[nj][0] = v.x;
                         is[nj][1] = v.y;
                     }
-                for (int mi = 0; mi < 4; mi++)
+                for (int mi = 0; mi < MI; mi++)
                     for (int nj = 0; nj < 4; nj++) {
                         int z[4] = {}, *d = F::IS ? z : ia[mi][nj];
                         if (G == 32)
@@ -1084,17 +1089,17 @@ template <int T, bool GR = false> __global__ void __launch_bounds__(NT)
                                 ia[mi][nj][e] += is[nj][e & 1] * z[e];
                     }
                 if (F::MIN) {   // m_w * (s_a * sum a) per group
-                    float mw[4][2], am[4][2];
+                    float mw[4][2], am[MI][2];
                     for (int nj = 0; nj < 4; nj++) {
                         const float2 v = *(const float2*)(sWm + gi * BN + cc + 8 * nj);
                         mw[nj][0] = v.x;
                         mw[nj][1] = v.y;
                     }
 
-                    for (int mi = 0; mi < 4; mi++)
+                    for (int mi = 0; mi < MI; mi++)
                         for (int e = 0; e < 2; e++)
-                            am[mi][e] = cAm[(wm * 64 + mi * 16 + g + 8 * e) * (BK / G) + gi];
-                    for (int mi = 0; mi < 4; mi++)
+                            am[mi][e] = cAm[(wm * WR + mi * 16 + g + 8 * e) * (BK / G) + gi];
+                    for (int mi = 0; mi < MI; mi++)
                         for (int nj = 0; nj < 4; nj++)
                             for (int e = 0; e < 4; e++)
                                 acc[mi][nj][e] += mw[nj][e & 1] * am[mi][e >> 1];
@@ -1107,9 +1112,9 @@ template <int T, bool GR = false> __global__ void __launch_bounds__(NT)
         }
     }
 
-    for (int mi = 0; mi < 4; mi++)
+    for (int mi = 0; mi < MI; mi++)
         for (int nj = 0; nj < 4; nj++) {
-            const int r = m0 + wm * 64 + mi * 16 + g, c = n0 + wn * 32 + nj * 8 + 2 * t;
+            const int r = m0 + wm * WR + mi * 16 + g, c = n0 + wn * 32 + nj * 8 + 2 * t;
             if (r < M)
                 *(float2*)(C + (size_t)(rb + r) * N + c) = make_float2(acc[mi][nj][0], acc[mi][nj][1]);
             if (r + 8 < M)
@@ -1196,6 +1201,45 @@ int cu_act(int w) {
     return -1;
 }
 
+// k_mma<T, GR, BMT>'s shared memory attribute on this device (once), and its blocks an SM
+template <int T, bool GR, int BMT> static int mma_setup() {
+    static int occ[16] = {};   // per device
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    if (!occ[dev]) {
+        CK(cudaFuncSetAttribute(k_mma<T, GR, BMT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Stage<T, BMT>::SMEM));
+        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ[dev], k_mma<T, GR, BMT>, NT, Stage<T, BMT>::SMEM));
+        occ[dev] = occ[dev] < 1 ? 1 : occ[dev];
+    }
+    return occ[dev];
+}
+
+template <int T, int BMT> static void mma(const uint8_t* W, size_t ldw, CuAct a, float* C, int M, int N, int K) {
+    const int occ = mma_setup<T, false, BMT>();
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+
+    // split K when the N x M tiles leave SMs idle (occ blocks an SM). Cost in K steps (measured: a step takes longer
+    // with M; the partials' write and reduce take about 3 steps per M floats)
+    constexpr int US = (Stage<T>::SK > Fmt<T>::SG ? Stage<T>::SK : Fmt<T>::SG) / BK;
+    const int bxy = N / BN * ((M + BMT - 1) / BMT), nu = K / BK / US, slots = g_sms[dev] * occ;
+    int ks = 1;
+    double best = 1e30;
+    for (int k = 1; g_ws[dev] && k <= 16 && k <= nu && (k == 1 || (size_t)k * M * N * 4 <= kWs); k++) {
+        const double t = (double)((bxy * k + slots - 1) / slots) * ((nu + k - 1) / k) * US * (1 + std::min(M, BMT) / 600.0) +
+                         (k > 1 ? 1 + 3e-6 * k * M * N : 0);
+        if (t < best) {
+            best = t;
+            ks = k;
+        }
+    }
+
+    cu_launch(k_mma<T, false, BMT>, dim3(N / BN, (M + BMT - 1) / BMT, ks), NT, Stage<T, BMT>::SMEM, cu_default_stream, W, ldw, a,
+              ks > 1 ? g_ws[dev] : C, M, N, K, Groups{});
+    if (ks > 1)
+        cu_launch(k_ksum, (M * N / 4 + 255) / 256, 256, 0, cu_default_stream, g_ws[dev], C, (size_t)M * N, ks);
+}
+
 template <int T> static void launch(const uint8_t* W, size_t ldw, CuAct a, float* C, int M, int N, int K, int path) {
     if (path == CU_GEMV || (path == CU_AUTO && M <= 8) || N % BN) {   // the MMA tiles N by BN (DSF's indexer weights: 32)
         for (int m0 = 0; m0 < M; m0 += 8) {   // up to 8 rows per pass
@@ -1213,34 +1257,10 @@ template <int T> static void launch(const uint8_t* W, size_t ldw, CuAct a, float
             else
                 cu_launch(k_gemv<T, 8>, nb, 128, 0, cu_default_stream, W, ldw, am, Cm, m, N, K);
         }
+    } else if (path == CU_MMA32) {
+        mma<T, 32>(W, ldw, a, C, M, N, K);
     } else {
-        static bool attr[16] = {};   // per device
-        int dev = 0;
-        CK(cudaGetDevice(&dev));
-        if (!attr[dev]) {
-            CK(cudaFuncSetAttribute(k_mma<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Stage<T>::SMEM));
-            attr[dev] = true;
-        }
-
-        // split K when the N x M tiles leave SMs idle (one block per SM). Cost in K steps (measured: a step takes longer
-        // with M; the partials' write and reduce take about 3 steps per M floats)
-        constexpr int US = (Stage<T>::SK > Fmt<T>::SG ? Stage<T>::SK : Fmt<T>::SG) / BK;
-        const int bxy = N / BN * ((M + BM - 1) / BM), nu = K / BK / US;
-        int ks = 1;
-        double best = 1e30;
-        for (int k = 1; g_ws[dev] && k <= 16 && k <= nu && (k == 1 || (size_t)k * M * N * 4 <= kWs); k++) {
-            const double t = (double)((bxy * k + g_sms[dev] - 1) / g_sms[dev]) * ((nu + k - 1) / k) * US * (1 + std::min(M, BM) / 600.0) +
-                             (k > 1 ? 1 + 3e-6 * k * M * N : 0);
-            if (t < best) {
-                best = t;
-                ks = k;
-            }
-        }
-
-        cu_launch(k_mma<T>, dim3(N / BN, (M + BM - 1) / BM, ks), NT, Stage<T>::SMEM, cu_default_stream, W, ldw, a, ks > 1 ? g_ws[dev] : C,
-                  M, N, K, Groups{});
-        if (ks > 1)
-            cu_launch(k_ksum, (M * N / 4 + 255) / 256, 256, 0, cu_default_stream, g_ws[dev], C, (size_t)M * N, ks);
+        mma<T, BM>(W, ldw, a, C, M, N, K);
     }
 
     if (!cu_recorder)
@@ -1274,26 +1294,28 @@ void cu_gemv_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const 
 #undef X
 }
 
+template <int T, int BMT> static void mma_g(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off,
+                                            const int* rows, int gmax, int mmax, CuAct a, float* C, int N, int K) {
+    mma_setup<T, true, BMT>();
+    cu_launch(k_mma<T, true, BMT>, dim3(N / BN, (mmax + BMT - 1) / BMT, gmax), NT, Stage<T, BMT>::SMEM, cu_default_stream, W, ldw, a, C, 0,
+              N, K, Groups{ ng, gslot, off, rows, wstride });
+}
+
 template <int T> static void launch_mg(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off,
-                                       const int* rows, int gmax, int mmax, CuAct a, float* C, int N, int K) {
-    static bool attr[16] = {};   // per device
-    int dev = 0;
-    CK(cudaGetDevice(&dev));
-    if (!attr[dev]) {
-        CK(cudaFuncSetAttribute(k_mma<T, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Stage<T>::SMEM));
-        attr[dev] = true;
-    }
-    cu_launch(k_mma<T, true>, dim3(N / BN, (mmax + BM - 1) / BM, gmax), NT, Stage<T>::SMEM, cu_default_stream, W, ldw, a, C, 0, N, K,
-              Groups{ ng, gslot, off, rows, wstride });
+                                       const int* rows, int gmax, int mmax, CuAct a, float* C, int N, int K, int bm) {
+    if (bm == 32)
+        mma_g<T, 32>(W, ldw, wstride, ng, gslot, off, rows, gmax, mmax, a, C, N, K);
+    else
+        mma_g<T, BM>(W, ldw, wstride, ng, gslot, off, rows, gmax, mmax, a, C, N, K);
     if (!cu_recorder)
         CK(cudaGetLastError());
 }
 
 void cu_mma_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
-                    int gmax, int mmax, CuAct a, float* C, int N, int K) {
+                    int gmax, int mmax, CuAct a, float* C, int N, int K, int bm) {
 #define X(T)                                                                                                                               \
     if (w == T)                                                                                                                            \
-        return launch_mg<T>(W, ldw, wstride, ng, gslot, off, rows, gmax, mmax, a, C, N, K);
+        return launch_mg<T>(W, ldw, wstride, ng, gslot, off, rows, gmax, mmax, a, C, N, K, bm);
     CU_TYPES(X)
 #undef X
 }

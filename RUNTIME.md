@@ -533,7 +533,14 @@ tokens.
   argmax, the vision encoder's f16 tensor-core GEMM and flash attention.
 - `cuda/fbcu.cu` (fbcu): quantized GEMV (M <= 8 rows a pass) and int8 `mma.sync` GEMM over the GGUF integer
   formats, GPU activation quantization (`cu_quant`), the grouped expert GEMV. `Model::gemm` picks GEMV up to 16
-  rows (32 for outputs <= 4096 wide), MMA above. `cu_quant` needs `M * K % 256 == 0`.
+  rows (32 for outputs <= 4096 wide), MMA above; Inkling's GEMV up to 8 rows, MMA in 32-row tiles up to 32
+  (`CU_MMA32`), 128-row tiles above. `cu_quant` needs `M * K % 256 == 0`.
+- `rt/ink.cu`: Inkling's ops. Decode attention splits a row's keys over up to 32 blocks (4 on a window visit), a key
+  a lane, and the last block to finish merges the splits; the depth mix is a block a token with every state in
+  registers; decode rows' loop gates run in three kernels a set (down with the norms, up, norm; the q, k and v gates
+  as one set, the FFN's as another) with bf16 weights (the packages' f32 gates hold bf16 values); routing ranks a
+  row's experts in shared memory. SiTU writes the down GEMM's int8 activations itself, and decode attention those
+  of the output GEMM (for formats of 32-element spans), as `cu_quant` would.
 - `src/` (fbop): the CPU experts through its int8 kernels (`rt/cpugemm.h`), highest ISA by default (`FB_CPU_ISA`
   caps it; `FB_CPU_DISPATCH=rows` prefers AVX2 for small calls on VNNI CPUs). `rt/glue.cpp` (baseline and AVX2):
   sampling scans, SwiGLU, axpy, activation quantization.

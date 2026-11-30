@@ -56,7 +56,7 @@ struct Model {
         Wt qclip, relclip, relb, kconv, vconv, oconv, fconv;
         Wt res_q, ffn_res_q, ffn_norm, router, bias;
         Wt msg_q, down[4], gain[4], forget[4];   // loop layers: the message queries, the q, k, v and FFN gates
-        Wt gf[4];                                // a gate's gain and forget rows together (gfw)
+        Wt gdn[4], gf[4];                        // in bf16 (gfw): a gate's down rows; its gain and forget rows together
     };
 
     TensorCache& tc;
@@ -74,7 +74,7 @@ struct Model {
     Layer L[NL];
     Wt out_norm, out, out_res_q;
     float* xs = nullptr;   // per layer: the experts' gate/up and down scales, [NL][2][NE] (1 without)
-    float* gfw = nullptr;  // the loop gates' gain and forget rows, [layer][gate][2 D][RANK]: one GEMV
+    float* gfw = nullptr;   // the loop gates in bf16, [layer][gate]: down rows [RANK][2 D], gain then forget rows [2 D][RANK]
     vector<float> enorm;   // the embedding's norm (host: the CPU embeds)
 
     // ---- device workspace (this wave's), rows of up to TMAX + 2 tokens
@@ -84,7 +84,8 @@ struct Model {
     float* bank;                 // the previous pass's last block input and output [2][T2][D]
     float* msg;                  // the messages [4][T2][D]
     float* xin;                  // the attention's q, k, v inputs [3][T2][D]
-    float *cat, *gd, *gg;        // a loop gate's input, its rank-64 rows, its gain and forget rows
+    float *cat, *gd, *gg;        // a loop gate's input, its rank-64 rows (3 gates'), its gain and forget rows
+    float* gss;                  // decode rows' gates: their sums of squares (ink_gates)
     float *q, *kr, *vr, *r, *gate, *sink, *kt, *vt, *o, *ao;
     float *xf, *lg, *wts, *gu, *hh, *yd, *yg;
     int *ids, *pos, *rows, *ng, *gslot, *goff, *nmiss;
@@ -255,8 +256,9 @@ struct Model {
         msg = dv(4 * T2 * D, "workspace: messages");
         xin = dv(3 * T2 * D, "workspace: attention inputs");
         cat = dv(T2 * 2 * D, "workspace: gate input");
-        gd = dv(T2 * RANK, "workspace: gate rank");
+        gd = dv(3 * T2 * RANK, "workspace: gate rank");
         gg = dv(T2 * 2 * D, "workspace: gain and forget");
+        gss = dv(3 * INK_GTM * 4 * D / INK_GU, "workspace: gate norms");
         q = dv(T2 * AH * HD, "workspace: q");
         kr = dv(T2 * KVD, "workspace: k raw");
         vr = dv(T2 * KVD, "workspace: v raw");
@@ -465,15 +467,22 @@ struct Model {
         CK(cudaGetDevice(&d0));
         CK(cudaSetDevice(g->device));
         CK(cudaMemcpy(xs, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice));
-        for (int l = std::max(l0, CS); l < std::min(l1, CE); l++)   // each gate's gain rows, then its forget rows (f32 or bf16)
+        // the loop gates in bf16 (Q8's are; the other packages' f32 ones hold bf16 values, so exactly): each gate's down
+        // rows, then its gain rows and its forget rows (one GEMV)
+        auto to16 = [](const Wt& s, uint16_t* d) { ink_to16(s.p, s.type == fb::T_BF16 ? 2 : 0, d, 2, (size_t)s.K * s.N, 0); };
+        for (int l = std::max(l0, CS); l < std::min(l1, CE); l++)
             for (int c = 0; c < 4; c++) {
-                const Wt& gn = L[l].gain[c];
-                const size_t n = (size_t)D * gn.ld;
-                uint8_t* dst = (uint8_t*)gfw + ((size_t)(l - CS) * 4 + c) * 2 * D * RANK * 4;
-                CK(cudaMemcpy(dst, gn.p, n, cudaMemcpyDeviceToDevice));
-                CK(cudaMemcpy(dst + n, L[l].forget[c].p, n, cudaMemcpyDeviceToDevice));
-                L[l].gf[c] = { dst, gn.type, gn.ld, RANK, 2 * D };
+                Layer& lw = L[l];
+                const int ty = fb::T_BF16;
+                const size_t n = (size_t)2 * D * RANK;   // elements of the down rows, and of the gain and forget rows
+                uint16_t* d = (uint16_t*)gfw + ((size_t)(l - CS) * 4 + c) * 2 * n;
+                to16(lw.down[c], d);
+                to16(lw.gain[c], d + n);
+                to16(lw.forget[c], d + n + n / 2);
+                lw.gdn[c] = { (const uint8_t*)d, ty, 2 * D * 2, 2 * D, RANK };
+                lw.gf[c] = { (const uint8_t*)(d + n), ty, RANK * 2, RANK, 2 * D };
             }
+        CK(cudaDeviceSynchronize());
         CK(cudaSetDevice(d0));
         enorm.resize(D);
         m.get("token_embd_norm.weight").read(0, D * 4, enorm.data());
@@ -548,24 +557,31 @@ struct Model {
 
     // ---- GPU pieces
 
-    // Y[M][N] = X[M][K] W^T: float weights by op_gemvf (bf16 decode sizes op_gemvb), quantized ones by fbcu
-    void gemm(const Wt& wt, const float* X, float* Y, int M, cudaStream_t st, const Wt* prev = nullptr) {
+    // Y[M][N] = X[M][K] W^T: float weights by op_gemvf (few outputs and rows ink_gemv_n, bf16 decode sizes op_gemvb),
+    // quantized ones by fbcu
+    void gemm(const Wt& wt, const float* X, float* Y, int M, cudaStream_t st, const Wt* prev = nullptr, bool quantized = false) {
+        const auto fl = [](int t) { return t == fb::T_F32 || t == fb::T_F16 || t == fb::T_BF16; };
+        const int ft = wt.type == fb::T_F32 ? 0 : wt.type == fb::T_F16 ? 1 : 2;
+        if (fl(wt.type) && wt.N <= 128 && M <= 32 && wt.K % 8 == 0) {   // the router, the sinks
+            ink_gemv_n(wt.p, ft, X, Y, M, wt.N, wt.K, st);
+            return;
+        }
         if (wt.type == fb::T_BF16 && op_gemvb(wt.p, wt.N, Y, nullptr, 0, nullptr, X, M, wt.K, st))
             return;
-        if (wt.type == fb::T_F32 && M > 8 && wt.N >= 1024 && wt.K % 16 == 0) {   // the loop gates' gain and forget at many rows
+        if (wt.type == fb::T_F32 && M > 8 && wt.N >= 1024 && wt.K % 16 == 0) {   // f32 weights at many rows
             ink_sgemm((const float*)wt.p, X, Y, M, wt.N, wt.K, st);
             return;
         }
-        if (wt.type == fb::T_F32 || wt.type == fb::T_F16 || wt.type == fb::T_BF16) {
-            op_gemvf(wt.p, wt.type == fb::T_F32 ? 0 : wt.type == fb::T_F16 ? 1 : 2, X, Y, M, wt.N, wt.K, st);
+        if (fl(wt.type)) {
+            op_gemvf(wt.p, ft, X, Y, M, wt.N, wt.K, st);
             return;
         }
 
-        const auto fl = [](int t) { return t == fb::T_F32 || t == fb::T_F16 || t == fb::T_BF16; };
-        if (!prev || fl(prev->type) || prev->K != wt.K || cu_act(prev->type) != cu_act(wt.type))
+        if (!quantized && (!prev || fl(prev->type) || prev->K != wt.K || cu_act(prev->type) != cu_act(wt.type)))
             cu_quant(wt.type, X, M, wt.K, act);
-        const bool gemv = M <= 8 || (M <= 16 && wt.N <= 16384) || (M <= 32 && wt.N <= 4096);
-        cu_gemm(wt.type, wt.p, wt.ld, act, Y, M, wt.N, wt.K, gemv ? CU_GEMV : CU_MMA);
+        // the GEMV takes up to 8 rows a pass, each pass reading the weights again: more rows on the tensor cores, in
+        // tiles of 32 rows up to 32
+        cu_gemm(wt.type, wt.p, wt.ld, act, Y, M, wt.N, wt.K, M <= 8 ? CU_GEMV : M <= 32 ? CU_MMA32 : CU_MMA);
     }
 
     float* ring_at(int vv, int ch) const { return ring + (size_t)(vv - v0) * NRB + ch; }
@@ -576,13 +592,35 @@ struct Model {
     }
     static const float* fp(const Wt& t) { return (const float*)t.p; }
 
-    // x = x - tanh(forget) x + tanh(gain) msg with layer l's gate c, then RMS-normed with nw (if given)
-    void control(int l, int c, float* x, const float* m, const float* nw, int T, cudaStream_t st) {
+    // layer l's gates c0 .. c0 + nc - 1: y[c] = x[c] - tanh(forget) x[c] + tanh(gain) msg_c (m + c S), then RMS-normed
+    // with nw[c] (if given); only y[0] may be x[0]. Decode rows all at once (ink_gates), prompt chunks a gate at a time
+    void gates(int l, int c0, int nc, const float* const* x, float* const* y, const float* m, const float* const* nw, int T,
+               cudaStream_t st) {
         Layer& lw = L[l];
-        ink_gate_in(x, m, cat, T, st);
-        gemm(lw.down[c], cat, gd, T, st);
-        gemm(lw.gf[c], gd, gg, T, st);
-        ink_gate_out(x, m, gg, nw, eps, T, st);
+        const size_t S = (size_t)(TMAX + 2) * D;
+        if (T <= INK_GTM) {
+            InkGates g{};
+            for (int c = 0; c < nc; c++) {
+                g.x[c] = x[c];
+                g.y[c] = y[c];
+                g.m[c] = m + c * S;
+                g.wd[c] = lw.gdn[c0 + c].p;
+                g.wg[c] = lw.gf[c0 + c].p;
+                g.nw[c] = nw[c];
+            }
+            ink_gates(g, nc, gd, gss, eps, T, st);
+            return;
+        }
+
+        for (int c = 0; c < nc; c++)   // (each copy before y[0] changes)
+            if (y[c] != x[c])
+                op_copy(y[c], x[c], (size_t)T * D, st);
+        for (int c = 0; c < nc; c++) {
+            ink_gate_in(y[c], m + c * S, cat, T, st);
+            gemm(lw.gdn[c0 + c], cat, gd, T, st);
+            gemm(lw.gf[c0 + c], gd, gg, T, st);
+            ink_gate_out(y[c], m + c * S, gg, nw[c], eps, T, st);
+        }
     }
 
     // one visit: attention, then the FFN
@@ -619,13 +657,10 @@ struct Model {
             ink_mix(blk, nb, S, cur, fp(lw.res_q), glob ? 3 : 1, xin, S, mn, T, st);
         else   // layer 0: its input as it is (a window layer outside the loop)
             op_rms(cur, D, xin, D, an[0], 1, T, D, eps, st);
-        if (msgs) {
-            if (!glob) {
-                op_copy(xk, xq, (size_t)T * D, st);
-                op_copy(xv, xq, (size_t)T * D, st);
-            }
-            for (int c = 0; c < 3; c++)
-                control(l, c, xin + c * S, msg + c * S, an[c], T, st);
+        if (msgs) {   // the q, k and v gates (a window layer's all from its one mix)
+            const float* gx[3] = { xq, glob ? xk : xq, glob ? xv : xq };
+            float* gy[3] = { xq, xk, xv };
+            gates(l, 0, 3, gx, gy, msg, an, T, st);
         }
         if (!glob && !msgs)
             xk = xv = xq;
@@ -645,38 +680,48 @@ struct Model {
         const float s1 = 1.f / sqrtf((float)NC + 1), s2 = 1.f / sqrtf(2.f * NC + 1);
         ink_kvq(kr, vr, ring_at(vv, CK_), sR, fp(lw.kconv), fp(lw.vconv), glob ? kt : nullptr, glob ? vt : nullptr, glob ? s2 : s1, q, r,
                 fp(lw.qclip), fp(lw.relclip), thr, rthr, eps, glob, lalpha, lfloor, kv_of(vv), T, md, st);
-        ink_attn(q, r, sink, fp(lw.relb), kv_of(vv), glob, gate, o, T, md, st);
-        gemm(lw.wo, o, ao, T, st);
+        const bool oq =
+            ink_attn(q, r, sink, fp(lw.relb), kv_of(vv), glob, gate, o, T, md, cu_act(lw.wo.type) == 32 << 8 ? act : CuAct{}, st);
+        gemm(lw.wo, o, ao, T, st, nullptr, oq);   // (oq: o quantized by the attention)
         const bool push = l % BLK == 0;   // a block's first layer: its input joins the blocks, the stream restarts
         ink_ores(ao, ring_at(vv, CO_), sR, fp(lw.oconv), s1, cur, push ? blk + nb * S : nullptr, T, md, st);
 
         // the FFN: its depth mix and norm (or message and norm), routing, the experts, the convolution, the residual
         ink_mix(blk, nb + push, S, cur, fp(lw.ffn_res_q), 1, xf, S, msgs ? InkNorm{} : InkNorm{ { fp(lw.ffn_norm) }, eps }, T, st);
-        if (msgs)
-            control(l, 3, xf, msg + 3 * S, fp(lw.ffn_norm), T, st);
+        if (msgs) {
+            const float* fx[1] = { xf };
+            float* fy[1] = { xf };
+            const float* fn[1] = { fp(lw.ffn_norm) };
+            gates(l, 3, 1, fx, fy, msg + 3 * S, fn, T, st);
+        }
         gemm(lw.router, xf, lg, T, st);
         const XCache::Layer& xl = xc->L[l];
         const float* gs = xs + (size_t)l * 2 * NE;
         ink_route(lg, fp(lw.bias), rscale, gs + NE, T, ids, wts, xl.dslot, ng, gslot, goff, rows, pos, nmiss, st);
         const int A = T * TOPK, gmax = std::min({ A, (int)xl.ex.size(), NE });
-        const bool mma = T >= MMA_T;   // many rows an expert: each expert's weights read once, on the tensor cores
+        // many rows an expert: each expert's weights read once, on the tensor cores, in tiles of 32 rows while an expert
+        // averages fewer (a 256-token chunk: 16)
+        const bool mma = T >= MMA_T;
+        const int bm = T * TOPK / NE <= 32 ? 32 : 128;
         if (xl.tg == fb::T_BF16) {
             ink_gemv_bf16_grouped(xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, xf, gu, 2 * FF, D, st);
         } else {
             cu_quant(xl.tg, xf, T, D, act);
             if (mma)
-                cu_mma_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, T, act, gu, 2 * FF, D);
+                cu_mma_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, T, act, gu, 2 * FF, D, bm);
             else
                 cu_gemv_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
         }
-        ink_situ(gu, hh, ids, pos, gs, beta, lbeta, T, st);
+        const int qd = xl.td == fb::T_BF16 ? 0 : cu_act(xl.td), fq = (qd >> 8) <= 128 ? qd : 0;   // the down rows quantized by ink_situ
+        ink_situ(gu, hh, ids, pos, gs, beta, lbeta, T, act, fq, st);
         const uint8_t* wd = xl.slab + 2 * FF * xl.ldg;
         if (xl.td == fb::T_BF16) {
             ink_gemv_bf16_grouped(wd, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, hh, yd, D, FF, st);
         } else {
-            cu_quant(xl.td, hh, A, FF, act);
+            if (!fq)
+                cu_quant(xl.td, hh, A, FF, act);
             if (mma)
-                cu_mma_grouped(xl.td, wd, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, T, act, yd, D, FF);
+                cu_mma_grouped(xl.td, wd, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, T, act, yd, D, FF, bm);
             else
                 cu_gemv_grouped(xl.td, wd, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
         }
