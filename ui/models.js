@@ -82,7 +82,10 @@ export function modelsView(host) {
   // the cell's second line: loaded, a download's progress, installed, or what is left to do
   function state(p) {
     const s = el("div", undefined, "mdl-cs"), engine = st.sys?.engine;
-    if (p.loaded) {
+    if (p.loaded && engine?.status === "error") {
+      s.classList.add("err");
+      s.textContent = "stopped";
+    } else if (p.loaded) {
       s.classList.add("live");
       s.textContent = engine?.status === "loading" ? "loading…" : "loaded";
     } else if (running(p)) {
@@ -157,7 +160,9 @@ export function modelsView(host) {
   function detail(p) {
     const card = el("div", undefined, "card mdl-detail"), h = el("div", undefined, "card-h");
     h.append(el("h2", p.name));
-    if (p.loaded) h.append(el("span", st.sys?.engine?.status === "loading" ? "loading" : "loaded", "mdl-badge live"));
+    const stopped = p.loaded && st.sys?.engine?.status === "error";   // selected, but its engine stopped
+    if (stopped) h.append(el("span", "stopped", "mdl-badge"));
+    else if (p.loaded) h.append(el("span", st.sys?.engine?.status === "loading" ? "loading" : "loaded", "mdl-badge live"));
     else if (p.installed) h.append(el("span", "installed", "mdl-badge"));
     if (p.recommended) h.append(el("span", "recommended", "mdl-tag"));
     card.append(h, el("div", ABOUT[p.model]?.[1] || "", "mdl-about"));
@@ -172,7 +177,10 @@ export function modelsView(host) {
 
     const acts = el("div", undefined, "mdl-acts"), notes = [];
     const loaded = data.packages.find((x) => x.loaded);
-    if (p.loaded) {
+    if (stopped) {
+      acts.append(button("Load again", () => post("/engine", { model: p.key }), true), button("Unload", () => post("/engine", { model: null })));
+      notes.push(el("div", "Its settings are on the Settings page, which can also put back the ones it last ran with.", "hint"));
+    } else if (p.loaded) {
       acts.append(button("Unload", () => post("/engine", { model: null })));
     } else if (p.installed) {
       acts.append(button("Load", () => post("/engine", { model: p.key }), true),

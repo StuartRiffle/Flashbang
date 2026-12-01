@@ -3,7 +3,9 @@
 // out, so a new default reaches it). Restart settings apply after "Restart engine"; drain ones rebuild the memory
 // between steps (a dense model restarts for them too). The Memory page owns the budgets and DRAM caches; a few
 // developer knobs are only in the file and on the command line. The Server card holds the front end's own settings
-// (/server: the port and the model alias), there with or without an engine.
+// (/server: the port and the model alias), there with or without an engine. With no engine running (none loaded, or
+// it stopped) the front end still serves and saves the settings; a stopped engine's banner gives its reason and the
+// settings changed since it last ran, with Undo and restart.
 import { st, fmtBytes } from "./state.js";
 import { primaryMemoryKeys } from "./memory-plan.js";
 
@@ -106,12 +108,17 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
         "so a client set up with it keeps working when the model changes. Requests go to the loaded model whatever name they give. Empty: no alias. Default: current."));
   }
 
-  restartBtn.onclick = async () => {
+  // undo: first the settings the stopped engine last ran with
+  async function restart(undo) {
     restartBtn.disabled = true;
     say("Restarting the engine: it reloads the model (about 30 s)…", true);
-    try { await fetch("/restart", { method: "POST" }); } catch { /* the link drops while it restarts */ }
+    try {
+      const r = await fetch("/restart", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ undo }) });
+      if (!r.ok) say((await r.json()).error?.message || r.statusText, true);
+    } catch { /* the link drops while it restarts */ }
     setTimeout(() => (restartBtn.disabled = false), 5000);
-  };
+  }
+  restartBtn.onclick = () => restart(false);
 
   // ---- controls: each takes the setting's record and returns an element
   function seg(it, opts, onPick = (v) => post(it.key, v), current = it.value) {
@@ -406,11 +413,44 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
     return c;
   }
 
+  const label = (k) => SECTIONS().flatMap((s) => s[2]).find((x) => x[0] === k)?.[1] || k.replace(/_/g, " ");
+  const shownValue = (v) => (v === "" ? "Auto" : v);
+
+  // the engine stopped (why, and the settings it last ran with), or none loaded; then the restart settings waiting
+  let shownEngine = "";
+  function renderBanner() {
+    const e = st.sys?.engine || {};
+    shownEngine = JSON.stringify([e.status, e.error, e.undo, e.label, cfg.restart]);
+    banner.replaceChildren();
+    restartBtn.classList.toggle("primary", cfg.restart.length > 0 || e.status === "error");
+    if (e.status === "error") {
+      const box = el("div", "set-stopped");
+      box.append(el("div", "", `${e.label || "The engine"} stopped: ${e.error}`));
+      const undo = Object.entries(e.undo || {});
+      if (undo.length) {
+        const changes = undo.map(([k, old]) => `${label(k)} ${shownValue(item(k)?.value ?? "")} (was ${shownValue(old)})`);
+        const line = el("div", "set-undo", `Changed since it last ran: ${changes.join(", ")}. `);
+        const b = el("button", "", "Undo and restart");
+        b.title = "Put back the settings it last ran with, then start it";
+        b.onclick = () => restart(true);
+        line.append(b);
+        box.append(line);
+      }
+      box.append(el("div", "hint", "Change the settings below and press Restart engine, or load another model on the Model page."));
+      banner.append(box);
+    } else if (e.status === "unloaded") {
+      banner.append(el("div", "hint", "No model loaded: changes are saved for when one loads."));
+    }
+    if (cfg.restart.length && (e.status === "ready" || e.status === "loading")) {
+      const names = cfg.restart.map(label);
+      banner.append(el("div", "set-pending", `Saved, waiting for a restart: ${names.join(", ")}`));
+    }
+  }
+
   function render() {
     if (!cfg || editing) return;
     pathEl.textContent = cfg.path;
-    banner.replaceChildren();
-    restartBtn.classList.toggle("primary", cfg.restart.length > 0);
+    renderBanner();
     const shown = new Set(), cards = [];
     for (const [title, icon, items] of SECTIONS()) {
       const rows = [];
@@ -424,17 +464,17 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
     }
     const rest = cfg.items.filter((it) => !shown.has(it.key) && !HIDDEN.has(it.key) && !primaryMemoryKeys.has(it.key));
     if (rest.length) cards.push(card("Other", "more", rest.map((it) => row(it, it.key.replace(/_/g, " "), generic, it.help))));
-    if (cfg.restart.length) {
-      const names = cfg.restart.map((k) => SECTIONS().flatMap((s) => s[2]).find((x) => x[0] === k)?.[1] || k);
-      banner.append(el("div", "set-pending", `Saved, waiting for a restart: ${names.join(", ")}`));
-    }
     host.replaceChildren(...cards, document.getElementById("set-server"), document.getElementById("set-interface"));
   }
 
   server();
   return { set(j) {
-    if (cfg && cfg.restart.length && !j.restart.length) say("The engine is back with the new settings");
+    if (cfg && cfg.restart.length && !j.restart.length && !j.offline) say("The engine is back with the new settings");
     cfg = j;
     render();
-  }, render() { render(); if (!editing) server(); } };
+  }, render() { render(); if (!editing) server(); },
+  engine() {   // F_SYS: the banner follows the engine's state
+    const e = st.sys?.engine || {};
+    if (cfg && JSON.stringify([e.status, e.error, e.undo, e.label, cfg.restart]) !== shownEngine) renderBanner();
+  } };
 }

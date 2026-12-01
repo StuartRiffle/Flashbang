@@ -216,13 +216,14 @@ async fn run() -> Result<()> {
         );
     }
     let backend = Arc::new(backend::Backend::default());
-    let engine = engine::Engine::new(
+    let mut engine = engine::Engine::new(
         root.clone(),
         config,
         executable,
         options.engine_args,
         backend.clone(),
     );
+    let _ = engine.offline(None).await; // the Settings page before a model loads
     engine.publish();
     let (actions, mut requests) = mpsc::unbounded_channel();
     let port = options.port.unwrap_or_else(paths::port);
@@ -282,13 +283,13 @@ async fn run() -> Result<()> {
             _ = tokio::signal::ctrl_c() => break,
             _ = clock.tick() => {
                 let mut engine = app.engine.lock().await;
-                engine.check();
+                engine.check().await;
                 let state = engine.state();
                 if let Some(tray) = &tray {
                     let label = match state["status"].as_str().unwrap_or("") {
                         "ready" => state["label"].as_str().unwrap_or("").to_owned(),
                         "loading" => format!("Loading {}", state["label"].as_str().unwrap_or("")),
-                        "error" => state["error"].as_str().unwrap_or("").to_owned(),
+                        "error" => format!("{} stopped", state["label"].as_str().filter(|l| !l.is_empty()).unwrap_or("The engine")),
                         _ => "No model loaded".into(),
                     };
                     let (stats, experts) = {
@@ -300,7 +301,9 @@ async fn run() -> Result<()> {
                     let detail = if ready {
                         format!("{} active · {} queued · {:.1} ms per step", stats["active"].as_u64().unwrap_or(0),
                             stats["queued"].as_u64().unwrap_or(0), stats["step_ms"].as_f64().unwrap_or(0.))
-                    } else if state["status"] == "loading" { "Loading the model…".into() } else { "Select a model from the tray menu".into() };
+                    } else if state["status"] == "loading" { "Loading the model…".into() }
+                    else if state["status"] == "error" { state["error"].as_str().unwrap_or("").to_owned() }   // the engine's reason
+                    else { "Select a model from the tray menu".into() };
                     // the graph's sample: tokens / s, expert cache hits and MTP drafts kept (NaN while they mean nothing)
                     let f = |k: &str| stats[k].as_f64().unwrap_or(0.) as f32;
                     let sample = ready.then(|| [f("gen_s"), if experts && f("steps_s") > 0. { f("expert_hit") } else { f32::NAN },

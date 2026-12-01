@@ -6,6 +6,23 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Changed
+
+- An engine that stops (refuses to start with the settings, or crashes) no longer leaves the app stuck: its model
+  stays selected with the engine's reason shown on the dashboard, the Settings page and the tray's status window;
+  the Settings page still reads and saves the settings with no engine running; Restart engine and Load start it
+  again; and the Settings page lists the settings changed since the model last ran, with Undo and restart.
+- Inkling's refusal to start when its experts do not fit says by how much, and what would free the VRAM (its KV
+  cache's size for the context, the vision encoder's).
+
+### Fixed
+
+- Inkling 2 Mini needed about 0.9 GiB more VRAM than it uses: the expert cache kept room for promotions' spare slots,
+  which it never has (every expert is resident). Q4 runs on one 24 GB GPU with a 32K context.
+- Saving the settings while Inkling or DeepSeek ran wrote the shared defaults of the settings those models have their
+  own defaults for (Inkling's `mtp_min_p`, DeepSeek's DRAM caches and `reserve_mib`) into the file, where they then
+  replaced the models' own defaults.
+
 ## [0.3.1] - 2026-11-30
 
 ### Changed

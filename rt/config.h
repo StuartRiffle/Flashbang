@@ -1,7 +1,8 @@
 #pragma once
 // Settings: defaults, then the config file (flashbang.yaml next to rt/, or --config), then the running model's section
-// of it, then the command line (--key value, dashes or underscores). The UI changes them through the front end (F_SET);
-// every change is saved back to the file, a per-model setting (or one the model's section has) into that section.
+// of it, then the command line (--key value, dashes or underscores). The UI changes them through the front end (F_SET;
+// with no engine running, --mode settings); every change is saved back to the file, a per-model setting (or one the
+// model's section has) into that section.
 // Classes: live (the next step uses it), drain (applied when nothing is in flight: memory is rebuilt and running
 // sequences are prefilled again), restart (the engine process must restart).
 #include "../src/std.h"
@@ -373,7 +374,7 @@ struct Config {
         }
     }
 
-    // a model's own defaults ("key value; .."), for the settings nothing else set
+    // a model's own defaults ("key value; .."), for the settings nothing else set (the file keeps them commented out)
     void model_defaults(const string& list) {
         std::istringstream in(list);
         for (string item; std::getline(in, item, ';');) {
@@ -381,7 +382,7 @@ struct Config {
             string k, v;
             kv >> k >> v;
             if (Setting* p = find(k); p && p->src == "default")
-                p->val = p->def = v;
+                p->val = p->def = p->saved = v;
         }
     }
 

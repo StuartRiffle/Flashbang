@@ -218,14 +218,15 @@ async fn pick_folder(request: JsonBody) -> Result<Json<Value>> {
         .map_err(|e| ApiError::unavailable(e.to_string()))?;
     Ok(Json(json!({"path":picked})))
 }
-async fn restart(State(app): State<Arc<App>>) -> Result<Json<Value>> {
-    let model = app
-        .engine
-        .lock()
-        .await
-        .model
-        .clone()
-        .ok_or_else(|| ApiError::unavailable("No model loaded"))?;
+// the selected model again (after an error: started again); {"undo":true}: first the settings it last ran with
+async fn restart(State(app): State<Arc<App>>, request: JsonBody) -> Result<Json<Value>> {
+    let model = {
+        let mut engine = app.engine.lock().await;
+        if request.is_ok_and(|Json(r)| r["undo"] == true) && !engine.running() {
+            engine.restore().await.map_err(|e| ApiError::unavailable(format!("{e:#}")))?;
+        }
+        engine.model.clone().ok_or_else(|| ApiError::unavailable("No model loaded"))?
+    };
     select(app, Some(model), true).await?;
     Ok(Json(json!({"ok":true})))
 }
@@ -283,6 +284,14 @@ async fn settings_post(State(app): State<Arc<App>>, request: JsonBody) -> Result
             )
         })
         .collect();
+    {
+        let mut engine = app.engine.lock().await;
+        if !engine.running() {   // no engine (none loaded, or it stopped): the file, for its next start
+            engine.offline(Some(&Value::Object(values))).await.map_err(|e| ApiError::unavailable(format!("{e:#}")))?;
+            engine.publish();
+            return Ok(Json(json!({"ok":true})));
+        }
+    }
     let (session, _) = app.backend.ready()?;
     session
         .memory

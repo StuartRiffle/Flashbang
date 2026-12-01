@@ -71,6 +71,7 @@ function onFrame(buf, offset) {
   else if (type === F_SYS) {
     st.sys = json();
     conn();
+    sets.engine();
   } else if (type === F_STEP) onStep(json());
   else if (type === F_SEQ) onSeq(json());
   else if (type === F_SYNC) {
@@ -202,7 +203,7 @@ function conn() {
   const engine = st.sys?.engine;
   if (wsOpen && engine) {
     p.textContent = engine.status === "unloaded" ? "no model loaded · choose one on the Model page" :
-      engine.status === "loading" ? `loading ${engine.label}…` : engine.status === "error" ? "engine stopped" : `${engine.label} · live`;
+      engine.status === "loading" ? `loading ${engine.label}…` : engine.status === "error" ? "engine stopped · see Settings" : `${engine.label} · live`;
     p.title = engine.error || "";
   }
   p.classList.toggle("live", up);
