@@ -371,6 +371,14 @@ impl Backend {
         }
     }
 
+    // the settings while no engine runs (Engine::offline), as the engine's own frame
+    pub fn config(&self, value: &Value) {
+        let mut state = self.lock();
+        let record = Record::json(ipc::CONFIG, value);
+        state.frames.insert(ipc::CONFIG, record.clone());
+        Self::broadcast(&mut state, &record);
+    }
+
     pub fn system(&self, value: Value) {
         let mut state = self.lock();
         let record = Record::json(ipc::SYS, &value);

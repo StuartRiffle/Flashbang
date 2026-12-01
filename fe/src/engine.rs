@@ -8,6 +8,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
@@ -92,8 +93,12 @@ pub struct Engine {
     pub config: PathBuf,
     pub executable: PathBuf,
     pub args: Vec<String>,
-    pub model: Option<String>,
+    pub model: Option<String>, // the package selected: running, loading, or stopped with an error
     pub error: String,
+    pending: Vec<String>, // settings changed while no engine ran: the next start applies them
+    ran: Option<(String, BTreeMap<String, String>)>, // the settings in force when a model last ran
+    log_at: u64,          // where the engine's output starts in engine.log
+    up: bool,             // it got ready (else it stopped while starting: its last line is why)
     child: Option<Child>,
     backend: Arc<Backend>,
 }
@@ -114,15 +119,123 @@ impl Engine {
             args,
             model: None,
             error: String::new(),
+            pending: Vec::new(),
+            ran: None,
+            log_at: 0,
+            up: false,
             child: None,
             backend,
         }
     }
 
-    pub fn state(&self) -> Value {
+    pub fn running(&self) -> bool {
+        self.child.is_some()
+    }
+
+    // the engine's arguments before its mode: the settings file and the settings the front end gives it
+    fn settings_args(&self) -> Vec<String> {
+        let mut args = vec!["--config".into(), self.config.to_string_lossy().into_owned()];
+        args.extend(self.args.clone());
+        if let Some(dir) = crate::paths::setting("kv_dir").and_then(|v| v.as_str().map(str::to_owned))
+            && !self.args.iter().any(|a| a == "--kv-dir")
+        {
+            args.extend(["--kv-dir".into(), dir]); // the Model page's KV disk cache folder
+        }
+        args
+    }
+
+    // While no engine runs, the engine executable's settings mode reads the file (and saves changes to it): the
+    // Settings page keeps working, and the next start applies what changed
+    pub async fn offline(&mut self, changes: Option<&Value>) -> anyhow::Result<()> {
+        let mut command = std::process::Command::new(&self.executable);
+        let model = self.model.as_deref().and_then(package).map(|p| p.path.to_string_lossy().into_owned());
+        command.args(self.settings_args()).args(["--model", &model.unwrap_or_default(), "--mode", "settings"]);
+        if let Some(changes) = changes {
+            command.args(["--set", &changes.to_string()]);
+            if let Some(keys) = changes.as_object() {
+                // a value from the UI replaces the front end's command-line one
+                self.args = self
+                    .args
+                    .chunks_exact(2)
+                    .filter(|pair| !keys.contains_key(&pair[0].trim_start_matches("--").replace('-', "_")))
+                    .flatten()
+                    .cloned()
+                    .collect();
+            }
+        }
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
+        let output = tokio::task::spawn_blocking(move || command.output()).await??;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json = stdout.lines().rfind(|l| l.starts_with('{')).unwrap_or_default(); // the last line, after the CPU's
+        let mut config: Value = serde_json::from_str(json)?;
+        for key in config["restart"].as_array().into_iter().flatten().filter_map(|k| k.as_str()) {
+            if !self.pending.iter().any(|p| p == key) {
+                self.pending.push(key.to_owned());
+            }
+        }
+        config["restart"] = json!(self.pending);
+        config["offline"] = json!(true);
+        self.backend.config(&config);
+        Ok(())
+    }
+
+    // the settings the stopped engine's model last ran with, where they differ from the file's now
+    fn undo(&self) -> BTreeMap<String, String> {
+        let (Some((model, ran)), Some(config)) = (&self.ran, self.config_frame()) else {
+            return BTreeMap::new();
+        };
+        if self.running() || self.model.as_ref() != Some(model) {
+            return BTreeMap::new();
+        }
+        config["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["src"] != "cli")
+            .filter_map(|i| {
+                let old = ran.get(i["key"].as_str()?)?;
+                (i["value"].as_str() != Some(old.as_str())).then(|| (i["key"].as_str().unwrap().to_owned(), old.clone()))
+            })
+            .collect()
+    }
+
+    // put back the settings the model last ran with (the engine is stopped)
+    pub async fn restore(&mut self) -> anyhow::Result<()> {
+        let undo = self.undo();
+        if !undo.is_empty() {
+            self.offline(Some(&json!(undo))).await?;
+        }
+        Ok(())
+    }
+
+    fn config_frame(&self) -> Option<Value> {
         let state = self.backend.lock();
-        let ready =
-            self.child.is_some() && state.meta.is_some() && state.frames.contains_key(&ipc::STATS);
+        state.frames.get(&ipc::CONFIG).and_then(|f| serde_json::from_slice(&f.body).ok())
+    }
+
+    // the last line the engine wrote (its reason, when it refuses to start), less its stats lines
+    fn last_words(&self) -> String {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(crate::paths::log("engine.log")) else {
+            return String::new();
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut tail = Vec::new();
+        let _ = file.seek(SeekFrom::Start(self.log_at.max(len.saturating_sub(65536))));
+        let _ = file.read_to_end(&mut tail);
+        let tail = String::from_utf8_lossy(&tail);
+        let line = tail.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('{')).last();
+        line.unwrap_or_default().chars().take(600).collect()
+    }
+
+    fn ready(&self) -> bool {
+        let state = self.backend.lock();
+        self.child.is_some() && state.meta.is_some() && state.frames.contains_key(&ipc::STATS)
+    }
+
+    pub fn state(&self) -> Value {
+        let ready = self.ready();
         let status = if !self.error.is_empty() {
             "error"
         } else if ready {
@@ -142,8 +255,10 @@ impl Engine {
             .iter()
             .map(|p| json!({"id":p.key, "model":p.model.id, "quant":p.quant, "name":p.name(), "available":p.path.is_file()}))
             .collect::<Vec<_>>();
+        // stopped with an error: the settings it last ran with that differ now (what Undo puts back)
+        let undo = if status == "error" { self.undo() } else { BTreeMap::new() };
         json!({"model":self.model, "label":label, "status":status, "pid":self.child.as_ref().map(|c| c.pid),
-               "error":self.error, "models":list})
+               "error":self.error, "undo":undo, "models":list})
     }
 
     pub fn publish(&self) {
@@ -212,6 +327,7 @@ impl Engine {
         self.stop();
         self.error.clear();
         let Some(package) = package else {
+            let _ = self.offline(None).await; // the Settings page without a model: the shared values
             self.publish();
             return Ok(());
         };
@@ -235,19 +351,10 @@ impl Engine {
             .map_err(|e| {
                 ApiError::unavailable(format!("Cannot load frontend model assets: {e}"))
             })?;
-        let start = || -> anyhow::Result<(Child, SharedMemory)> {
+        let start = || -> anyhow::Result<(Child, SharedMemory, u64)> {
             let memory = SharedMemory::create()?;
-            let mut command = vec![
-                self.executable.to_string_lossy().into_owned(),
-                "--config".into(),
-                self.config.to_string_lossy().into_owned(),
-            ];
-            command.extend(self.args.clone());
-            if let Some(dir) = crate::paths::setting("kv_dir").and_then(|v| v.as_str().map(str::to_owned))
-                && !self.args.iter().any(|a| a == "--kv-dir")
-            {
-                command.extend(["--kv-dir".into(), dir]); // the Model page's KV disk cache folder
-            }
+            let mut command = vec![self.executable.to_string_lossy().into_owned()];
+            command.extend(self.settings_args());
             command.extend([
                 "--mode".into(),
                 "serve".into(),
@@ -259,13 +366,17 @@ impl Engine {
             let path = crate::paths::log("engine.log");
             let mut log = OpenOptions::new().create(true).append(true).open(path)?;
             writeln!(log, "\nStarting {command:?}")?;
+            let at = log.metadata()?.len();
             let child = Child::spawn(&command, &self.root, &log)?;
-            Ok((child, memory))
+            Ok((child, memory, at))
         };
         match start() {
-            Ok((child, memory)) => {
+            Ok((child, memory, at)) => {
                 self.child = Some(child);
                 self.model = model;
+                self.log_at = at;
+                self.up = false;
+                self.pending.clear();
                 let name = package
                     .file_name()
                     .unwrap()
@@ -275,7 +386,9 @@ impl Engine {
                 self.backend.attach(memory, Arc::new(tokens), name);
             }
             Err(error) => {
+                self.model = model; // kept: Restart tries it again
                 self.error = error.to_string();
+                let _ = self.offline(None).await;
                 self.publish();
                 return Err(ApiError::unavailable(self.error.clone()));
             }
@@ -284,7 +397,7 @@ impl Engine {
         Ok(())
     }
 
-    pub fn check(&mut self) {
+    pub async fn check(&mut self) {
         let exited = self
             .child
             .as_mut()
@@ -297,12 +410,43 @@ impl Engine {
             .map(|s| s.memory.fault())
             .unwrap_or(0);
         if exited.is_some() || fault != 0 {
-            self.stop();
-            self.error = exited
-                .map(|code| format!("Engine exited ({code}); see {}", crate::paths::log("engine.log").display()))
-                .unwrap_or_else(|| format!("Shared-memory session failed ({fault})"));
+            // the model stays selected (Restart or Load starts it again) and its settings stay editable
+            self.backend.detach();
+            self.child.take();
+            let words = self.last_words();
+            let log = crate::paths::log("engine.log");
+            self.error = match exited {
+                Some(code) if !self.up && !words.is_empty() => format!("{words} (engine exit code {code})"),
+                Some(code) if !words.is_empty() => format!("Engine exited ({code}); its last line: {words}"),
+                Some(code) => format!("Engine exited ({code}); see {}", log.display()),
+                None => format!("Shared-memory session failed ({fault})"),
+            };
+            let _ = self.offline(None).await;
+        } else if self.ready() {
+            self.up = true;
+            self.remember();
         }
         self.publish();
+    }
+
+    // the settings in force while the model runs: a restart setting changed since it started keeps its old value
+    fn remember(&mut self) {
+        let (Some(model), Some(config)) = (self.model.clone(), self.config_frame()) else {
+            return;
+        };
+        if self.ran.as_ref().is_none_or(|(m, _)| *m != model) {
+            self.ran = Some((model, BTreeMap::new()));
+        }
+        let ran = &mut self.ran.as_mut().unwrap().1;
+        let restart: Vec<&str> = config["restart"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
+        for i in config["items"].as_array().into_iter().flatten().filter(|i| i["src"] != "cli") {
+            let (Some(key), Some(value)) = (i["key"].as_str(), i["value"].as_str()) else {
+                continue;
+            };
+            if !restart.contains(&key) || !ran.contains_key(key) {
+                ran.insert(key.to_owned(), value.to_owned());
+            }
+        }
     }
 }
 impl Drop for Engine {

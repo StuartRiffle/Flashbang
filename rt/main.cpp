@@ -1,5 +1,5 @@
 // Flashbang engine: startup, the conductor loop, and the test / bench modes (RUNTIME.md).
-//   flashbang [--mode serve|test|bench|kbench|vision|histograms|models] [--config <file>] [--<setting> <value> ...]
+//   flashbang [--mode serve|test|bench|kbench|vision|histograms|models|settings] [--config <file>] [--<setting> <value> ...]
 //   settings: rt/config.h (the file, the UI's Settings page, or --<setting> on the command line)
 //   test:   [--golden <golden.txt>] [--incr 1] [--batch N]
 //           argmax agreement with reference goldens: teacher-forced in one step per case, or with --incr 1 / --batch N
@@ -14,6 +14,8 @@
 //   vision: --image <file: int32 width, height, then RGB bytes> -> <file>.f32, the encoder's embeddings
 //   histograms: every tensor's sorted values, a JSON line each (tool/histograms.py)
 //   models: the supported models as JSON (the front end's list); the only argument
+//   settings: [--set <{"key":"value", ...}>] the front end's Settings page while no engine runs: saves the changes as the
+//           UI's (the model's section by --model's name), then prints the settings as JSON (the restart list: what changed)
 //   any mode: [--trace <file.csv>]: every telemetry span of the run, for tool/trace.py
 // serve: the model as layer stages over the GPUs (and QFN's non-resident experts on the CPU), requests from the front
 //        end over shared memory (--ipc). Up to `slots` sequences at once, split over `waves` steps in flight; a step
@@ -710,6 +712,7 @@ int main(int argc, char** argv) {
     string prompts_path;      // bench: prompts, a line of token ids each
     string late_path;         // bench: a prompt that arrives during the measured pass
     double late_at = 10;      // bench: its arrival, seconds into the measured pass
+    string set_json;          // settings: changes from the UI, {"key":"value", ...}
     auto list = [](const string& v) {
         vector<int> r;
         std::stringstream ss(v);
@@ -785,6 +788,8 @@ int main(int argc, char** argv) {
             late_path = v;
         else if (a == "--late-at")
             late_at = atof(v.c_str());
+        else if (a == "--set")
+            set_json = v;
         else if (a != "--config")
             fprintf(stderr, "unknown option %s\n", a.c_str());
     }
@@ -804,6 +809,20 @@ int main(int argc, char** argv) {
         }
     if (!had_file)
         cfg.save();
+    if (mode == "settings") {   // while no engine runs: --set's changes saved as the UI's, then the settings as JSON
+        for (auto& [k, v] : parse_flat_json(set_json)) {
+            Setting* p = cfg.find(k);
+            const string old = p ? p->val : "";
+            if (p && cfg.set(k, v, "ui") && p->val != old)
+                cfg.restart.push_back(p->key);   // every change waits for the engine to start
+        }
+
+        if (!cfg.restart.empty())
+            cfg.save();
+        printf("%s\n", cfg.json().c_str());
+        return 0;
+    }
+
     string own;   // the section's settings in force
     for (auto& [k, v] : cfg.per[cfg.model])
         if (cfg.find(k)->src == "model")
@@ -1142,6 +1161,7 @@ int main(int argc, char** argv) {
         printf("expert_policy %s: %s runs the cpu policy\n", cfg.s("expert_policy").c_str(), A::kind);
         xc.upload = xc.hybrid = false;
     }
+    xc.spare_slots = !A::ink;
     xc.keep_host = xc.upload && cfg.b("expert_host_copies");
     xc.min_rows = std::max(1, cfg.i("expert_upload_rows"));
     xc.min_prefill = std::max(1, cfg.i("expert_upload_min"));
@@ -1491,9 +1511,24 @@ int main(int argc, char** argv) {
         // the residency: the hottest experts that fit (INK: every expert, or nothing runs)
         cap = caps();
         xc.fill(gpu_of(), cap, true);
-        if (A::ink && xc.resident() < A::NL * A::NE) {
-            fprintf(stderr, "%s needs every expert on the GPUs: %d of %d fit; more GPUs, fewer slots or a smaller context (or quant)\n",
-                    info->name, xc.resident(), A::NL * A::NE);
+        if (A::ink && xc.resident() < A::NL * A::NE) {   // what is missing, and what would free it (the front end shows this line)
+            size_t short_b = 0;
+            for (int d = 0; d < ndev; d++) {
+                size_t x = 0;
+                for (int l = bnd[d]; l < bnd[d + 1]; l++)
+                    x += (size_t)A::NE * xc.L[l].bytes;
+                short_b += x > cap[d] ? x - cap[d] : 0;
+            }
+
+            const double gib = 1073741824.0, kv_b = (double)(A::token_bytes(kvt) * KP + A::page_extra()) * pages_for(slots);
+            char more[96] = "";
+            if (vis_bytes)
+                snprintf(more, sizeof more, ", vision off (%.1f GiB)", vis_bytes / gib);
+            if (slots > 2)
+                strcat(more, ", fewer slots");
+            fprintf(stderr, "%s does not fit on %d GPU%s: %d of its %d experts fit, %.1f GiB short (every expert must be on the GPUs). "
+                    "To free VRAM: a smaller context (its KV cache takes %.1f GiB)%s, more GPUs or a smaller quant\n",
+                    info->name, ndev, ndev == 1 ? "" : "s", xc.resident(), A::NL * A::NE, short_b / gib, kv_b / gib, more);
             return 1;
         }
         spark_fill();

@@ -185,7 +185,8 @@ in the vision task's embeddings.
 
 Inkling 2 Mini: 24 layers, width 2304, vocab 201024 (200058 real), native context 1M, no RoPE. Layers 6-17 loop: a
 token visits them three times with their weights shared, 48 visits in all, each with its own KV and convolution state.
-Every expert must be resident (`rt/ink.h`; the engine refuses to start otherwise).
+Every expert must be resident (`rt/ink.h`), so its cache keeps no spare slots for promotions; otherwise the engine
+refuses to start and says how much VRAM is missing and what would free it.
 
 ```
 x = RMSNorm(E[tok]; token_embd_norm) (image rows as they are); blocks = []
@@ -563,6 +564,14 @@ tokens.
   engine (stop old, then spawn new with a fresh shared-memory session). On Windows the engine runs in a
   kill-on-close Job Object; on Linux with a parent-death signal. Engine settings come from `flashbang.yaml` plus
   front end arguments after `--`; model, ipc, config and mode belong to the front end.
+- **A stopped engine**: when the engine exits (it refuses to start, or crashes), its model stays selected with the
+  status `error` and the last line the engine wrote (not a stats line) as the reason: the dashboard, the Settings
+  page and the tray's status window show it, and Restart or Load starts it again. While no engine runs, the front
+  end reads and writes the settings with the engine executable's `--mode settings` (the same file, sections and
+  defaults), so the Settings page keeps working; the next start applies what changed. The front end remembers the
+  settings in force while a model last ran (a restart setting keeps its old value until the restart); when that
+  model stops with an error, the Settings page lists what differs now and offers to put it back and restart
+  (`/restart` with `{"undo":true}`).
 - **Folders** (`fe/src/paths.rs`): the install folder (the executables; `rt/` beside the front end), the data folder
   (`flashbang.yaml`, `desktop.json` with the front end's own settings, logs in `local/flashbang/`) and the models
   folder. A checkout of the repository is its own install and data folder; an installed app keeps its data in
@@ -644,8 +653,9 @@ tokens.
 ## 10. Settings (`rt/config.h`)
 
 Defaults, then `flashbang.yaml` (data folder; written with every default commented out on the first run), then
-the running model's section of it, then `--<key> <value>`. The UI changes them through `set` frames and every change
-is saved to the file. Classes:
+the running model's section of it, then `--<key> <value>`. The UI changes them through `set` frames (with no engine
+running, through the engine executable's `--mode settings`, section 9) and every change is saved to the file; a
+setting at its default, the model's own (`model/*.h`) included, stays commented out. Classes:
 **live** (next step), **drain** (rebuilds memory with nothing in flight, see 6.4), **restart** (the front end
 restarts the engine). Every setting's help text is in the table in `rt/config.h`. The Settings page groups them by
 section with their own controls; a setting at its default shows as Auto (choosing Auto writes the default, which
