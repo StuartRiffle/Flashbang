@@ -12,7 +12,8 @@ Read README.md for the map, then the RUNTIME.md sections your change touches; TU
 - Edit surgically; do not refactor or reformat unasked. When behavior changes, update every comment, doc line and
   setting help text that described the old behavior. Docs state what is true now; no change logs.
 - Measure before claiming a speedup; quote the command and conditions.
-- Commit only when asked.
+- Commit only when asked. No attribution lines in commits or pull requests (`Co-Authored-By: Claude`,
+  `Claude-Session`, "Generated with Claude Code"); `.claude/settings.json` turns them off too.
 
 ## Build and check
 
