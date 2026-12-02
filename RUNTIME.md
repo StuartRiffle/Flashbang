@@ -611,10 +611,16 @@ tokens.
 - **API** (`fe/src/http.rs`, `api.rs`, `text.rs`): `/v1/chat/completions` (streaming, reasoning as
   `reasoning_content`, images, Qwen XML/JSON, DeepSeek DSML and Inkling JSON tool calls with their arguments streamed
   as they come, stable indices; Inkling's turn is message blocks, its thinking blocks the reasoning and its text
-  blocks the content), `/v1/completions` (with
+  blocks the content; `reasoning_effort` none is its least effort, which still thinks: its model card says so, and
+  kept from a thinking block, or given an empty one, it writes its reasoning as the answer or opens another),
+  `/v1/responses` (`fe/src/responses.rs`: the request becomes
+  a chat request and chat's output becomes the response's items and stream events, so every model works as on
+  chat; stateless: `store` is false and `previous_response_id` is refused; function tools only; reasoning items
+  carry the reasoning as `reasoning_text`, and as `encrypted_content` when `include` asks, base64 and not secret,
+  read back from a later request's input), `/v1/completions` (with
   `suffix`: fill-in-the-middle), `/infill` (llama.cpp), `/v1/models`, `/health`; control: `/engine`, `/settings`,
-  `/server`, `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI). No
-  grammar constraints, logprobs or `n > 1`. `/v1/models` lists the loaded package's name and `model_alias`
+  `/server`, `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI); any
+  other path is a JSON 404 naming it. No grammar constraints, logprobs or `n > 1`. `/v1/models` lists the loaded package's name and `model_alias`
   (`current` by default, empty for none), which names whichever model is loaded; a request's `model` selects
   nothing, every request goes to the loaded model, and replies carry its name.
 - **Reasoning budget** (`api::reasoning_budget`, `Seq::think`): a share of the output limit by reasoning effort (the

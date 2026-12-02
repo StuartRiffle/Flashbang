@@ -6,6 +6,13 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- `/v1/responses`, OpenAI's Responses API, for clients that speak it (the OpenAI SDKs' `responses.create`, agents
+  set to an `openai-responses` provider): the same chat as `/v1/chat/completions` with every model, as output items
+  and their stream events, reasoning included. Nothing is stored, so each request sends the whole conversation
+  (`previous_response_id` is refused).
+
 ### Changed
 
 - An engine that stops (refuses to start with the settings, or crashes) no longer leaves the app stuck: its model
@@ -14,6 +21,7 @@ settings, packages or the engine protocol.
   again; and the Settings page lists the settings changed since the model last ran, with Undo and restart.
 - Inkling's refusal to start when its experts do not fit says by how much, and what would free the VRAM (its KV
   cache's size for the context, the vision encoder's).
+- A request to a path the API does not have gets a JSON 404 naming it, instead of an empty one.
 
 ### Fixed
 

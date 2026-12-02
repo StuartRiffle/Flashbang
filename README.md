@@ -39,7 +39,10 @@ page, Storage). The app updates itself when a new release comes out.
 These endpoints are available:
 
 - `/v1/chat/completions` for chat, with streaming, images, tool calls, and the model's reasoning returned separately
-  from its answer. `reasoning_effort` controls how long a model thinks.
+  from its answer. `reasoning_effort` controls how long a model thinks; `none` turns thinking off,
+  except for Inkling, whose least effort still thinks briefly.
+- `/v1/responses` for clients of OpenAI's Responses API: the same chat, as output items and their stream events.
+  Nothing is stored, so each request sends the whole conversation (`previous_response_id` is not supported).
 - `/v1/completions` for plain completion, including fill-in-the-middle for code (`suffix`). llama.cpp's `/infill`
   works too.
 - `/v1/models` and `/health`.

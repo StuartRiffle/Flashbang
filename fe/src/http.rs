@@ -2,7 +2,7 @@ use crate::{
     App,
     api::{self, ApiError, Result, Sampling},
     backend::{Backend, Generation, Submit, Subscription, Think, Token},
-    fim, ipc,
+    fim, ipc, responses,
     text::{Detokenizer, StopText, ToolText},
     vision,
 };
@@ -45,6 +45,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/props", get(props))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completions))
+        .route("/v1/responses", post(responses))
         .route("/infill", post(infill))
         .route("/ws", get(websocket))
         .route("/engine", get(engine_get).post(engine_post))
@@ -63,6 +64,12 @@ pub fn router(app: Arc<App>) -> Router {
             "/speed-test",
             get(speed_get).post(speed_start).delete(speed_stop),
         )
+        .fallback(|method: axum::http::Method, uri: axum::http::Uri| async move {
+            ApiError {
+                status: StatusCode::NOT_FOUND,
+                ..ApiError::bad(format!("No endpoint {method} {}", uri.path()), "")
+            }
+        })
         .layer(DefaultBodyLimit::max(64 << 20))
         .with_state(app)
 }
@@ -321,6 +328,45 @@ fn chat_chunk(
 
 async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response> {
     let request = body(request)?;
+    let stream = request["stream"] == true;
+    let include_usage = request["stream_options"]["include_usage"] == true;
+    respond(chat_output(&app, request).await?, stream, include_usage, OutputKind::Chat).await
+}
+
+async fn responses(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response> {
+    let request = body(request)?;
+    let chat = responses::to_chat(&request)?;
+    let mut output = chat_output(&app, chat).await.map_err(responses::rename)?;
+    let mut encoder = responses::Encoder::new(&request);
+    if request["stream"] != true {
+        while let Some(value) = output.next().await {
+            encoder.push(&value?);
+            encoder.events.clear();
+        }
+        return Ok(Json(encoder.response).into_response());
+    }
+    let events = async_stream::stream! {
+        while let Some(value) = output.next().await {
+            match value {
+                Ok(value) => encoder.push(&value),
+                Err(error) => encoder.fail(&error),
+            }
+            for event in encoder.events.drain(..) {
+                yield Ok::<_, Infallible>(Event::default().event(event["type"].as_str().unwrap()).data(event.to_string()));
+            }
+        }
+    };
+    Ok(Sse::new(events)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response())
+}
+
+// a chat request's chunks, then its chat.completion (or an error): what /v1/chat/completions and /v1/responses send
+async fn chat_output(app: &App, request: Value) -> Result<Output> {
     let (session, meta) = app.backend.ready()?;
     let options = api::chat_options(&request, session.tokens.kind)?;
     let sampling = Sampling::parse(&request, session.tokens.vocab)?;
@@ -420,7 +466,6 @@ async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response
             think: think.as_ref(),
         },
     )?;
-    let stream = request["stream"] == true;
     let include_usage = request["stream_options"]["include_usage"] == true;
     let output: Output = Box::pin(async_stream::try_stream! {
         let id = format!(
@@ -532,7 +577,7 @@ async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response
             "usage":{"prompt_tokens":ids.len(),"completion_tokens":count,"total_tokens":ids.len()+count as usize,
             "completion_tokens_details":{"reasoning_tokens":reasoning_tokens}}});
     });
-    respond(output, stream, include_usage, OutputKind::Chat).await
+    Ok(output)
 }
 
 fn delta(reasoning: &str, content: &str, calls: Vec<Value>) -> Value {
