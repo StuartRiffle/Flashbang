@@ -39,7 +39,7 @@ impl ApiError {
         }
     }
     pub fn body(&self) -> Value {
-        let kind = if self.status == StatusCode::BAD_REQUEST {
+        let kind = if self.status.is_client_error() {
             "invalid_request_error"
         } else {
             "server_error"
@@ -449,7 +449,9 @@ pub fn chat_options(req: &Value, kind: Kind) -> Result<ChatOptions> {
         .filter(|v| !v.is_null())
         .cloned();
     // Inkling's template takes the names (none: 0) and a number 0 - 0.99 as they are, and has no switch for thinking:
-    // enable_thinking false is none. The others get Qwen's low, medium and xhigh (none also turns thinking off).
+    // enable_thinking false is none, its least effort, which still thinks (its model card; kept from a thinking block,
+    // or given an empty one, it writes its reasoning as the answer or opens another). The others get Qwen's low,
+    // medium and xhigh (none also turns thinking off).
     if kind == Kind::Inkling {
         let names = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
         if let Some(effort) = &effort

@@ -1616,14 +1616,14 @@ struct Pipe {
                 continue;
             }
 
-            // stage boundary: the residual (and P) through this stage's pinned staging; a 16-bit format is packed into the
-            // sending stage's o scratch and unpacked from the receiving stage's
+            // stage boundary: the residual (and P) through this stage's pinned staging; bf16 is packed into the sending
+            // stage's o scratch and unpacked from the receiving stage's
             if (l == m->l0 && l > 0) {
                 Model* src = &at(l - 1);
                 const int rf = residual;
                 const size_t rb = (size_t)T * DR * (rf ? 2 : 4);
                 if (rf) {
-                    Job* pack = gpu(*src, K_COPY, l, [src, T, rf](cudaStream_t q) { op_to_half(src->R, (uint16_t*)src->o, (size_t)T * DR, rf == 2, q); });
+                    Job* pack = gpu(*src, K_COPY, l, [src, T](cudaStream_t q) { op_to_half(src->R, (uint16_t*)src->o, (size_t)T * DR, true, q); });
                     pack->what = C_RESIDUAL;
                     edge(prev, pack);
                     prev = pack;
@@ -1640,7 +1640,7 @@ struct Pipe {
                 edge(pu, up);
                 prev = up;
                 if (rf) {
-                    Job* unpack = gpu(*m, K_COPY, l, [m, T, rf](cudaStream_t q) { op_from_half((const uint16_t*)m->o, m->R, (size_t)T * DR, rf == 2, q); });
+                    Job* unpack = gpu(*m, K_COPY, l, [m, T](cudaStream_t q) { op_from_half((const uint16_t*)m->o, m->R, (size_t)T * DR, true, q); });
                     unpack->what = C_RESIDUAL;
                     enter(m, unpack);
                     edge(up, unpack);

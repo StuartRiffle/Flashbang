@@ -6,6 +6,13 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- `/v1/responses`, OpenAI's Responses API, for clients that speak it (the OpenAI SDKs' `responses.create`, agents
+  set to an `openai-responses` provider): the same chat as `/v1/chat/completions` with every model, as output items
+  and their stream events, reasoning included. Nothing is stored, so each request sends the whole conversation
+  (`previous_response_id` is refused).
+
 ### Changed
 
 - An engine that stops (refuses to start with the settings, or crashes) no longer leaves the app stuck: its model
@@ -14,6 +21,13 @@ settings, packages or the engine protocol.
   again; and the Settings page lists the settings changed since the model last ran, with Undo and restart.
 - Inkling's refusal to start when its experts do not fit says by how much, and what would free the VRAM (its KV
   cache's size for the context, the vision encoder's).
+- A request to a path the API does not have gets a JSON 404 naming it, instead of an empty one.
+
+### Removed
+
+- `residual_format: f16`, the residual between GPUs in half precision. DeepSeek's residual goes past f16's range at
+  the first token, which crashed the engine on two GPUs; bf16 moves the same bytes with f32's range. A settings file
+  that still asks for f16 gets the f32 default and a warning.
 
 ### Fixed
 
@@ -22,6 +36,13 @@ settings, packages or the engine protocol.
 - Saving the settings while Inkling or DeepSeek ran wrote the shared defaults of the settings those models have their
   own defaults for (Inkling's `mtp_min_p`, DeepSeek's DRAM caches and `reserve_mib`) into the file, where they then
   replaced the models' own defaults.
+- A NaN reaching a model's expert routing or its pick of a token (after an overflow upstream, as f16's at DeepSeek's
+  stage boundary) crashed the engine with an illegal memory access: with every score NaN, the pick kept its
+  placeholder id, and the GPU wrote and read far past its arrays. Such a row now picks real experts and tokens; its
+  output is garbage, but the engine keeps running.
+- DeepSeek's tool calls failed about one time in three with "Model emitted an invalid tool call": the Q2 quant often
+  writes a call's inner tags without `｜DSML｜`, or a parameter without `string="..."`. Those calls are read now (the
+  parameter's schema gives its type).
 
 ## [0.3.1] - 2026-11-30
 

@@ -12,6 +12,7 @@ mod http;
 mod ipc;
 mod metrics;
 mod paths;
+mod responses;
 mod snapshot;
 mod speed;
 mod text;

@@ -121,6 +121,47 @@ fn dsml_streamed_arguments() {
     }
 }
 
+#[test]
+fn dsml_plain_inner_tags() {
+    // the calls DeepSeek's Q2 quant writes with plain inner tags, split at every boundary and streamed a char at a time
+    let tools = json!([{"type":"function","function":{"name":"get_weather","parameters":{"properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}]);
+    let tools = tools.as_array().unwrap();
+    let invokes = [
+        "<invoke name=\"get_weather\">\n<parameter name=\"city\" string=\"false\">Paris</parameter>\n<parameter name=\"days\">3</parameter>\n</invoke>",
+        "<｜DSML｜ invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</parameter>\n<parameter name=\"days\">3</parameter>\n</invoke>",
+        "<｜DSML｜ invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>",
+        "<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</parameter>\n<parameter name=\"days\">3</parameter>\n</invoke>",
+    ];
+    let args = |call: &Value| serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    for invoke in invokes {
+        let text = format!("I'll check.\n\n<｜DSML｜ calls>\n{invoke}\n</｜DSML｜ calls>");
+        for split in text.char_indices().map(|(i, _)| i) {
+            let mut parser = text::ToolText::new(tools.clone(), vision::Kind::DeepSeek);
+            let (a, _) = parser.push(&text[..split], false).unwrap();
+            let (b, _) = parser.push(&text[split..], true).unwrap();
+            assert_eq!(a + &b, "I'll check.");
+            assert_eq!(parser.calls.len(), 1, "{invoke}");
+            assert_eq!(args(&parser.calls[0]), json!({"city":"Paris","days":3}));
+        }
+        let mut parser = text::ToolText::new(tools.clone(), vision::Kind::DeepSeek);
+        let mut streamed = String::new();
+        for c in text.chars() {
+            for delta in parser.push(&c.to_string(), false).unwrap().1 {
+                streamed += delta["function"]["arguments"].as_str().unwrap();
+            }
+        }
+        parser.finish("", false).unwrap();
+        assert_eq!(streamed, parser.calls[0]["function"]["arguments"].as_str().unwrap());
+    }
+    // a DSML parameter's value may hold the plain tags; text that cannot be a parameter fails before the block ends
+    let text = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">a</parameter></invoke>b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let mut parser = text::ToolText::new(tools.clone(), vision::Kind::DeepSeek);
+    parser.push(text, true).unwrap();
+    assert_eq!(args(&parser.calls[0]), json!({"city":"a</parameter></invoke>b"}));
+    let mut parser = text::ToolText::new(tools.clone(), vision::Kind::DeepSeek);
+    assert!(parser.push("<｜DSML｜ calls>\n<invoke name=\"get_weather\">\nParis", false).is_err());
+}
+
 // Inkling's turn through Blocks::route and ToolText as the chat handler runs them: the reasoning, the parser, the
 // streamed tool-call deltas
 fn inkling_turn(chunks: &[&str], tools: &Value, truncated: bool) -> api::Result<(String, text::ToolText, Vec<Value>)> {

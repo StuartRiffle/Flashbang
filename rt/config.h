@@ -94,8 +94,9 @@ struct Config {
             "KV cache pages of 128 tokens, the same pages on every GPU (0: auto, 12 a slot; at least one full context)");
         add("state_format", "bf16", "drain", "Memory and formats", "choice", "f32,f16,bf16",
             "GDN recurrent state, 36 layers x 48 heads x 128 x 128 a stream (113 MiB in f32, fixed: it does not grow)");
-        add("residual_format", "f32", "live", "Memory and formats", "choice", "f32,f16,bf16",
-            "the residual between GPUs at a stage boundary (16-bit: half the PCIe bytes, slightly less exact)");
+        // not f16: DSF's residual leaves its range (the first token's massive activations reach 285k)
+        add("residual_format", "f32", "live", "Memory and formats", "choice", "f32,bf16",
+            "the residual between GPUs at a stage boundary (bf16: half the PCIe bytes, slightly less exact)");
         add("kv_format", "f16", "drain", "Memory and formats", "choice", "f32,f16,bf16,e4m3",
             "KV cache elements (e4m3: FP8 without scales, half the bytes of f16)");
         add("waves", "0", "restart", "Scheduling", "int", "",

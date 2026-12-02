@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <mma.h>
+#include <cfloat>
 
 constexpr int D = 2560, NB = 4, DR = D * NB;   // width of a residual branch, branches, the residual
 constexpr int GK = 16, GV = 48, GD = 128;      // GDN k heads, v heads, head size
@@ -12,6 +13,12 @@ constexpr int NE = 512, MK = 10, FF = 640;     // experts, experts per token, ex
 
 __device__ __forceinline__ float sigm(float x) {
     return 1.f / (1.f + __expf(-x));
+}
+
+// a score to select by: NaN and -inf rank as the lowest finite float, so a row of NaN (an overflow upstream) still picks
+// real, distinct indices instead of a sentinel past the arrays (as rt/dsf.cu's)
+__device__ __forceinline__ float rankable(float x) {
+    return fmaxf(x, -FLT_MAX);
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -1519,8 +1526,9 @@ __global__ void k_argmax_rows(const float* x, int n, const int* map, int* out, f
     float v = -INFINITY;
     int ix = 0x7fffffff;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        if (r[i] > v) {
-            v = r[i];
+        const float x = rankable(r[i]);
+        if (x > v) {
+            v = x;
             ix = i;
         }
     }
@@ -1577,11 +1585,13 @@ __global__ void k_argmax_part(const float* x, int n, float* part, bool prob) {
     const int lo = (int)((long long)n * b / AB), hi = (int)((long long)n * (b + 1) / AB);
     float v = -INFINITY;
     int ix = 0x7fffffff;
-    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x)
-        if (r[i] > v) {
-            v = r[i];
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+        const float x = rankable(r[i]);
+        if (x > v) {
+            v = x;
             ix = i;
         }
+    }
     for (int o = 16; o; o >>= 1) {
         const float ov = __shfl_xor_sync(0xffffffffu, v, o);
         const int oi = __shfl_xor_sync(0xffffffffu, ix, o);
@@ -1905,7 +1915,7 @@ __device__ void topk(const float* lg, int T, int* ids, float* wts) {
     float v[16], top[MK];
     int ix[MK];
     for (int j = 0; j < 16; j++)
-        v[j] = lg[(size_t)t * NE + j * 32 + lane];
+        v[j] = rankable(lg[(size_t)t * NE + j * 32 + lane]);
     for (int k = 0; k < MK; k++) {
         float bv = -INFINITY;
         int bi = 1 << 30;
@@ -2025,7 +2035,7 @@ __global__ void k_route1(const float* lg, int* ids, float* wts, const int* slot,
     float v[16], top[MK];
     int ix[MK];
     for (int j = 0; j < 16; j++)
-        v[j] = lg[j * 32 + lane];
+        v[j] = rankable(lg[j * 32 + lane]);
     for (int k = 0; k < MK; k++) {   // as topk: every lane ends with the same top / ix
         float bv = -INFINITY;
         int bi = 1 << 30;
