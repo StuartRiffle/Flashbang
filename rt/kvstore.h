@@ -6,8 +6,9 @@
 // (its cache points). The layout is in layer order, so a snapshot restores under any layer split.
 // A full KV page holds a function of the tokens up to its end, so it is stored once, as a blob keyed by their hash (its
 // page key), and shared by every snapshot that starts with those tokens; a snapshot's record holds its tokens, the
-// slot's state and its last, partial page. A save copies only the pages not stored yet, a restore only the pages not
-// still in VRAM (the conductor keeps the keys of free pages, rt/main.cpp).
+// slot's state and its last, partial page. Keys are 128 bits, two independent hashes of the tokens, and name the files.
+// A save copies only the pages not stored yet, a restore only the pages not still in VRAM (the conductor keeps the keys
+// of free pages, rt/main.cpp).
 // A DRAM LRU (kv_dram_mib) of records and pages in front of one file each in an ephemeral folder (kv_dir): files older
 // than kv_disk_days are deleted, the oldest first beyond kv_disk_gib (a save touches the page files it refers to, at
 // most hourly); a missing or damaged file is a miss. One worker thread does the device copies (through a pinned
@@ -32,6 +33,20 @@ namespace kvs {
 namespace fs = std::filesystem;
 using Blob = shared_ptr<vector<uint8_t>>;
 
+// a snapshot's or a page's key: two independent 64-bit hashes of its tokens (FNV-1a, and a multiply-xorshift one),
+// seeded by the fingerprint; a file's name is its 32 hex digits
+struct Key {
+    uint64_t a = 0, b = 0;
+    bool operator==(const Key&) const = default;
+
+    // in 64-bit tables: the DRAM LRU (a blob's header holds the whole key, which a load checks)
+    uint64_t fold() const { return a ^ (b * 0x9e3779b97f4a7c15ull); }
+};
+
+struct KeyHash {
+    size_t operator()(const Key& k) const { return (size_t)k.fold(); }
+};
+
 // a device range of a slot's state or of a page, and its bytes in host memory
 struct Piece {
     int dev;
@@ -46,11 +61,11 @@ struct Task {
     bool park = false;                  // a parked stream's state: saved into blob (not indexed), or restored from it
     int slot = 0, sbuf = 0;             // the slot and its current recurrent-state buffer
     vector<int> pages;                  // the stream's KV pages
-    vector<uint64_t> pk;                // their page keys (a snapshot's)
+    vector<Key> pk;                     // their page keys (a snapshot's)
     vector<char> have;                  // a restore: the pages that still hold their tokens, not copied
     vector<int> moved;                  // the pages the copy moves (for the UI)
     vector<int> tok;                    // the snapshot's tokens
-    uint64_t key = 0;                   // their hash
+    Key key;                            // their hash
     bool mtp_ok = false;                // the MTP layer's KV rows are whole (set by a restore)
     int src = 0;                        // a restore's source: 1 DRAM, 2 disk (some of it)
     Blob blob;                          // a parked stream's state
@@ -64,12 +79,12 @@ struct Task {
 // a file's header ("FBKV", 64 bytes). A record's: then its tokens (int32) and its body (the slot's state, the partial
 // page); a page's (n 0): then its body
 struct Head {
-    uint32_t magic = 0x564b4246, ver = 2;
+    uint32_t magic = 0x564b4246, ver = 3;
     uint64_t fp = 0;   // the fingerprint of the model and formats
-    uint64_t key = 0;
+    Key key;
     int32_t n = 0, mtp_ok = 0;   // tokens; the MTP layer's KV rows are whole
     uint64_t body = 0;           // body bytes
-    uint64_t pad[3] = {};
+    uint64_t pad[2] = {};
 };
 static_assert(sizeof(Head) == 64);
 
@@ -89,10 +104,10 @@ struct Store {
     int row = -1;                       // telemetry: the copies' row, then the files' (-1: none)
     fio::BlobLru dram;                  // whole files (records and pages) by key
     mutex mu;                           // guards the index, the page files and the queue
-    unordered_map<uint64_t, pair<int, bool>> idx;   // record key -> its tokens, its MTP rows are whole
+    unordered_map<Key, pair<int, bool>, KeyHash> idx;   // record key -> its tokens, its MTP rows are whole
     map<int, int> lens;                 // tokens -> snapshots of that length
-    unordered_set<uint64_t> dpage;      // page files on disk
-    unordered_set<uint64_t> touched;    // page files touched since the last hourly sweep (worker only)
+    unordered_set<Key, KeyHash> dpage;      // page files on disk
+    unordered_set<Key, KeyHash> touched;    // page files touched since the last hourly sweep (worker only)
     deque<shared_ptr<Task>> q;
     deque<function<void()>> disk;       // file writes queued behind the copies (worker only)
     condition_variable cv;
@@ -108,40 +123,50 @@ struct Store {
 
     static constexpr uint64_t PAGE = 0x9e3779b97f4a7c15ull, NOMTP = 0xbf58476d1ce4e5b9ull;   // page keys' marks
 
-    // FNV-1a of n tokens, seeded by the fingerprint
-    uint64_t key(const int* t, int n) const {
-        uint64_t h = 1469598103934665603ull ^ fp;
+    // the hash of no tokens, and of one more
+    Key seed() const { return { 1469598103934665603ull ^ fp, 0x2545f4914f6cdd1dull ^ fp }; }
+
+    static Key step(Key h, int t) {
+        h.a = (h.a ^ (uint32_t)t) * 1099511628211ull;
+        h.b = (h.b ^ (uint32_t)t) * 0xff51afd7ed558ccdull;
+        h.b ^= h.b >> 32;
+        return h;
+    }
+
+    Key key(const int* t, int n) const {
+        Key h = seed();
         for (int i = 0; i < n; i++)
-            h = (h ^ (uint32_t)t[i]) * 1099511628211ull;
+            h = step(h, t[i]);
         return h;
     }
 
     // the page keys of the pages of the first n tokens (the last may be partial): the hash of the tokens up to each
     // page's end, marked as a page's and by whether its MTP rows are whole
-    vector<uint64_t> page_keys(const vector<int>& t, int n, bool mtp) const {
-        vector<uint64_t> k;
-        uint64_t h = 1469598103934665603ull ^ fp;
+    vector<Key> page_keys(const vector<int>& t, int n, bool mtp) const {
+        vector<Key> k;
+        Key h = seed();
+        const uint64_t mark = PAGE ^ (mtp ? 0 : NOMTP);
         for (int i = 0; i < n; i++) {
-            h = (h ^ (uint32_t)t[i]) * 1099511628211ull;
+            h = step(h, t[i]);
             if ((i + 1) % kp == 0 || i + 1 == n)
-                k.push_back(h ^ PAGE ^ (mtp ? 0 : NOMTP));
+                k.push_back({ h.a ^ mark, h.b ^ mark });
         }
         return k;
     }
 
-    string path(uint64_t k, bool pg = false) const {
-        char b[32];
-        snprintf(b, sizeof b, "%016llx.%s", (unsigned long long)k, pg ? "kvp" : "kv");
+    string path(Key k, bool pg = false) const {
+        char b[48];
+        snprintf(b, sizeof b, "%016llx%016llx.%s", (unsigned long long)k.a, (unsigned long long)k.b, pg ? "kvp" : "kv");
         return (fs::path(dir) / b).string();
     }
 
-    void index(uint64_t k, int n, bool mtp) {
+    void index(Key k, int n, bool mtp) {
         lock_guard l(mu);
         if (idx.emplace(k, pair(n, mtp)).second)
             lens[n]++;
     }
 
-    void unindex(uint64_t k) {
+    void unindex(Key k) {
         lock_guard l(mu);
         auto it = idx.find(k);
         if (it == idx.end())
@@ -152,24 +177,24 @@ struct Store {
         idx.erase(it);
     }
 
-    bool has(uint64_t k) {
+    bool has(Key k) {
         lock_guard l(mu);
         return idx.count(k) > 0;
     }
 
-    bool on_disk(uint64_t pk) {
+    bool on_disk(Key pk) {
         lock_guard l(mu);
         return dpage.count(pk) > 0;
     }
 
     // a page in DRAM or on disk (touch: as a use in the DRAM LRU)
-    bool stored(uint64_t pk, bool touch = false) {
-        if (touch && dram.find(pk))
+    bool stored(Key pk, bool touch = false) {
+        if (touch && dram.find(pk.fold()))
             return true;
 
         if (!touch) {
             lock_guard l(dram.mu);
-            if (dram.at.count(pk))
+            if (dram.at.count(pk.fold()))
                 return true;
         }
 
@@ -178,11 +203,11 @@ struct Store {
 
     // the longest snapshot that is a proper prefix of tok (a restored stream must still run one token for its logits)
     // and that ok allows; mtp: its MTP rows are whole
-    int match(const vector<int>& tok, uint64_t& k, bool& mtp, const function<bool(int)>& ok) {
-        vector<uint64_t> h(tok.size() + 1);   // the hash of each prefix
-        h[0] = 1469598103934665603ull ^ fp;
+    int match(const vector<int>& tok, Key& k, bool& mtp, const function<bool(int)>& ok) {
+        vector<Key> h(tok.size() + 1);   // the hash of each prefix
+        h[0] = seed();
         for (size_t i = 0; i < tok.size(); i++)
-            h[i + 1] = (h[i] ^ (uint32_t)tok[i]) * 1099511628211ull;
+            h[i + 1] = step(h[i], tok[i]);
         lock_guard l(mu);
         for (auto it = lens.rbegin(); it != lens.rend(); ++it) {
             if (it->first < (int)tok.size() && idx.count(h[it->first]) && ok(it->first)) {
@@ -262,8 +287,7 @@ struct Store {
     }
 
     // a snapshot into a slot and pages (pk: their page keys; have: the pages that still hold their tokens)
-    shared_ptr<Task> restore(int slot, const vector<int>& pages, vector<uint64_t> pk, vector<char> have, uint64_t k,
-                             const vector<int>& tok) {
+    shared_ptr<Task> restore(int slot, const vector<int>& pages, vector<Key> pk, vector<char> have, Key k, const vector<int>& tok) {
         auto t = make_shared<Task>();
         t->slot = slot;
         t->pages = pages;
@@ -293,8 +317,7 @@ struct Store {
 
     // a parked stream back into a slot and pages (its recurrent state into buffer 0; have: pages that still hold their
     // tokens)
-    shared_ptr<Task> unpark(int slot, const vector<int>& pages, const vector<int>& tok, Blob blob, vector<uint64_t> pk,
-                            vector<char> have) {
+    shared_ptr<Task> unpark(int slot, const vector<int>& pages, const vector<int>& tok, Blob blob, vector<Key> pk, vector<char> have) {
         auto t = make_shared<Task>();
         t->park = true;
         t->slot = slot;
@@ -319,8 +342,9 @@ struct Store {
         const auto now = fs::file_time_type::clock::now();
         const auto age = std::chrono::hours(24) * std::max(0, days.load());
         size_t total = 0;
-        auto forget = [&](const fs::path& p) {
-            const uint64_t k = strtoull(p.stem().string().c_str(), nullptr, 16);
+        auto forget = [&](const fs::path& p) {   // (an older file's shorter name matches nothing indexed)
+            const string s = p.stem().string();
+            const Key k{ strtoull(s.substr(0, 16).c_str(), nullptr, 16), s.size() > 16 ? strtoull(s.substr(16).c_str(), nullptr, 16) : 0 };
             if (p.extension() == ".kv") {
                 unindex(k);
             } else {
@@ -466,7 +490,7 @@ struct Store {
     }
 
     // a file's blob: its header, then body bytes (after n tokens for a record)
-    Blob make(uint64_t k, int n, bool mtp, size_t body) {
+    Blob make(Key k, int n, bool mtp, size_t body) {
         Head h;
         h.fp = fp;
         h.key = k;
@@ -479,8 +503,8 @@ struct Store {
     }
 
     // a file of this model, key, tokens and body size from DRAM, else from disk (then kept in DRAM); src 2 when read
-    Blob load(uint64_t k, int n, size_t body, bool pg, int& src) {
-        Blob b = dram.find(k);
+    Blob load(Key k, int n, size_t body, bool pg, int& src) {
+        Blob b = dram.find(k.fold());
         const bool mem = b != nullptr;
         if (!mem && days > 0) {
             const uint64_t t0 = now_ns();
@@ -505,7 +529,7 @@ struct Store {
 
         if (!mem) {   // read from disk (direct reads round up)
             b->resize(size);
-            dram.put(k, b);
+            dram.put(k.fold(), b);
         }
 
         return b;
@@ -556,8 +580,8 @@ struct Store {
         copy(ps, true, t);
         for (int k = 0; k < nf; k++)
             if (fresh[k])
-                dram.put(t.pk[k], fresh[k]);
-        dram.put(t.key, r);
+                dram.put(t.pk[k].fold(), fresh[k]);
+        dram.put(t.key.fold(), r);
         t.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t.t0).count();
         t.state = 1;   // the slot may run again: the rest works from host memory
         if (wake)
@@ -565,16 +589,16 @@ struct Store {
         n_save++;
         if (days > 0) {   // the files, behind any copies queued since: its pages' (written once, touched while records
                           // refer to them), its record, then a sweep
-            vector<uint64_t> touch;
+            vector<Key> touch;
             for (int k = 0; k < nf; k++) {
-                const uint64_t pk = t.pk[k];
+                const Key pk = t.pk[k];
                 if (on_disk(pk)) {
                     if (touched.insert(pk).second)
                         touch.push_back(pk);
                     continue;
                 }
 
-                Blob b = fresh[k] ? fresh[k] : dram.find(pk);
+                Blob b = fresh[k] ? fresh[k] : dram.find(pk.fold());
                 if (!b)
                     continue;
 
@@ -599,7 +623,7 @@ struct Store {
             later([this, touch, k = t.key, r] {
                 const uint64_t t0 = now_ns();
                 std::error_code ec;
-                for (uint64_t pk : touch)
+                for (const Key& pk : touch)
                     fs::last_write_time(path(pk, true), fs::file_time_type::clock::now(), ec);
                 fs::create_directories(dir, ec);
                 if (!fio::write_file(path(k), r->data(), r->size(), direct))
@@ -656,7 +680,7 @@ struct Store {
 
         if (!ok) {
             unindex(t.key);
-            dram.erase(t.key);
+            dram.erase(t.key.fold());
             n_fail++;
             t.state = 2;
             return;

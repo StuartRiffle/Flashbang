@@ -1265,6 +1265,7 @@ struct Pipe {
             Job* vj;
             if (!after && !sig) {   // the stage's visits in one graph
                 vj = gpu(*m, K_QSA, l, [m, T](cudaStream_t q) { m->run(Model::STAGE, T, q, [=](cudaStream_t sq) { m->visits(T, sq); }); });
+                vj->aux = (uint32_t)m->l1;   // its layers end there (the UI's "layers l0-l1")
                 vv = m->v1 - 1;
             } else {
                 vj = gpu(*m, K_QSA, l, [m, vv, T](cudaStream_t q) { m->run(vv * 8, T, q, [=](cudaStream_t sq) { m->visit(vv, T, sq); }); });

@@ -273,7 +273,7 @@ Loose `*.manifest.txt` trees (`tool/export_gguf.py`, `tool/manifest.py`) load to
 | embed | IO | token rows dequantized into pinned residual rows (images: their embeddings), copied to stage 0 |
 | ngram | IO | QFN's n-gram rows through the row cache, copied to the n-gram layer's stage |
 | engram | GPU | the n-gram branch into `R` |
-| gdn / qsa | GPU | a layer's GR read, mixer, GR write |
+| gdn / qsa | GPU | a layer's GR read, mixer, GR write (the attention layers' kind is `qsa` for QFN, `attention` for DeepSeek and the dense models, and `layer` for Inkling, whose job is a layer visit, or a stage's visits in one graph: `aux` one past its last layer) |
 | route | GPU | the FFN's GR read, router top-10, the resident experts' plan, the shared expert |
 | experts | GPU, CPU | grouped GEMVs over resident (or uploaded) experts; CPU experts for misses |
 | combine | GPU, CPU | CPU: the misses' weighted sum into mapped host memory; GPU: FFN sum into `R` (GR write) |
@@ -490,7 +490,8 @@ the file (head and tail of each tensor). `token_embd` stays in host memory: the 
   instead of copying them, and other uses take such pages only when no empty one is left, the longest free first (a
   sequence's last pages before its first ones, which more prompts share). The empty pages are a stack, sorted whenever
   every page is free so they are handed out from 0 again (the UI's page table stays tidy).
-- Formats: `state_format` (bf16 default; f32, f16), `kv_format` (f16 default; f32, bf16, e4m3).
+- Formats: `state_format` (bf16 default; f32, f16), `kv_format` (f16 default; f32, bf16, e4m3; DeepSeek's and Inkling's
+  kernels have no e4m3, so it is f16 for them).
 - Context: `context` up to 1048576 (`KPS` pages). Up to position 4096 the original attention/indexer kernels run;
   beyond, dense attention uses tiled online softmax and QSA a global score pass with exact radix selection.
   `yarn_factor` / `yarn_original` apply static YaRN to every rotation (attention, MTP, indexer).
@@ -514,7 +515,8 @@ boundaries. Taken at the front end's cache points (a prompt chunk ends there), a
 of a prompt (streams of at least `kv_min_tokens`; not a prompt's end 16 tokens or less after a cache point, as a
 chat's generation prompt is). A full KV page is a function of the tokens up to its end, so it is stored once, keyed by
 their hash (its page key, which also says whether its MTP rows are whole), and shared by every snapshot that starts
-with those tokens. A snapshot's record holds its tokens, the slot's state (GDN states, conv tails, n-gram history) and
+with those tokens. Keys are 128 bits, two independent hashes of the tokens (FNV-1a and a multiply-xorshift), and name
+the files (32 hex digits); a file's header holds its key, which a load checks. A snapshot's record holds its tokens, the slot's state (GDN states, conv tails, n-gram history) and
 its last, partial page; a page holds every attention layer's K/V rows, the MTP layer's and QFN's indexer page; both in
 layer order (restores under any split). A save copies only the pages not stored yet and a restore only those not still
 in VRAM (section 6.4), so a tool loop's turn moves the slot state (59 MiB for QFN) and its new pages, not the whole

@@ -6,6 +6,27 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Changed
+
+- KV snapshot files are named by 128-bit keys (two independent hashes of their tokens) instead of 64-bit ones, and
+  each file's header holds the whole key. Snapshots saved by earlier versions are ignored and age out.
+- The timeline names the attention jobs for the loaded model: QSA mixers for Qwen Flash Next, attention for DeepSeek
+  and the dense models, and layers for Inkling, whose stage runs as one job: its bar shows the stage's layers
+  ("layers 0-17").
+
+### Fixed
+
+- DeepSeek and Inkling with `kv_format: e4m3` wrote their KV cache four times past it: their kernels have no FP8 KV
+  and stored f32 elements into pages sized for one byte each. Conversations could read each other's KV, and a
+  snapshot restored after a restart (or whenever its pages had to be copied back) gave the model the wrong context.
+  e4m3 is f16 for those two models now (the Qwen models keep it); a model that only fit with e4m3 needs a smaller
+  context or another GPU.
+- Once a stream ended the timeline scrolled in 250 ms jumps (its clock moved only with the stats frames), and at the
+  longer zooms it dropped to two frames a second while spans were still on screen. It now scrolls smoothly until the
+  last span leaves the window.
+- A Flashbang ended from outside (Task Manager, `taskkill /F`) left its tray icon behind until the mouse passed over
+  it: the next start removes it. A logoff or shutdown removes it too.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added

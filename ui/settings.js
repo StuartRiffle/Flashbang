@@ -298,7 +298,7 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
         const n = Math.max(1, st.sys?.gpus?.length || ngpu());   // more than the machine has means all of them
         return seg(it, Array.from({ length: n }, (_, i) => [String(i + 1), String(i + 1)]), (v) => post(it.key, v), String(Math.min(+it.value, n)));
       }, "How many GPUs the engine runs on, in order."],
-      ["split", "Layer split", split, "Which layers each GPU runs. Auto balances them from a benchmark at startup.", multi],
+      ["split", "Layer split", split, "Which layers each GPU runs. Auto divides them by each GPU's speed in a short benchmark at startup, counting the output head as part of the last GPU's work. DeepSeek splits only where its layers allow.", multi],
       ["head_gpu", "Last stage", (it) => gpuPick(it, "Auto"), "The GPU that runs the last layers, the output head and the MTP layer. Auto: the last GPU.", multi],
       ["residual_format", "Handoff between GPUs", formats, "The activations passed from one GPU to the next. 16-bit halves the PCIe traffic and is slightly less exact.", multi],
       ["expert_mib", "Expert cache cap", gpuMib, "The most VRAM each GPU gives the expert cache. Without a cap it takes what the budget leaves.", qfn],
@@ -320,7 +320,7 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
       }, "Room for the running streams' tokens, at least one full context. Auto: 1536 tokens a stream."],
       ["yarn_factor", "Long context (YaRN)", (it) => seg(it, [["1", "Off"], ["2", "2× · 512K"], ["4", "4× · 1M"]]),
         "Stretches the native 262K positions to 512K or about 1M tokens. It changes short prompts a little too: leave it off unless needed."],
-      ["kv_format", "KV cache format", formats, "FP8 (E4M3, without scales) halves the KV cache of FP16."],
+      ["kv_format", "KV cache format", formats, "FP8 (E4M3, without scales) halves the KV cache of FP16. The Qwen models only: DeepSeek and Inkling use FP16 instead."],
       ["state_format", "Recurrent state format", formats, "The GDN state of every stream, a fixed size whatever its length; FP32 doubles it."],
     ]],
     ["Scheduling", "clock", [

@@ -9,7 +9,8 @@ export const css = (v) => {
 // job kind -> family (legend order = categorical order), label ink on the fill
 export const FAMILIES = [
   { id: "gdn", name: "GDN mixer", kinds: ["gdn"], color: "--k-gdn", ink: "#ffffff" },
-  { id: "qsa", name: "QSA mixer", kinds: ["qsa"], color: "--k-qsa", ink: "#ffffff" },
+  // QFN's QSA mixers; the other models' attention, Inkling's layer visits (the engine names the kind for its model)
+  { id: "qsa", name: "QSA mixer", kinds: ["qsa", "attention", "layer"], color: "--k-qsa", ink: "#ffffff" },
   { id: "experts", name: "experts", kinds: ["experts"], color: "--k-experts", ink: "#ffffff" },
   { id: "edge", name: "embed / n-gram / vision", kinds: ["embed", "ngram", "engram", "vision"], color: "--k-edge", ink: "#0b0b0b" },
   { id: "head", name: "head", kinds: ["head"], color: "--k-head", ink: "#0b0b0b" },
@@ -52,7 +53,9 @@ export const st = {
   onStep: [],              // listeners (step info) for each planned step
 };
 
-export const nowT = () => (st.paused ? st.tPause : st.latestT - st.lag);   // backend clock, ms
+// backend clock, ms: the latest telemetry's, carried on by the local clock between frames (at most one stats frame's
+// 250 ms past it), so the view scrolls smoothly when no events arrive
+export const nowT = () => (st.paused ? st.tPause : Math.max(st.latestT, Math.min(performance.now() + st.offset, st.latestT + 250)) - st.lag);
 export const fmtDur = (ms) => (ms >= 1 ? `${ms.toFixed(2)} ms` : `${(ms * 1000).toFixed(1)} µs`);
 export const fmtBytes = (b) => (b >= 1 << 30 ? `${(b / (1 << 30)).toFixed(2)} GiB` : b >= 1 << 20 ? `${(b / (1 << 20)).toFixed(1)} MiB` : `${(b / 1024).toFixed(1)} KiB`);
 export const fmtNum = (v, d = 0) => (v >= 10000 ? `${(v / 1000).toFixed(1)}K` : v.toFixed(d));
@@ -73,6 +76,7 @@ export function setHello(j) {
   st.paused = false;
   st.hello = j;
   st.kinds = j.kinds;
+  FAMILIES[1].name = j.kinds.includes("layer") ? "layers" : j.kinds.includes("attention") ? "attention" : "QSA mixer";
   st.copies = j.copies || [];
   st.famOf = j.kinds.map((k) => Math.max(0, FAMILIES.findIndex((f) => f.kinds.includes(k))));
   st.style = j.kinds.map((k, i) => {
