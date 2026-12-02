@@ -4,6 +4,7 @@
 #include "../cuda/launch.h"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cfloat>
 
 namespace {
 
@@ -14,6 +15,12 @@ constexpr int ATT_T = 32;     // tokens a step from which attention runs in quer
 
 __device__ __forceinline__ float sigm(float x) {
     return 1.f / (1.f + expf(-x));
+}
+
+// a score to select by: NaN and -inf rank as the lowest finite float, so a row of NaN (an overflow upstream) still gets
+// real, distinct indices (a NaN counts no score above it: a row of them all took rank 0, the other ranks unwritten)
+__device__ __forceinline__ float rankable(float x) {
+    return fmaxf(x, -FLT_MAX);
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -890,7 +897,7 @@ __global__ void __launch_bounds__(RT) k_route(const float* lg, const float* b, f
             const int t = k / NE, x = k % NE;
             const float s = sigm(lg[(size_t)t * NE + x]);
             ss[t][x] = s;
-            sv[t][x] = s + b[x];
+            sv[t][x] = rankable(s + b[x]);
         }
         __syncthreads();
         for (int k = threadIdx.x; k < T * NE; k += blockDim.x) {
@@ -921,7 +928,7 @@ __global__ void __launch_bounds__(RT) k_route(const float* lg, const float* b, f
         for (int j = 0; j < NE / 32; j++) {
             const int x = j * 32 + lane;
             s[j] = sigm(lg[(size_t)t * NE + x]);
-            v[j] = s[j] + b[x];
+            v[j] = rankable(s[j] + b[x]);
         }
         for (int src = 0; src < 32; src++)
 #pragma unroll
@@ -1537,7 +1544,7 @@ __global__ void __launch_bounds__(256) k_spick(const float* cval, const int* cid
             const float4 a = *(const float4*)&smk[8 * j], b = *(const float4*)&smk[8 * j + 4];
             d += dot8(wf, a, b);
         }
-        sc[k] = cap * tanhf((cval[(size_t)r * ccap + c] + d) / cap);
+        sc[k] = rankable(cap * tanhf((cval[(size_t)r * ccap + c] + d) / cap));
         if (sc[k] > best || (sc[k] == best && v < bix)) {
             best = sc[k];
             bix = v;

@@ -3,6 +3,7 @@
 #include "../cuda/launch.h"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cfloat>
 
 namespace {
 
@@ -14,6 +15,12 @@ constexpr int SNE = DSF_SNE, SMK = DSF_SMK;                       // DSpark's
 
 __device__ __forceinline__ float sigm(float x) {
     return 1.f / (1.f + expf(-x));
+}
+
+// a score to select by: NaN and -inf rank as the lowest finite float, so a row of NaN (an overflow upstream) still picks
+// real, distinct indices; it once left the routing with its sentinel id, which wrote past its array
+__device__ __forceinline__ float rankable(float x) {
+    return fmaxf(x, -FLT_MAX);
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -608,7 +615,7 @@ __global__ void k_topk(const float* lg, const float* b, const float* bv, float s
         const int e = j * 32 + lane;
         const float x = lg[(size_t)t * NE_ + e];
         s[j] = sqrtf(x > 20.f ? x : log1pf(expf(x)));
-        v[j] = s[j] + bias[e];
+        v[j] = rankable(s[j] + bias[e]);
     }
 
     float top[MK_];
@@ -818,7 +825,7 @@ __global__ void k_spark_pick(const float* logits, const float* bias, const float
     float bv = -INFINITY;
     int bi = 1 << 30;
     for (int v = threadIdx.x; v < nv; v += blockDim.x) {
-        const float x = lr[v] + br[v];
+        const float x = rankable(lr[v] + br[v]);
         if (x > bv) {
             bv = x;
             bi = v;

@@ -36,6 +36,10 @@ settings, packages or the engine protocol.
 - Saving the settings while Inkling or DeepSeek ran wrote the shared defaults of the settings those models have their
   own defaults for (Inkling's `mtp_min_p`, DeepSeek's DRAM caches and `reserve_mib`) into the file, where they then
   replaced the models' own defaults.
+- A NaN reaching a model's expert routing or its pick of a token (after an overflow upstream, as f16's at DeepSeek's
+  stage boundary) crashed the engine with an illegal memory access: with every score NaN, the pick kept its
+  placeholder id, and the GPU wrote and read far past its arrays. Such a row now picks real experts and tokens; its
+  output is garbage, but the engine keeps running.
 
 ## [0.3.1] - 2026-11-30
 
