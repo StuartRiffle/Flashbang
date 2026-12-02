@@ -6,6 +6,19 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Changed
+
+- KV snapshot files are named by 128-bit keys (two independent hashes of their tokens) instead of 64-bit ones, and
+  each file's header holds the whole key. Snapshots saved by earlier versions are ignored and age out.
+
+### Fixed
+
+- DeepSeek and Inkling with `kv_format: e4m3` wrote their KV cache four times past it: their kernels have no FP8 KV
+  and stored f32 elements into pages sized for one byte each. Conversations could read each other's KV, and a
+  snapshot restored after a restart (or whenever its pages had to be copied back) gave the model the wrong context.
+  e4m3 is f16 for those two models now (the Qwen models keep it); a model that only fit with e4m3 needs a smaller
+  context or another GPU.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added

@@ -941,7 +941,7 @@ int main(int argc, char** argv) {
     };
 
     mem_settings();
-    int kvt = cfg.choice("kv_format");   // the choices are in KV_* order
+    int kvt = KV_F16;   // (kv_format, below, once the model is known)
     int sfmt = cfg.choice("state_format");
 
     int ndev = 0;
@@ -1006,6 +1006,17 @@ int main(int argc, char** argv) {
         fprintf(stderr, "%s: not a supported model (model/models.h)\n", manifest.c_str());
         return 1;
     }
+
+    // the KV format (the choices are in KV_* order): DeepSeek's and Inkling's kernels have no FP8 KV, so e4m3 is f16 there
+    // (they had written f32 elements into pages sized for e4m3, four times past them)
+    auto kv_format = [&] {
+        const int k = cfg.choice("kv_format");
+        return (info->arch == Arch::DSF || info->arch == Arch::INK) && k == KV_E4M3 ? (int)KV_F16 : k;
+    };
+    auto kv_name = [](int k) { return string(k == KV_F32 ? "f32" : k == KV_F16 ? "f16" : k == KV_BF16 ? "bf16" : "e4m3"); };
+    kvt = kv_format();
+    if (kvt != cfg.choice("kv_format"))
+        printf("KV format: f16 (this model has no e4m3 KV kernels)\n");
 
     if (info->arch == Arch::DSF) {
         if (ndev > 8) {   // its stages may only start at layers 8, 14, 20, 24, 28, 32 and 36 (DsfArch::cut_ok)
@@ -1903,7 +1914,7 @@ int main(int argc, char** argv) {
             bounds += (d ? "," : "") + to_string(bnd[d]);
         const string extra = ",\"slots\":" + to_string(slots) + ",\"kv_pages\":" + to_string(pages_for(slots)) +
                              ",\"kv_page_tokens\":" + to_string(KP) + ",\"ctx\":" + to_string(qfn::CTX) +
-                             ",\"kv_token_bytes\":" + to_string(kvtb) + ",\"kv_format\":\"" + cfg.s("kv_format") +
+                             ",\"kv_token_bytes\":" + to_string(kvtb) + ",\"kv_format\":\"" + kv_name(kvt) +
                              "\",\"state_bytes\":" + to_string(st) + ",\"gpus\":" + to_string(ndev) + ",\"bounds\":[" + bounds + "]" +
                              ",\"vision\":" + to_string(vis_bytes ? venc.max_tok : 0) +
                              ",\"mtp_streams\":" + to_string(has_mtp ? mtp_streams() : 0) + ",\"model\":\"" +
@@ -2185,7 +2196,7 @@ int main(int argc, char** argv) {
     };
 
     auto kv_fp = [&] {   // what a snapshot must match: the model, the state and KV formats, the MTP layer, the layout
-        const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : A::dsf ? "dsf+tails4" : "ink+rings16") + "|" + cfg.s("kv_format") + "|" + cfg.s("state_format") +
+        const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : A::dsf ? "dsf+tails4" : "ink+rings16") + "|" + kv_name(kvt) + "|" + cfg.s("state_format") +
                          "|" + (has_mtp ? "mtp-prefill" : "") + "|yarn:" + to_string(yarn_factor) + ":" + to_string(yarn_original) +
                          "|pages";
         uint64_t h = 1469598103934665603ull;
@@ -2610,15 +2621,15 @@ int main(int argc, char** argv) {
     // (a sequence's last pages before its first ones, which more prompts share)
     vector<int> free_pages;                                     // free pages holding nothing reusable
     std::list<int> cold;                                        // free pages with a key, the longest free first
-    unordered_map<uint64_t, std::list<int>::iterator> cached;   // page key -> its page in cold
-    vector<uint64_t> pkey;                                      // per page in cold: its key
+    unordered_map<kvs::Key, std::list<int>::iterator, kvs::KeyHash> cached;   // page key -> its page in cold
+    vector<kvs::Key> pkey;                                                     // per page in cold: its key
     auto reset_pages = [&] {
         free_pages.clear();
         for (int i = pages_for(slots) - 1; i >= 0; i--)
             free_pages.push_back(i);
         cold.clear();
         cached.clear();
-        pkey.assign(pages_for(slots), 0);
+        pkey.assign(pages_for(slots), kvs::Key{});
     };
 
     reset_pages();
@@ -2642,7 +2653,7 @@ int main(int argc, char** argv) {
             q->pages.push_back(take_page());
     };
 
-    auto claim = [&](uint64_t k) {   // the free page holding key k, taken (-1: none)
+    auto claim = [&](kvs::Key k) {   // the free page holding key k, taken (-1: none)
         auto it = cached.find(k);
         if (it == cached.end())
             return -1;
@@ -2654,9 +2665,9 @@ int main(int argc, char** argv) {
     };
 
     // the pages of the first tok.size() of tok (keyed) still holding their tokens, taken; a page for each other
-    auto claim_pages = [&](qfn::Seq* q, const vector<int>& tok, bool mtp, vector<uint64_t>& pk, vector<char>& have) {
+    auto claim_pages = [&](qfn::Seq* q, const vector<int>& tok, bool mtp, vector<kvs::Key>& pk, vector<char>& have) {
         pk = kv.page_keys(tok, (int)tok.size(), mtp);
-        for (uint64_t k : pk) {
+        for (const kvs::Key& k : pk) {
             q->pages.push_back(claim(k));
             have.push_back(q->pages.back() >= 0);
         }
@@ -2668,7 +2679,7 @@ int main(int argc, char** argv) {
 
     // pages given back; with tok (the tokens they held, keyed), each page holding some of them keeps its key
     auto give_pages = [&](const vector<int>& pages, const vector<int>& tok = {}, bool mtp = true) {
-        const vector<uint64_t> pk = kv.pin && !tok.empty() ? kv.page_keys(tok, (int)tok.size(), mtp) : vector<uint64_t>();
+        const vector<kvs::Key> pk = kv.pin && !tok.empty() ? kv.page_keys(tok, (int)tok.size(), mtp) : vector<kvs::Key>();
         vector<int> kept;
         for (size_t k = pages.size(); k-- > 0;) {
             auto it = k < pk.size() ? cached.find(pk[k]) : cached.end();
@@ -3069,7 +3080,7 @@ int main(int argc, char** argv) {
         for (auto& gm : graph_memory)
             gm.reset();
         mem_settings();
-        kvt = cfg.choice("kv_format");
+        kvt = kv_format();
         sfmt = cfg.choice("state_format");
         graph_max = cfg.i("graphs");
         slots = cfg.i("slots") > 0 ? cfg.i("slots") : auto_slots();
@@ -3214,7 +3225,7 @@ int main(int argc, char** argv) {
         for (int d = 0; d < ndev; d++)
             resident += (d ? ", GPU" : "GPU") + to_string(d) + " " + to_string(xc.bytes_on(d) >> 20) + " MiB";
         printf("reconfigured in %.2f s: %d slots, KV %s, %d experts resident (%s), %zu sequences prefilled again\n", (now_ns() - t0) / 1e9,
-               slots, cfg.s("kv_format").c_str(), xc.resident(), resident.c_str(), act.size());
+               slots, kv_name(kvt).c_str(), xc.resident(), resident.c_str(), act.size());
         publish(true);
         for (auto& q : act)   // the UI's page table starts over with the hello
             pages_note(q.get());
@@ -3537,7 +3548,7 @@ int main(int argc, char** argv) {
             qfn::Seq* q = waitq.front().get();
             q->slot = take_slot();
             q->wave = least(seqs());
-            vector<uint64_t> pk;
+            vector<kvs::Key> pk;
             vector<char> have;
             if (q->blob) {   // a parked stream: its state back from host memory
                 claim_pages(q, q->keyed(q->toks), q->mtp_ok, pk, have);
@@ -3554,7 +3565,7 @@ int main(int argc, char** argv) {
                 encode(q);
             } else {   // a request: resumed from a snapshot of a prefix of its prompt if there is one
                 const size_t np = q->pending.size();
-                uint64_t k = 0;
+                kvs::Key k;
                 bool mtp = true;
                 const int n = kv.on ? kv.match(q->keyed(q->pending), k, mtp, [&](int m) { return !q->splits(m); }) : 0;
                 int kept = 0;

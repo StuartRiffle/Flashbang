@@ -320,7 +320,7 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
       }, "Room for the running streams' tokens, at least one full context. Auto: 1536 tokens a stream."],
       ["yarn_factor", "Long context (YaRN)", (it) => seg(it, [["1", "Off"], ["2", "2× · 512K"], ["4", "4× · 1M"]]),
         "Stretches the native 262K positions to 512K or about 1M tokens. It changes short prompts a little too: leave it off unless needed."],
-      ["kv_format", "KV cache format", formats, "FP8 (E4M3, without scales) halves the KV cache of FP16."],
+      ["kv_format", "KV cache format", formats, "FP8 (E4M3, without scales) halves the KV cache of FP16. The Qwen models only: DeepSeek and Inkling use FP16 instead."],
       ["state_format", "Recurrent state format", formats, "The GDN state of every stream, a fixed size whatever its length; FP32 doubles it."],
     ]],
     ["Scheduling", "clock", [
