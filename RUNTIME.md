@@ -609,8 +609,8 @@ tokens.
 - **Sampling is in the engine** (logits never leave it): bias, penalties, minimum-token stop masking, temperature,
   top-k, min-p, top-p (`Seq::adjust`, `Model::sample`; QFN's candidate rows `Model::sample_cand`, 3.4).
 - **API** (`fe/src/http.rs`, `api.rs`, `text.rs`): `/v1/chat/completions` (streaming, reasoning as
-  `reasoning_content`, images, Qwen XML/JSON, DeepSeek DSML and Inkling JSON tool calls with their arguments streamed
-  as they come, stable indices; Inkling's turn is message blocks, its thinking blocks the reasoning and its text
+  `reasoning_content`, images, Qwen XML/JSON, DeepSeek DSML (also the plain inner tags it sometimes writes) and
+  Inkling JSON tool calls with their arguments streamed as they come, stable indices; Inkling's turn is message blocks, its thinking blocks the reasoning and its text
   blocks the content; `reasoning_effort` none is its least effort, which still thinks: its model card says so, and
   kept from a thinking block, or given an empty one, it writes its reasoning as the answer or opens another),
   `/v1/responses` (`fe/src/responses.rs`: the request becomes

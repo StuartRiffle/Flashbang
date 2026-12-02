@@ -217,6 +217,65 @@ const DSML_INVOKE: &str = "<｜DSML｜ invoke name=\"";
 const DSML_INVOKE_END: &str = "</｜DSML｜ invoke>";
 const DSML_PARAM: &str = "<｜DSML｜ parameter name=\"";
 const DSML_PARAM_END: &str = "</｜DSML｜ parameter>";
+// the plain tags DeepSeek sometimes writes inside a calls block instead (a third of the Q2 quant's calls), often with
+// no string="..." (the parameter's schema then decides); a plain parameter ends at either end tag
+const PLAIN_INVOKE: &str = "<invoke name=\"";
+const PLAIN_INVOKE_END: &str = "</invoke>";
+const PLAIN_PARAM: &str = "<parameter name=\"";
+const PLAIN_PARAM_END: &str = "</parameter>";
+
+// a DSML parameter at the start of text: its name, its string="..." (None without one), its value and the text after
+// its end tag; not ended yet, the value so far (short of a possible end tag) and None
+fn dsml_param(text: &str) -> Option<(&str, Option<bool>, &str, Option<&str>)> {
+    let text = text.trim_start();
+    let (plain, p) = match text.strip_prefix(DSML_PARAM) {
+        Some(p) => (false, p),
+        None => (true, text.strip_prefix(PLAIN_PARAM)?),
+    };
+    let (key, p) = p.split_once('"')?;
+    let (attributes, value) = p.split_once('>')?;
+    let string = match attributes {
+        "" => None,
+        a => Some(a.strip_prefix(" string=\"")?.strip_suffix('"')? == "true"),
+    };
+    let ends: &[&str] = if plain { &[DSML_PARAM_END, PLAIN_PARAM_END] } else { &[DSML_PARAM_END] };
+    match ends.iter().filter_map(|e| value.find(e).map(|i| (i, i + e.len()))).min() {
+        Some((end, next)) => Some((key, string, &value[..end], Some(&value[next..]))),
+        None => {
+            let partial = ends.iter().map(|e| suffix_overlap(value, e)).max().unwrap_or(0);
+            Some((key, string, &value[..value.len() - partial], None))
+        }
+    }
+}
+
+// where an invoke's end tag starts and ends, from after `name="`: past its parameters, so a value may hold the tags;
+// None while it may still come, an error once the text can no longer be parameters
+fn dsml_end(body: &str) -> Result<Option<(usize, usize)>> {
+    let Some((_, mut rest)) = body.split_once("\">") else {
+        return Ok(None);
+    };
+    loop {
+        let text = rest.trim_start();
+        if let Some(end) = [DSML_INVOKE_END, PLAIN_INVOKE_END].iter().find(|e| text.starts_with(**e)) {
+            let at = body.len() - text.len();
+            return Ok(Some((at, at + end.len())));
+        }
+        match dsml_param(text) {
+            Some((_, _, _, Some(next))) => rest = next,
+            Some((_, _, _, None)) => return Ok(None),
+            None => {
+                let open = [DSML_PARAM, PLAIN_PARAM]
+                    .iter()
+                    .any(|t| t.starts_with(text) || (text.starts_with(t) && !text.contains('>')));
+                let end = [DSML_INVOKE_END, PLAIN_INVOKE_END].iter().any(|t| t.starts_with(text));
+                if open || end {
+                    return Ok(None);
+                }
+                return Err(ApiError::model("Model emitted an invalid tool call"));
+            }
+        }
+    }
+}
 
 impl ToolText {
     pub fn new(tools: Vec<Value>, kind: Kind) -> Self {
@@ -232,7 +291,7 @@ impl ToolText {
     }
 
     // one DSML invoke, from after `name="` to before its end tag: the call (arguments: string="true" values as strings,
-    // the others as JSON)
+    // the others as their schema says)
     fn parse_dsml(&self, body: &str) -> Result<(String, String)> {
         let invalid = || ApiError::model("Model emitted an invalid tool call");
         let (name, mut rest) = body.split_once("\">").ok_or_else(invalid)?;
@@ -242,11 +301,10 @@ impl ToolText {
             .find(|t| t["function"]["name"] == name)
             .map(|t| &t["function"]["parameters"]["properties"]);
         let mut args = Map::new();
-        while let Some(p) = rest.trim_start().strip_prefix(DSML_PARAM) {
-            let (key, p) = p.split_once("\" string=\"").ok_or_else(invalid)?;
-            let (string, p) = p.split_once("\">").ok_or_else(invalid)?;
-            let (raw, p) = p.split_once(DSML_PARAM_END).ok_or_else(invalid)?;
-            let value = if string == "true" {
+        while !rest.trim().is_empty() {
+            let (key, string, raw, p) = dsml_param(rest).ok_or_else(invalid)?;
+            let p = p.ok_or_else(invalid)?;
+            let value = if string == Some(true) {
                 json!(raw)
             } else {
                 parameter_value(schema.map(|s| &s[key]).unwrap_or(&Value::Null), raw)
@@ -256,9 +314,6 @@ impl ToolText {
                 return Err(ApiError::model(format!("Duplicate tool parameter {key}")));
             }
             rest = p;
-        }
-        if !rest.trim().is_empty() {
-            return Err(invalid());
         }
         Ok((name.to_owned(), Value::Object(args).to_string()))
     }
@@ -274,23 +329,16 @@ impl ToolText {
             .map(|t| &t["function"]["parameters"]["properties"]);
         let mut args = "{".to_owned();
         let mut count = 0;
-        while let Some(p) = rest.trim_start().strip_prefix(DSML_PARAM) {
-            let Some((key, p)) = p.split_once("\" string=\"") else {
-                break;
-            };
-            let Some((string, p)) = p.split_once("\">") else {
-                break;
-            };
-            let (value, next) = match p.split_once(DSML_PARAM_END) {
-                Some((raw, next)) if string == "true" => (json!(raw).to_string(), Some(next)),
-                Some((raw, next)) => (
-                    parameter_value(schema.map(|s| &s[key]).unwrap_or(&Value::Null), raw).ok()?.to_string(),
-                    Some(next),
-                ),
-                None if string == "true" => {
-                    let mut value = json!(&p[..p.len() - suffix_overlap(p, DSML_PARAM_END)]).to_string();
+        while let Some((key, string, raw, next)) = dsml_param(rest) {
+            let schema = schema.map(|s| &s[key]).unwrap_or(&Value::Null);
+            let string = string.unwrap_or_else(|| string_parameter(schema));
+            let value = match next {
+                Some(_) if string => json!(raw).to_string(),
+                Some(_) => parameter_value(schema, raw).ok()?.to_string(),
+                None if string => {
+                    let mut value = json!(raw).to_string();
                     value.pop();
-                    (value, None)
+                    value
                 }
                 None => break,
             };
@@ -337,8 +385,8 @@ impl ToolText {
                 self.in_block = false;
                 continue;
             }
-            if let Some(inner) = body.strip_prefix(DSML_INVOKE) {
-                let Some(end) = inner.find(DSML_INVOKE_END) else {
+            if let Some(inner) = [DSML_INVOKE, PLAIN_INVOKE].iter().find_map(|t| body.strip_prefix(t)) {
+                let Some((end, next)) = dsml_end(inner)? else {
                     if final_piece {
                         return Err(ApiError::model("Model emitted an incomplete tool call"));
                     }
@@ -352,14 +400,14 @@ impl ToolText {
                     break;
                 };
                 let (name, args) = self.parse_dsml(&inner[..end])?;
-                let rest = inner[end + DSML_INVOKE_END.len()..].to_owned();
+                let rest = inner[next..].to_owned();
                 calls.extend(self.emit(&name, &args)?);
                 self.calls.push(self.active.take().unwrap());
                 self.pending = rest;
                 continue;
             }
             // not a tag yet: wait for one, unless the text can no longer become one
-            let undecided = DSML_END.starts_with(body) || DSML_INVOKE.starts_with(body);
+            let undecided = [DSML_END, DSML_INVOKE, PLAIN_INVOKE].iter().any(|t| t.starts_with(body));
             if final_piece || !undecided {
                 return Err(ApiError::model("Model emitted an invalid tool call"));
             }

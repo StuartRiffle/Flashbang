@@ -40,6 +40,9 @@ settings, packages or the engine protocol.
   stage boundary) crashed the engine with an illegal memory access: with every score NaN, the pick kept its
   placeholder id, and the GPU wrote and read far past its arrays. Such a row now picks real experts and tokens; its
   output is garbage, but the engine keeps running.
+- DeepSeek's tool calls failed about one time in three with "Model emitted an invalid tool call": the Q2 quant often
+  writes a call's inner tags without `｜DSML｜`, or a parameter without `string="..."`. Those calls are read now (the
+  parameter's schema gives its type).
 
 ## [0.3.1] - 2026-11-30
 
