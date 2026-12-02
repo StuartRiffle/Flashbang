@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
 ### Added
 
 - `/v1/responses`, OpenAI's Responses API, for clients that speak it (the OpenAI SDKs' `responses.create`, agents
