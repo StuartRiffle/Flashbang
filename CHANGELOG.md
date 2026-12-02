@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-01
+
 ### Changed
 
 - KV snapshot files are named by 128-bit keys (two independent hashes of their tokens) instead of 64-bit ones, and
