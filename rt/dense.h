@@ -579,7 +579,7 @@ struct Model {
 struct Pipe {
     vector<Model*> stages;
     int wave = 0;
-    int residual = 0;   // residual_format at stage boundaries: 0 f32, 1 f16, 2 bf16 (read at plan time)
+    int residual = 0;   // residual_format at stage boundaries: 0 f32, 1 bf16 (read at plan time)
 
     // the stage of layer l
     Model& at(int l) {
@@ -697,8 +697,8 @@ struct Pipe {
         for (int l = 0; l < NL; l++) {
             Model* m = &at(l);
 
-            // stage boundary: the residual through this stage's pinned staging; a 16-bit format is packed into the
-            // sending stage's H scratch and unpacked from the receiving stage's
+            // stage boundary: the residual through this stage's pinned staging; bf16 is packed into the sending stage's
+            // H scratch and unpacked from the receiving stage's
             if (l == m->l0 && l > 0) {
                 Model& src = at(l - 1);
                 const int rf = residual;
@@ -706,7 +706,7 @@ struct Pipe {
                 if (rf) {
                     Model* sp = &src;
                     Job* pack = gpu(src, K_COPY, l,
-                                    [sp, T, rf](cudaStream_t q) { op_to_half(sp->X, (uint16_t*)sp->H, (size_t)T * D, rf == 2, q); });
+                                    [sp, T](cudaStream_t q) { op_to_half(sp->X, (uint16_t*)sp->H, (size_t)T * D, true, q); });
                     pack->what = C_RESIDUAL;
                     edge(prev, pack);
                     prev = pack;
@@ -720,7 +720,7 @@ struct Pipe {
                 prev = up;
                 if (rf) {
                     Job* unpack = gpu(*m, K_COPY, l,
-                                      [m, T, rf](cudaStream_t q) { op_from_half((const uint16_t*)m->H, m->X, (size_t)T * D, rf == 2, q); });
+                                      [m, T](cudaStream_t q) { op_from_half((const uint16_t*)m->H, m->X, (size_t)T * D, true, q); });
                     unpack->what = C_RESIDUAL;
                     edge(up, unpack);
                     prev = unpack;

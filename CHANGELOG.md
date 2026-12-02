@@ -23,6 +23,12 @@ settings, packages or the engine protocol.
   cache's size for the context, the vision encoder's).
 - A request to a path the API does not have gets a JSON 404 naming it, instead of an empty one.
 
+### Removed
+
+- `residual_format: f16`, the residual between GPUs in half precision. DeepSeek's residual goes past f16's range at
+  the first token, which crashed the engine on two GPUs; bf16 moves the same bytes with f32's range. A settings file
+  that still asks for f16 gets the f32 default and a warning.
+
 ### Fixed
 
 - Inkling 2 Mini needed about 0.9 GiB more VRAM than it uses: the expert cache kept room for promotions' spare slots,

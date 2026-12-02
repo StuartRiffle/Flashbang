@@ -17,7 +17,7 @@ in its settings. [TUNING.md](../TUNING.md) lists the tools; this shows them in u
 ```yaml
 workers: 24
 context: 262144          # the model's native context
-residual_format: f16
+residual_format: bf16
 ngram_dram_mib: 1024
 kv_dram_mib: 16384
 qfn:
