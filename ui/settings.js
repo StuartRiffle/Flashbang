@@ -298,7 +298,7 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
         const n = Math.max(1, st.sys?.gpus?.length || ngpu());   // more than the machine has means all of them
         return seg(it, Array.from({ length: n }, (_, i) => [String(i + 1), String(i + 1)]), (v) => post(it.key, v), String(Math.min(+it.value, n)));
       }, "How many GPUs the engine runs on, in order."],
-      ["split", "Layer split", split, "Which layers each GPU runs. Auto balances them from a benchmark at startup.", multi],
+      ["split", "Layer split", split, "Which layers each GPU runs. Auto divides them by each GPU's speed in a short benchmark at startup, counting the output head as part of the last GPU's work. DeepSeek splits only where its layers allow.", multi],
       ["head_gpu", "Last stage", (it) => gpuPick(it, "Auto"), "The GPU that runs the last layers, the output head and the MTP layer. Auto: the last GPU.", multi],
       ["residual_format", "Handoff between GPUs", formats, "The activations passed from one GPU to the next. 16-bit halves the PCIe traffic and is slightly less exact.", multi],
       ["expert_mib", "Expert cache cap", gpuMib, "The most VRAM each GPU gives the expert cache. Without a cap it takes what the budget leaves.", qfn],

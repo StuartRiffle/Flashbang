@@ -68,7 +68,7 @@ struct Config {
             "the last GPU)");
         add("split", "0", "restart", "Hardware", "list", "",
             "the first layer of each GPU after GPU0, e.g. 24 for two GPUs, 12,24,36 for four (0: in proportion to a startup GEMV "
-            "benchmark)");
+            "benchmark, the last GPU's share less the output head; DSF at the layers where a stage may start)");
         add("vram_limit_mib", "", "drain", "Hardware", "list", "",
             "VRAM arena budget per GPU, MiB (0 or empty: available VRAM); experts shrink to fit, graphs and driver allocations use extra "
             "headroom");

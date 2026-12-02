@@ -114,7 +114,8 @@ def layers():
                 acc[(l, k)].append(e.dur)
             pre = d.get("experts") or d.get("route")
             if pre and "combine" in d: acc[(l, "wait")].append(d["combine"].t - (pre.t + pre.dur))
-    ks = ["gdn", "qsa", "route", "experts", "wait", "combine"]
+    mixers = [k for k in ("qsa", "attention", "layer") if any(kk == k for _, kk in acc)]   # the model names its mixer
+    ks = ["gdn", *mixers, "route", "experts", "wait", "combine"]
     print(f"{'layer':>5} " + " ".join(f"{k:>9}" for k in ks) + "   (mean us; wait = idle GPU before the combine: the CPU leg)")
     for l in sorted({l for l, _ in acc}):
         print(f"{l:>5} " + " ".join(f"{statistics.mean(acc[(l, k)]):>9.1f}" if acc.get((l, k)) else " " * 9 for k in ks))

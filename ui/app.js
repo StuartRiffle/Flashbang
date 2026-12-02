@@ -1,5 +1,5 @@
 // Flashbang UI: batched telemetry over /ws; timeline up to 30 Hz, KV/streams 10 Hz, load 2 Hz, status 4 Hz, Memory 1 Hz.
-import { st, setHello, clearStyle, FAMILIES, fmtBytes, fmtNum } from "./state.js";
+import { st, setHello, clearStyle, FAMILIES, fmtBytes, fmtNum, nowT } from "./state.js";
 import { timeline, firstFrom } from "./timeline.js";
 import { strip, accumulate, pruneLoad, resetLoad } from "./strip.js";
 import { kvmap } from "./kvmap.js";
@@ -33,12 +33,13 @@ const models = modelsView($("models-view"));
 const speed = speedTest();
 const memcfg = memoryConfig($("memory-config"));
 const sets = settings($("set-groups"), $("set-banner"), $("set-path"), $("set-restart"), $("set-msg"));
-$("legend").append(...FAMILIES.map((f) => {
+const legend = () => $("legend").replaceChildren(...FAMILIES.map((f) => {   // again after a hello: the model names a family
   const s = el("span"), i = el("i");
   i.style.background = `var(${f.color})`;
   s.append(i, f.name);
   return s;
 }));
+legend();
 
 // ---- frames ----
 const dec = new TextDecoder(), hist = [];   // the last 2 s of stats frames (one per 250 ms)
@@ -49,6 +50,7 @@ function onFrame(buf, offset) {
   const json = () => JSON.parse(dec.decode(new Uint8Array(buf, offset + 8, n)));
   if (type === F_HELLO) {
     setHello(json());
+    legend();
     mem.reset();
     model.reset();
     memcfg.reset();
@@ -485,7 +487,9 @@ connect();
 let lastStrip = 0, lastKv = 0;
 (function frame() {
   const visible = !document.hidden && (page() === "dashboard" || !location.hash);
-  const active = visible && (st.seqs.size > 0 || st.rows.some((r) => r.open || r.ev.at(-1)?.t1 > st.latestT - 1000) || st.sys?.engine?.status === "loading");
+  // 30 frames a second while anything is on the timeline (until the last span scrolls off its window), else 2
+  const shown = nowT() - st.win;
+  const active = visible && (st.seqs.size > 0 || st.rows.some((r) => r.open || r.ev.at(-1)?.t1 > shown) || st.sys?.engine?.status === "loading");
   if (visible) requestAnimationFrame((now) => {
     tl.draw();
     if (now - lastStrip >= 500 && side()) { sp.draw(); lastStrip = now; }

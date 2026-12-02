@@ -10,7 +10,7 @@ const KEEP = 300000 / BIN + 8;   // bins kept: the longest span
 const STACK = ["glue", "gdn", "experts", "qsa", "edge", "head", "mtp"];   // bottom to top
 const fams = STACK.map((id) => FAMILIES.find((f) => f.id === id));
 export const LENSES = [{ id: "prefill", name: "prefill" }, { id: "decode", name: "decode" },
-  ...FAMILIES.filter((f) => STACK.includes(f.id)).map((f) => ({ id: f.id, name: f.name }))];   // the timeline's order
+  ...FAMILIES.filter((f) => STACK.includes(f.id)).map((f) => ({ id: f.id, get name() { return f.name; } }))];   // the timeline's order
 const bins = new Map();   // bin -> Float64Array(STACK.length * 4): [family * 4 + cpu * 2 + prefill] busy ms (CPU scaled to the pool)
 let newest = -Infinity;
 export function resetLoad() { bins.clear(); newest = -Infinity; }

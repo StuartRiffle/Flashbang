@@ -7,7 +7,10 @@ use std::{
     mem::size_of,
     os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -18,7 +21,7 @@ use windows::{
         System::{Com::*, JobObjects::*, LibraryLoader::GetModuleHandleW, Threading::*},
         UI::{Accessibility::*, Controls::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{PCWSTR, PWSTR, w},
+    core::{GUID, PCWSTR, PWSTR, w},
 };
 
 fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -608,20 +611,50 @@ unsafe fn create_window(
             Some(WPARAM(ICON_SMALL as usize)),
             Some(LPARAM(icon.0 as isize)),
         );
-        notify(window, &state, NIM_ADD);
+        // an icon a killed instance left behind (no exit handler runs then) goes first, by its GUID; without GUIDs
+        // (the add failed) the icon is the window's, as before
+        let ghost = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            uFlags: NIF_GUID,
+            guidItem: tray_guid(),
+            ..Default::default()
+        };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &ghost);
+        if !notify(window, &state, NIM_ADD) {
+            TRAY_GUID.store(false, Ordering::Relaxed);
+            notify(window, &state, NIM_ADD);
+        }
         Ok((window, state))
     }
 }
 
-unsafe fn notify(window: HWND, state: &TrayWindow, operation: NOTIFY_ICON_MESSAGE) {
+// the icon's GUID, from this executable's path (Windows ties an icon's GUID to its binary's path): a later start of the
+// same binary deletes the icon a killed one left
+static TRAY_GUID: AtomicBool = AtomicBool::new(true);
+fn tray_guid() -> GUID {
+    static GUID_OF_PATH: OnceLock<GUID> = OnceLock::new();
+    *GUID_OF_PATH.get_or_init(|| {
+        let path = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let (mut a, mut b) = (0xcbf29ce484222325u64, 0x84222325cbf29ce4u64);
+        for byte in path.bytes() {
+            a = (a ^ byte as u64).wrapping_mul(0x100000001b3);
+            b = (b ^ byte as u64).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29);
+        }
+        GUID::from_u128((a as u128) << 64 | b as u128)
+    })
+}
+
+unsafe fn notify(window: HWND, state: &TrayWindow, operation: NOTIFY_ICON_MESSAGE) -> bool {
     unsafe {
+        let guid = TRAY_GUID.load(Ordering::Relaxed);
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: window,
             uID: 1,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | if guid { NIF_GUID } else { NOTIFY_ICON_DATA_FLAGS(0) },
             uCallbackMessage: WM_APP,
             hIcon: state.icon,
+            guidItem: if guid { tray_guid() } else { GUID::zeroed() },
             ..Default::default()
         };
         for (dst, src) in data
@@ -632,7 +665,7 @@ unsafe fn notify(window: HWND, state: &TrayWindow, operation: NOTIFY_ICON_MESSAG
         {
             *dst = src;
         }
-        let _ = Shell_NotifyIconW(operation, &data);
+        Shell_NotifyIconW(operation, &data).as_bool()
     }
 }
 
@@ -1217,6 +1250,8 @@ unsafe extern "system" fn window_proc(
             return LRESULT(1);
         } else if message == WM_CLOSE {
             let _ = ShowWindow(window, SW_HIDE);
+        } else if message == WM_ENDSESSION && wp.0 != 0 {
+            notify(window, state, NIM_DELETE);   // logoff or shutdown: the process ends without WM_DESTROY
         } else if message == WM_DESTROY {
             notify(window, state, NIM_DELETE);
             let _ = DestroyIcon(state.icon);

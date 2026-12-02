@@ -273,7 +273,7 @@ Loose `*.manifest.txt` trees (`tool/export_gguf.py`, `tool/manifest.py`) load to
 | embed | IO | token rows dequantized into pinned residual rows (images: their embeddings), copied to stage 0 |
 | ngram | IO | QFN's n-gram rows through the row cache, copied to the n-gram layer's stage |
 | engram | GPU | the n-gram branch into `R` |
-| gdn / qsa | GPU | a layer's GR read, mixer, GR write |
+| gdn / qsa | GPU | a layer's GR read, mixer, GR write (the attention layers' kind is `qsa` for QFN, `attention` for DeepSeek and the dense models, and `layer` for Inkling, whose job is a layer visit, or a stage's visits in one graph: `aux` one past its last layer) |
 | route | GPU | the FFN's GR read, router top-10, the resident experts' plan, the shared expert |
 | experts | GPU, CPU | grouped GEMVs over resident (or uploaded) experts; CPU experts for misses |
 | combine | GPU, CPU | CPU: the misses' weighted sum into mapped host memory; GPU: FFN sum into `R` (GR write) |

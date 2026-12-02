@@ -113,6 +113,7 @@ export function timeline(cv, tip, onLayout) {
     if (k === "step") return `step ${e.step}`;
     if (k === "kv store" || k === "kv load") return kvWhat(e, k) + (e.step ? ` ${e.step}` : "");
     const name = k === "copy" && e.what ? st.copies[e.what] || k : k;   // a copy by what it moves
+    if (k === "layer" && e.aux > e.layer + 1) return `layers ${e.layer}-${e.aux - 1}`;   // Inkling's stage in one job
     return e.layer >= 0 ? `${name} ${e.layer}` : name;
   };
 
@@ -327,7 +328,7 @@ export function timeline(cv, tip, onLayout) {
       return;
     }
     const lines = [`${label(hit)} · ${r.name}`, `wave ${waveName(hit.wave)} · step ${hit.step}`];
-    if (r.group.startsWith("GPU") && hit.aux) lines.push(`${fmtBytes(hit.aux)} · ${(hit.aux / (dur * 1e6)).toFixed(1)} GB/s`);
+    if (r.group.startsWith("GPU") && hit.aux && k !== "layer") lines.push(`${fmtBytes(hit.aux)} · ${(hit.aux / (dur * 1e6)).toFixed(1)} GB/s`);
     if (r.group === "CPU") lines.push(`work item ${hit.aux}`);
     const si = (frozen ? frozen.steps : st.steps).get(hit.step);
     if (si) lines.push(`step of ${si.T} tokens: ${si.T - si.pre} decode, ${si.pre} prompt · ${si.seg.length} sequences`);

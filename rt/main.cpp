@@ -1036,6 +1036,8 @@ int main(int argc, char** argv) {
     auto run = [&](auto arch) -> int {
     using A = decltype(arch);
     const bool dense = info->arch == Arch::DENSE;
+    // what K_QSA's jobs are, as the UI names them: QFN's QSA mixers, the other models' attention, Inkling's layer visits
+    kKindNames[K_QSA] = A::qfn && !dense ? "qsa" : A::ink ? "layer" : "attention";
     if (dense)
         dn::shape(info->shape);
     printf("model: %s, %d layers of %d\n", info->name, info->shape.layers, info->shape.width);
