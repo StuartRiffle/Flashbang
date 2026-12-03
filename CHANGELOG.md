@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
+
 ### Added
 
 - A Chat page in the dashboard, for quick questions and to see that a model works: streamed replies with their
