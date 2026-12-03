@@ -6,6 +6,25 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- Chained MTP drafts for the dense models (Qwen3.8 27B, Qwen3.5 9B): with `mtp_depth` 2-4 the MTP layer drafts up to
+  that many tokens a step, as Qwen Flash Next's chain does. One stream of the 27B decodes about a fifth faster at
+  depth 3.
+- `mtp_chain_streams` (0: auto, Qwen Flash Next 4, a dense model 16): chained drafts are verified only while at most
+  this many streams run, and only the first this many slots keep a state buffer per draft. Past it a step verifies
+  each stream's first draft alone and skips the chain's further passes, so a deep chain no longer costs slots or
+  throughput under load.
+
+### Changed
+
+- The dense models draft at every load by default (`mtp_streams` 0 means 64 for them). The cutoff was 6 or 64 by a
+  startup benchmark, which on some GPUs gave a different answer from one start to the next; the benchmark now runs
+  only for the automatic layer split.
+- The dense models' projections of 5 - 32 rows run on the tensor cores in 32-row tiles (`CU_MMA32`) instead of GEMV
+  passes or 128-row tiles, so verifying drafts under load costs much less. With both changes the 27B decodes 16 and
+  32 concurrent streams about 1.6 and 2 times as fast, and the 9B 8 to 32 streams a quarter to a third faster.
+
 ## [0.4.1] - 2026-12-01
 
 ### Changed

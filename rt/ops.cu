@@ -586,10 +586,10 @@ static unsigned segs(int T) {
     return T < MS ? T : MS;
 }   // grid.y over segments (a segment has >= 1 row)
 
-// element offset of segment s's recurrent state in buffer (current + ahead) % nb of its slot, stride per buffer
+// element offset of segment s's recurrent state in buffer (current + ahead) % (its buffers) of its slot, stride per buffer
 __device__ __forceinline__ size_t sbase(const Meta* m, int s, size_t stride, int ahead) {
-    const int slot = m->sslot[s], nb = m->nb;
-    return (slot < m->n2 ? (size_t)slot * nb + (m->sbuf[s] + ahead) % nb : (size_t)m->n2 * (nb - 1) + slot) * stride;
+    const int slot = m->sslot[s];
+    return (sbuf_first(slot, m->n2, m->nc, m->nb) + (m->sbuf[s] + ahead) % sbuf_count(slot, m->n2, m->nc, m->nb)) * stride;
 }
 
 // the buffer ahead of the current one that takes the state after token t of segment s (0: not a checkpoint)

@@ -125,7 +125,7 @@ flashbang-desktop --no-tray --model dsf-q3 -- --gpus 4
 
 ## Benchmark client
 
-`tool/bench_api.py` in this repository.
+`tool/bench_api.py` as of commit `05fe74e` (the current version sends coding requests through chat completions).
 
 ```
 python tool/bench_api.py --url http://127.0.0.1:<port> --n 8 --max-tokens 64 --label warmup      # once after each server start

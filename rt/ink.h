@@ -1123,7 +1123,7 @@ struct Pipe {
         auto img = make_shared<vector<const float*>>();
         M.nseg = (int)sg.size();
         M.nlog = 0;
-        M.n2 = 0;
+        M.n2 = M.nc = 0;
         for (int i = 0; i < M.nseg; i++) {
             Seg& g = sg[i];
             const int n = (int)g.tok.size(), p0 = (int)(g.sq->toks.size() + g.sq->ahead.size());

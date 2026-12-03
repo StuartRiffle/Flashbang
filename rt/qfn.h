@@ -36,6 +36,7 @@ constexpr int LMAX = MS;   // logit rows per step
 inline int& CTX = context_tokens;
 inline int mtp_depth = 1;        // MTP drafts a step at most: the MTP layer chained on its own output (mtp_depth)
 inline float mtp_min_p = 0.5f;   // a chained draft's draft-head probability needed to run it (mtp_min_p)
+inline int mtp_chain = 4;        // chained drafts only in the first this many slots, while at most this many streams run
 inline bool mtp_q8 = false;      // the MTP layer's bf16 matrices as Q8_0 copies (mtp_q8)
 inline bool mtp_head_q4 = false;   // the draft head as a Q4_0 copy (mtp_head_q4)
 inline bool sample_cands = true;   // sampling from the GPU's candidates when that is exact (sample_candidates)
@@ -353,6 +354,7 @@ struct Seg {
     vector<int> mmore;     // the MTP chain's further drafts for the next step
     vector<float> mstand;  // DSpark: its drafts' chances (as Seq::stand)
     int mchain = 0;        // its chain levels whose positions its pages hold
+    bool chain_ok = false;   // its MTP chain's drafts may be verified (a chain slot while few streams run): the chain runs
 };
 
 // One wave's view of one pipeline stage: layers l0 .. l1 - 1 on one GPU (the first stage also embeds, the last runs
@@ -487,8 +489,9 @@ struct Model {
     float* Ic = nullptr;                 // the indexer's region of each page (rt/ops.h IPAGE floats a layer)
     int sfmt = 0;                        // GDN state format: 0 f32, 1 f16, 2 bf16
     int kvt = KV_F16;                    // KV cache format (ops.h KV_*)
-    int n2 = 0;                          // slots with nbuf recurrent-state buffers (those that may draft)
-    int nbuf = mtp_depth + 1;            // a drafting slot's buffers: one more than the drafts a step
+    int n2 = 0;                          // slots with more than one recurrent-state buffer (those that may draft)
+    int nbuf = mtp_depth + 1;            // a chain slot's buffers: one more than the drafts a step (other drafting slots: 2)
+    int nc() const { return std::min(n2, mtp_chain); }   // the chain slots: the first drafting ones
     size_t sS = 0, sC = 0, sP = 0;       // per recurrent-state buffer: GDN state, conv tail, n-gram history
     size_t sKV = 0;                      // per page: one layer's K (or V) elements
 
@@ -528,6 +531,8 @@ struct Model {
     int* hdids = nullptr;
     float* hme = nullptr;
     int mtp_rows = 0, mtp_drafts = 0;   // MTP rows and draft rows of the current step (set by its CPU job)
+    int mtp_levels = 1;                 // and its chain's levels (1: no chain, no segment's would be verified)
+    int mtp_key() const { return 65536 + (mtp_levels > 1) * 1024 + mtp_drafts; }   // its graph
     vector<int> dvoc;                   // the draft head's token subset (empty: the whole vocabulary)
     Wt dhead;                           // its rows of the lm head
     int* dvmap = nullptr;               // draft head row -> token
@@ -749,11 +754,11 @@ struct Model {
         sP = l0 <= ple_layer && ple_layer < l1 ? (size_t)9 * DR : 0;
     }
 
-    // the sequence state of nslot slots, n2 of them with nbuf recurrent-state buffers, and npage KV pages; dv(floats,
-    // label) allocates
+    // the sequence state of nslot slots, n2 of them with 2 recurrent-state buffers or (chain slots) nbuf, and npage KV
+    // pages; dv(floats, label) allocates
     template <class F> void state_buffers(F dv) {
         sizes();
-        const size_t nb = nslot + (size_t)n2 * (nbuf - 1);   // recurrent-state buffers
+        const size_t nb = sbuf_first(nslot, n2, nc(), nbuf);   // recurrent-state buffers
         const size_t na = att_before(l1) - att_before(l0);   // attention layers
         S = dv(sS * nb * sbytes() / 4, "GDN recurrent state");
         ctail = dv(sC * nb, "Convolution tails");
@@ -997,8 +1002,8 @@ struct Model {
     // zero a slot's recurrent state, every buffer of a drafting slot (the KV cache needs no reset: attention reads
     // only positions written before)
     void reset(int slot, cudaStream_t st) {
-        const size_t b = slot < n2 ? (size_t)slot * nbuf : (size_t)n2 * (nbuf - 1) + slot;   // its first buffer
-        const size_t n = slot < n2 ? nbuf : 1;
+        const size_t b = sbuf_first(slot, n2, nc(), nbuf);   // its first buffer
+        const size_t n = sbuf_count(slot, n2, nc(), nbuf);
         CK(cudaMemsetAsync((uint8_t*)S + b * sS * sbytes(), 0, n * sS * sbytes(), st));
         CK(cudaMemsetAsync(ctail + b * sC, 0, n * sC * 4, st));
         if (sP)
@@ -1057,12 +1062,14 @@ struct Model {
             }
             if (has_mtp) {
                 mtp_rows = T;
-                for (mtp_drafts = std::min({ T, n2, LMAX }); mtp_drafts >= 0; mtp_drafts--)
-                    run(65536 + mtp_drafts, T, st, [&](cudaStream_t q) { mtp_layer(q); });
+                for (mtp_levels = depth; mtp_levels >= 1; mtp_levels = mtp_levels > 1 ? 1 : 0)   // with the chain, without
+                    for (mtp_drafts = std::min({ T, n2, LMAX }); mtp_drafts >= 0; mtp_drafts--)
+                        run(mtp_key(), T, st, [&](cudaStream_t q) { mtp_layer(q); });
             }
         }
 
         hm->maxpos = mtp_rows = mtp_drafts = 0;
+        mtp_levels = 1;
         graphs.preparing = false;
     }
 
@@ -1201,18 +1208,18 @@ struct Model {
     // The MTP layer over the step's mtp_rows rows (mm: their slots and positions, mrow: their rows of R, e: the
     // embeddings of the tokens after them), then the draft head on its mtp_drafts rows (mm->lrow). As math: R'_c = W_fh RMSNorm(R; 10240)_c + W_fe RMSNorm(E[next]); one attention and one MoE
     // sublayer through their GR read / write; GR read of the mixer; the main model's lm head; the argmax is the draft.
-    // With depth > 1 the chain: each further level runs the layer on the draft rows' own residual R' and their drafts'
-    // embeddings, one position on, into dids + level * LMAX (the draft head's probability in dprob)
+    // With depth > 1 the chain (mtp_levels): each further level runs the layer on the draft rows' own residual R' and their
+    // drafts' embeddings, one position on, into dids + level * LMAX (the draft head's probability in dprob)
     void mtp_layer(cudaStream_t st) {
-        const int T = mtp_rows, nf = mtp_drafts;
+        const int T = mtp_rows, nf = mtp_drafts, nl = mtp_levels;
         op_gather_idx(R, DR, mrow, T, Rm, st);
-        if (!mtp_pass(T, nf, mm, dids, nullptr, depth > 1, st))
+        if (!mtp_pass(T, nf, mm, dids, nullptr, nl > 1, st))
             return;
 
-        for (int lv = 1; lv < depth; lv++) {
+        for (int lv = 1; lv < nl; lv++) {
             op_copy(Rm, Rc, (size_t)nf * DR, st);   // (graphed: a kernel, not a cudaMemcpyAsync)
             op_embed_rows(embT, einv, dids + (lv - 1) * LMAX, nf, D, e, st);
-            mtp_pass(nf, nf, mc + lv - 1, dids + lv * LMAX, dprob + lv * LMAX, lv + 1 < depth, st);
+            mtp_pass(nf, nf, mc + lv - 1, dids + lv * LMAX, dprob + lv * LMAX, lv + 1 < nl, st);
         }
     }
 
@@ -1978,6 +1985,7 @@ struct Pipe {
         M.nseg = (int)sg.size();
         M.nlog = 0;
         M.n2 = stages[0]->n2;
+        M.nc = stages[0]->nc();
         M.nb = stages[0]->nbuf;
         for (int i = 0; i < M.nseg; i++) {
             Seg& g = sg[i];
@@ -2377,13 +2385,13 @@ struct Pipe {
                 }
 
                 if (g.sample) {
-                    // the chain: level lv at position p + lv when the sequence's pages and the step's attention reach
-                    // it, else at position 0 of the trash page (its draft unused)
+                    // the chain (when it may be verified): level lv at position p + lv when the sequence's pages and the
+                    // step's attention reach it, else at position 0 of the trash page (its draft unused)
                     const int p = Mm.pos[n - 1], room = (int)g.sq->pages.size() * KP;
                     g.mchain = 0;
                     for (int lv = 1; lv < h->depth; lv++) {
                         Meta& C = h->hmc[lv - 1];
-                        const bool ok = p + lv < room && p + lv < ctx && g.mchain == lv - 1;
+                        const bool ok = g.chain_ok && p + lv < room && p + lv < ctx && g.mchain == lv - 1;
                         g.mchain += ok;
                         C.pos[nf] = ok ? p + lv : 0;
                         C.slot[nf] = C.sslot[nf] = g.sq->slot;
@@ -2412,11 +2420,12 @@ struct Pipe {
             Mm.T = n;
             Mm.nlog = nf;
             Mm.nseg = i;
-            Mm.n2 = 0;
+            Mm.n2 = Mm.nc = 0;
+            h->mtp_levels = std::any_of(segs->begin(), segs->end(), [](const Seg& g) { return g.sample && g.chain_ok; }) ? h->depth : 1;
             for (int lv = 1; lv < h->depth; lv++) {
                 Meta& C = h->hmc[lv - 1];
                 C.T = C.nlog = C.nseg = nf;
-                C.n2 = 0;
+                C.n2 = C.nc = 0;
             }
 
             h->mtp_rows = n;
@@ -2438,7 +2447,7 @@ struct Pipe {
         edge(mtp_in, mtp_up);
         Job* mtp_run = gpu(*h, K_MTP, -1, [h](cudaStream_t q) {
             if (h->mtp_rows)
-                h->run(65536 + h->mtp_drafts, h->mtp_rows, q, [h](cudaStream_t st) { h->mtp_layer(st); });
+                h->run(h->mtp_key(), h->mtp_rows, q, [h](cudaStream_t st) { h->mtp_layer(st); });
         });
 
         edge(mtp_up, mtp_run);

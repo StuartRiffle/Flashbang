@@ -1,9 +1,11 @@
-# Load test: N concurrent streaming chat requests with different prompts; aggregate and per-stream token rates.
+# Load test: N concurrent streaming chat requests, different coding requests (tool/coding_prompts.py); aggregate and
+# per-stream token rates.
 #   python tool/load.py [--n 8] [--max-tokens 300] [--port 11434] [--temperature 0.8]
 #   python tool/load.py --n 16 --dump prompts.txt [--model <package>]   the same prompts, tokenized, for flashbang --mode bench --prompts
 import argparse, asyncio, json, os, sys, time
 from pathlib import Path
 import aiohttp
+from coding_prompts import coding_prompt
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--n", type=int, default=8)
@@ -15,12 +17,9 @@ MODELS = Path(os.environ.get("FLASHBANG_MODEL_PATH") or Path.home() / ".cache/fl
 ap.add_argument("--model", default=str(MODELS / "Qwen-3.8-Flash-Next-Q3.flashbang.zip"),
                 help="--dump: the model package whose tokenizer and template to use")
 a = ap.parse_args()
-TOPICS = ["a cat who runs a tiny bakery", "a lighthouse keeper's cat", "a cat who learns to sail", "a cat detective in Paris",
-          "a cat living on a space station", "a cat and a very old tortoise", "a cat who collects buttons", "a cat orchestra",
-          "a cat who is afraid of mice", "a cat mayor of a small town", "a cat who writes letters", "a cat at the opera"]
 
 
-msgs = lambda i: [{"role": "user", "content": f"Tell me a long, rambling story about {TOPICS[i % len(TOPICS)]}."}]
+msgs = lambda i: [{"role": "user", "content": coding_prompt(i)}]
 if a.dump:
     from tok import Tok
     t = Tok(a.model)
