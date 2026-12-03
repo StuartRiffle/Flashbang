@@ -11,6 +11,7 @@ import { memoryConfig } from "./memory-config.js";
 import { tensorView } from "./tensors.js";
 import { modelsView } from "./models.js";
 import { speedTest } from "./speed.js";
+import { chatView } from "./chat.js";
 
 const F_HELLO = 1, F_EVENTS = 2, F_STATS = 3, F_MEM = 4, F_STEP = 5, F_SEQ = 6, F_CONFIG = 7, F_HEAP = 16, F_SYS = 20, F_SYNC = 21, F_TEXT = 22;
 const $ = (id) => document.getElementById(id), tipOf = (cv) => cv.parentElement.querySelector(".tip");
@@ -32,6 +33,7 @@ const model = tensorView($("tensor-view"));
 const models = modelsView($("models-view"));
 const speed = speedTest();
 const memcfg = memoryConfig($("memory-config"));
+const chat = chatView($("chat-view"));
 const sets = settings($("set-groups"), $("set-banner"), $("set-path"), $("set-restart"), $("set-msg"));
 const legend = () => $("legend").replaceChildren(...FAMILIES.map((f) => {   // again after a hello: the model names a family
   const s = el("span"), i = el("i");
@@ -267,6 +269,7 @@ function route() {
   layout();
   slow();
   if (p === "settings") sets.render();
+  if (p === "chat") chat.show();
 }
 
 function setSide(which, open) {
@@ -451,6 +454,7 @@ function tables() {
   if (page() === "memory") { mem.render(); memcfg.render(); }
   if (page() === "tensors") model.render();
   if (page() === "model") models.render();
+  if (page() === "chat") chat.render();
 }
 
 function kvSummary() {
