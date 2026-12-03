@@ -21,6 +21,9 @@ settings, packages or the engine protocol.
   newest data, so the right of the window stayed blank until the next batch filled it, and the busy shares beside
   the rows rose and fell with it. The view trails the telemetry by 100 ms instead of 30, longer than the gaps between
   batches.
+- The dashboard warned "no VRAM left for CUDA graphs" for any kernel launch without a graph, with gigabytes free: a
+  shape the sealed graph cache was not given at startup launches directly too (Inkling's chained prompt chunks of up
+  to 16 tokens, one launch per layer visit). It warns only when a GPU's graph cache has run out of VRAM.
 
 ## [0.5.0] - 2026-12-02
 

@@ -419,9 +419,10 @@ function panel() {
   engine.push(["MTP drafts", avg("drafts_s") > 0 ? `${avg("drafts_s").toFixed(0)}/s, ${avg("mtp_accept").toFixed(0)}% kept` : "none"],
     ["layer split", h.bounds ? h.bounds.slice(1).map((b, i) => `${h.bounds[i]}–${b - 1}`).join(" | ") : ""]);
   out.push(rows(engine));
-  // a GPU whose graph cache ran out of VRAM launches kernels one by one: much slower on Windows
+  // a GPU whose graph cache ran out of VRAM launches kernels one by one: much slower on Windows (a shape the sealed
+  // cache was not given at startup, as Inkling's chained prompt chunks of up to `graphs` tokens, launches directly too)
   (s.graphs || []).forEach((g, d) => {
-    if (g.blocked || g.direct) out.push(el("div", "warn", `GPU${d} (engine order): no VRAM left for CUDA graphs, ${g.direct} kernel launches without one; slow. Raise its reserve_mib or lower its vram_limit_mib.`));
+    if (g.blocked) out.push(el("div", "warn", `GPU${d} (engine order): no VRAM left for CUDA graphs, ${g.direct} kernel launches without one; slow. Raise its reserve_mib or lower its vram_limit_mib.`));
   });
   out.push(el("div", "ph", "GPUs"));
   (y ? y.gpus : []).forEach((g, i) => {
