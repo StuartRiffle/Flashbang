@@ -2,6 +2,8 @@
 
 ![Inference timeline](./misc/timeline-busy2.gif)
 
+<img src="./misc/timeline-busy2.gif" alt="Inference timeline" width="100%">
+
 Flashbang runs large language models on your own PC and serves them to other programs through an OpenAI-compatible
 API. It is built for a workstation with one or more NVIDIA GPUs: models that fit go entirely on the GPUs, and
 mixture-of-experts models that don't can keep part of their weights in system RAM and run them on the CPU.
