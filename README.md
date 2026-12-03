@@ -1,6 +1,17 @@
 # Flashbang
 
+Flashbang is an AI model server with built-in profiling tools, made for local use. It is optimized for throughput with lots of concurrent agents.
+
 ![Inference timeline](./misc/timeline-busy2.gif)
+
+![Inference timeline](./misc/timing-charts.png)
+
+![Inference timeline](./misc/memory-view.png)
+
+![Inference timeline](./misc/annotated-step.png)
+
+
+
 
 Flashbang runs large language models on your own PC and serves them to other programs through an OpenAI-compatible
 API. It is built for a workstation with one or more NVIDIA GPUs: models that fit go entirely on the GPUs, and
