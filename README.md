@@ -1,5 +1,7 @@
 # Flashbang
 
+![Inference timeline](./misc/timeline-busy2.gif)
+
 Flashbang runs large language models on your own PC and serves them to other programs through an OpenAI-compatible
 API. It is built for a workstation with one or more NVIDIA GPUs: models that fit go entirely on the GPUs, and
 mixture-of-experts models that don't can keep part of their weights in system RAM and run them on the CPU.
@@ -22,7 +24,7 @@ and downloads them from Hugging Face.
 
 ## Getting started
 
-You need Windows 10 or 11 and an NVIDIA GPU from the RTX 30 series or newer.
+You need Windows 10 or 11 and a CUDA-compatible GPU.
 
 1. Download `Flashbang-Setup-<version>.exe` from the [releases page](https://github.com/StuartRiffle/Flashbang/releases)
    and run it. It installs for your user account only and doesn't need administrator rights.
@@ -39,17 +41,12 @@ page, Storage). The app updates itself when a new release comes out.
 
 These endpoints are available:
 
-- `/v1/chat/completions` for chat, with streaming, images, tool calls, and the model's reasoning returned separately
-  from its answer. `reasoning_effort` controls how long a model thinks; `none` turns thinking off,
-  except for Inkling, whose least effort still thinks briefly.
-- `/v1/responses` for clients of OpenAI's Responses API: the same chat, as output items and their stream events.
-  Nothing is stored, so each request sends the whole conversation (`previous_response_id` is not supported).
+- `/v1/chat/completions` 
+- `/v1/responses`
 - `/v1/completions` for plain completion, including fill-in-the-middle for code (`suffix`). llama.cpp's `/infill`
   works too.
-- `/v1/models` and `/health`.
-
-Set your client's context window to the engine's `context` setting (32K tokens unless you change it) and leave room
-for the reply. Requests only come from this computer; the server doesn't listen on the network.
+- `/v1/models`
+- `/health`
 
 ## What it does
 
