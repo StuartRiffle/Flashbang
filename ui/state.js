@@ -37,7 +37,8 @@ export const st = {
   offset: -Infinity,       // backend clock - performance.now(), ms (from the least delayed frame)
   samples: [],             // recent offset samples
   latestT: 0,              // latest received backend timestamp, ms
-  lag: 30,                 // the view trails received telemetry by this many ms
+  lag: 100,                // the view trails received telemetry by this many ms: more than the gaps between batches,
+                           // so the clock carried on between them stays behind the newest data
   paused: false,
   tPause: 0,               // the paused view's right edge, ms; moves when panned
   win: 50,                 // the timeline's window, ms
