@@ -1,0 +1,992 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PYRRHAX — The Ashen Wyrm</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #060303; }
+  #scene { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  .title {
+    position: fixed; top: 26px; left: 0; right: 0; text-align: center;
+    font-family: Georgia, 'Times New Roman', serif;
+    color: #e8c89a; letter-spacing: 0.55em; text-indent: 0.55em;
+    font-size: clamp(14px, 2.4vw, 26px); font-weight: 600;
+    text-shadow: 0 0 24px rgba(255, 140, 40, 0.45), 0 2px 6px rgba(0,0,0,0.9);
+    pointer-events: none; user-select: none;
+    animation: titleFlicker 4.2s infinite;
+  }
+  .subtitle {
+    position: fixed; top: calc(26px + clamp(20px, 3.2vw, 36px)); left: 0; right: 0;
+    text-align: center; font-family: Georgia, serif;
+    color: rgba(232, 200, 154, 0.55); letter-spacing: 0.34em; text-indent: 0.34em;
+    font-size: clamp(8px, 1.1vw, 12px); pointer-events: none; user-select: none;
+  }
+  .hint {
+    position: fixed; bottom: 20px; left: 0; right: 0; text-align: center;
+    font-family: Georgia, serif; font-size: clamp(10px, 1.3vw, 13px);
+    letter-spacing: 0.22em; text-indent: 0.22em;
+    color: rgba(240, 205, 150, 0.6); pointer-events: none; user-select: none;
+    animation: hintPulse 2.6s ease-in-out infinite;
+  }
+  @keyframes titleFlicker {
+    0%, 100% { opacity: 1; } 92% { opacity: 1; } 93% { opacity: 0.55; }
+    94% { opacity: 1; } 96% { opacity: 0.7; } 97% { opacity: 1; }
+  }
+  @keyframes hintPulse { 0%, 100% { opacity: 0.45; } 50% { opacity: 0.85; } }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div class="title">PYRRHAX</div>
+<div class="subtitle">T H E &nbsp; A S H E N &nbsp; W Y R M</div>
+<div class="hint">CLICK &nbsp;·&nbsp; SPACE — BREATHE FIRE</div>
+<script>
+'use strict';
+
+/* ============================================================
+   PYRRHAX — a fierce, realistic-ish dragon. Pure canvas.
+   ============================================================ */
+
+const canvas = document.getElementById('scene');
+const ctx = canvas.getContext('2d');
+
+let W = 0, H = 0, DPR = 1, S = 1;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width  = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  canvas.style.width  = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  S = Math.min(W, H) / 900;
+  buildRidge();
+  initAmbient();
+}
+
+/* ---------- helpers ---------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(1337);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp  = (a, b, t) => a + (b - a) * t;
+function quadPoint(p0, p1, p2, t) {
+  const u = 1 - t;
+  return {
+    x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+    y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y,
+  };
+}
+
+/* tapered filled polygon along a quadratic bezier */
+function taperedPath(p0, p1, p2, segs, w0, w1) {
+  const left = [], right = [];
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs;
+    const p  = quadPoint(p0, p1, p2, t);
+    const pa = quadPoint(p0, p1, p2, Math.max(0, t - 0.02));
+    const pb = quadPoint(p0, p1, p2, Math.min(1, t + 0.02));
+    let dx = pb.x - pa.x, dy = pb.y - pa.y;
+    const dl = Math.hypot(dx, dy) || 1;
+    dx /= dl; dy /= dl;
+    const w = lerp(w0, w1, t) / 2;
+    left.push({ x: p.x - dy * w, y: p.y + dx * w });
+    right.push({ x: p.x + dy * w, y: p.y - dx * w });
+  }
+  ctx.beginPath();
+  ctx.moveTo(left[0].x, left[0].y);
+  for (let i = 1; i < left.length; i++) ctx.lineTo(left[i].x, left[i].y);
+  for (let i = right.length - 1; i >= 0; i--) ctx.lineTo(right[i].x, right[i].y);
+  ctx.closePath();
+}
+
+/* ---------- world state ---------- */
+let time = 0;
+let last = performance.now();
+let fireAmount = 0;
+let firing = false;
+let fireUntil = 0;
+let nextAutoFire = 2.6;
+let particles = [];
+let embers = [];
+let smoke = [];
+let ridgeFar = [], ridgeNear = [];
+
+function buildRidge() {
+  const mk = (seed, baseY, amp) => {
+    const r = mulberry32(seed);
+    const pts = [];
+    const n = 26;
+    for (let i = 0; i <= n; i++) {
+      const x = (i / n) * W;
+      const y = baseY - r() * amp;
+      pts.push({ x, y });
+    }
+    return pts;
+  };
+  ridgeFar  = mk(21, H * 0.80, H * 0.10);
+  ridgeNear = mk(77, H * 0.865, H * 0.055);
+}
+
+function initAmbient() {
+  embers = [];
+  for (let i = 0; i < 40; i++) {
+    embers.push({
+      x: rng() * W, y: rng() * H,
+      r: (0.8 + rng() * 2.2) * S,
+      vy: -(14 + rng() * 30) * S,
+      sway: rng() * Math.PI * 2,
+      swaySpeed: 0.5 + rng() * 1.2,
+      life: rng(), maxLife: 6 + rng() * 8,
+      hue: 18 + rng() * 22,
+    });
+  }
+  smoke = [];
+  for (let i = 0; i < 7; i++) {
+    smoke.push({
+      x: rng() * W, y: H * (0.35 + rng() * 0.65),
+      r: (120 + rng() * 260) * S,
+      vx: (rng() - 0.5) * 14 * S, vy: -(4 + rng() * 9) * S,
+      alpha: 0.05 + rng() * 0.07,
+      phase: rng() * Math.PI * 2,
+    });
+  }
+}
+window.addEventListener('resize', resize);
+resize();
+
+function triggerFire() {
+  firing = true;
+  fireUntil = time + 1.5;
+  nextAutoFire = time + 5 + rng() * 3.5;
+}
+canvas.addEventListener('pointerdown', triggerFire);
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { e.preventDefault(); triggerFire(); }
+});
+
+/* ---------- dragon geometry ---------- */
+function dragonMetrics() {
+  const gy = H * 0.895;
+  const cx = W * 0.5;
+  const breathe = Math.sin(time * 1.35);
+  const sway = Math.sin(time * 0.5) * 9 * S;
+  const swayTail = Math.sin(time * 0.8 + 1.3) * 26 * S;
+  const roar = fireAmount;
+
+  const bodyY = gy - 172 * S;
+  const bodyRx = 98 * S;
+  const bodyRy = 118 * S * (1 + 0.05 * breathe);
+
+  const neckP0 = { x: cx - 6 * S,  y: bodyY - 60 * S };
+  const neckP1 = { x: cx - 66 * S + sway * 0.4, y: bodyY - 250 * S };
+  const neckP2 = { x: cx + 16 * S + sway, y: bodyY - 392 * S - roar * 16 * S + Math.sin(time * 1.35) * 4 * S };
+  const head = quadPoint(neckP0, neckP1, neckP2, 1);
+
+  return { gy, cx, breathe, sway, swayTail, roar, bodyY, bodyRx, bodyRy, neckP0, neckP1, neckP2, head };
+}
+
+/* ---------- background ---------- */
+function drawBackground(m) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#070303');
+  g.addColorStop(0.45, '#150c07');
+  g.addColorStop(1, '#090403');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // ember-lit horizon glow
+  const horizon = ctx.createRadialGradient(m.cx, m.gy, 0, m.cx, m.gy, H * 0.78);
+  horizon.addColorStop(0, 'rgba(255, 96, 24, 0.20)');
+  horizon.addColorStop(0.45, 'rgba(150, 46, 14, 0.10)');
+  horizon.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = horizon;
+  ctx.fillRect(0, 0, W, H);
+
+  // ridgelines
+  ctx.fillStyle = '#0d0705';
+  ctx.beginPath();
+  ctx.moveTo(0, H);
+  for (const p of ridgeFar) ctx.lineTo(p.x, p.y);
+  ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#080403';
+  ctx.beginPath();
+  ctx.moveTo(0, H);
+  for (const p of ridgeNear) ctx.lineTo(p.x, p.y);
+  ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+
+  // drifting smoke
+  for (const s of smoke) {
+    const rg = ctx.createRadialGradient(s.x, s.y, 0, s.x, s.y, s.r);
+    rg.addColorStop(0, `rgba(74, 60, 50, ${s.alpha})`);
+    rg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = rg;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // ground
+  const gg = ctx.createLinearGradient(0, m.gy - 24 * S, 0, H);
+  gg.addColorStop(0, 'rgba(0,0,0,0)');
+  gg.addColorStop(0.35, '#130a05');
+  gg.addColorStop(1, '#040202');
+  ctx.fillStyle = gg;
+  ctx.fillRect(0, m.gy - 24 * S, W, H - m.gy + 24 * S);
+
+  // warm pool of light on the ground
+  const pool = ctx.createRadialGradient(m.cx, m.gy, 0, m.cx, m.gy, 360 * S);
+  const poolAlpha = 0.10 + fireAmount * 0.34;
+  pool.addColorStop(0, `rgba(255, 110, 26, ${poolAlpha})`);
+  pool.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = pool;
+  ctx.beginPath();
+  ctx.ellipse(m.cx, m.gy, 360 * S, 62 * S, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // contact shadow under dragon
+  const cs = ctx.createRadialGradient(m.cx, m.gy, 0, m.cx, m.gy, 200 * S);
+  cs.addColorStop(0, 'rgba(0,0,0,0.55)');
+  cs.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = cs;
+  ctx.beginPath();
+  ctx.ellipse(m.cx, m.gy, 200 * S, 34 * S, 0, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawEmbers() {
+  for (const e of embers) {
+    const flick = 0.55 + 0.45 * Math.sin(time * 7 + e.phase);
+    ctx.fillStyle = `hsla(${e.hue}, 95%, 62%, ${0.75 * flick})`;
+    ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+/* ---------- wings ---------- */
+function drawWing(sh, side, flap, far, m) {
+  ctx.save();
+  ctx.translate(sh.x, sh.y);
+
+  const baseAngle = side > 0 ? -1.18 : Math.PI + 1.18;
+  const angle = baseAngle + (side > 0 ? flap : -flap);
+  const len = (far ? 365 : 440) * S;
+  const fan = far ? 0.96 : 1.02;
+  const fingers = 4;
+  const spreadMul = 1 + fireAmount * 0.12;
+
+  const tips = [];
+  for (let i = 0; i <= fingers; i++) {
+    const a = angle + (side > 0 ? 1 : -1) * (i / fingers) * fan * spreadMul;
+    const d = len * (1 - 0.145 * i);
+    tips.push({ x: Math.cos(a) * d, y: Math.sin(a) * d });
+  }
+
+  // membrane path
+  const mem = new Path2D();
+  mem.moveTo(0, 0);
+  // leading edge: shoulder -> tip, bulging outward
+  const leadMidX = Math.cos(angle) * len * 0.55;
+  const leadMidY = Math.sin(angle) * len * 0.55;
+  const leadLen = Math.hypot(leadMidX, leadMidY) || 1;
+  mem.quadraticCurveTo(
+    leadMidX + (leadMidX / leadLen) * 26 * S,
+    leadMidY + (leadMidY / leadLen) * 26 * S,
+    tips[0].x, tips[0].y
+  );
+  // scalloped trailing edge, dips toward the shoulder
+  for (let i = 1; i <= fingers; i++) {
+    const from = tips[i - 1], to = tips[i];
+    const mx = (from.x + to.x) / 2, my = (from.y + to.y) / 2;
+    const dx = -mx, dy = -my;
+    const d = Math.hypot(dx, dy) || 1;
+    const dip = len * 0.15;
+    mem.quadraticCurveTo(mx + dx / d * dip, my + dy / d * dip, to.x, to.y);
+  }
+  mem.lineTo(0, 0);
+  mem.closePath();
+
+  const mg = ctx.createLinearGradient(0, 0, tips[0].x, tips[0].y);
+  if (far) {
+    mg.addColorStop(0, '#3a1811');
+    mg.addColorStop(1, '#25100a');
+  } else {
+    mg.addColorStop(0, '#63231a');
+    mg.addColorStop(0.55, '#471812');
+    mg.addColorStop(1, '#2a0e08');
+  }
+  ctx.fillStyle = mg;
+  ctx.fill(mem);
+
+  // membrane sheen near the root
+  const sheen = ctx.createRadialGradient(0, 0, 0, 0, 0, len * 0.7);
+  sheen.addColorStop(0, far ? 'rgba(140,70,40,0.10)' : 'rgba(255,140,60,0.16)');
+  sheen.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = sheen;
+  ctx.fill(mem);
+
+  // finger bones + scallop veins
+  for (let i = 0; i <= fingers; i++) {
+    const tip = tips[i];
+    ctx.strokeStyle = far ? '#22100a' : '#31190e';
+    ctx.lineWidth = i === 0 ? 7.5 * S : 4.5 * S;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(tip.x, tip.y);
+    ctx.stroke();
+    ctx.strokeStyle = far ? 'rgba(150,85,50,0.20)' : 'rgba(255,165,85,0.30)';
+    ctx.lineWidth = 1.8 * S;
+    ctx.beginPath();
+    ctx.moveTo(0, -2.5 * S);
+    ctx.lineTo(tip.x, tip.y - 2 * S);
+    ctx.stroke();
+  }
+
+  // wingtip claw
+  const tip = tips[0];
+  ctx.fillStyle = far ? '#8a7a5c' : '#d8c9a8';
+  ctx.beginPath();
+  ctx.moveTo(tip.x, tip.y);
+  ctx.lineTo(tip.x + Math.cos(angle + 2.45) * 20 * S, tip.y + Math.sin(angle + 2.45) * 20 * S);
+  ctx.lineTo(tip.x + Math.cos(angle - 0.55) * 14 * S, tip.y + Math.sin(angle - 0.55) * 14 * S);
+  ctx.closePath(); ctx.fill();
+
+  ctx.restore();
+}
+
+/* ---------- tail ---------- */
+function drawTail(m) {
+  const p0 = { x: m.cx + 26 * S, y: m.gy - 84 * S };
+  const p1 = { x: m.cx + 235 * S, y: m.gy - 10 * S };
+  const p2 = { x: m.cx + 330 * S + m.swayTail, y: m.gy - 62 * S };
+
+  taperedPath(p0, p1, p2, 20, 36 * S, 4.5 * S);
+  const tg = ctx.createLinearGradient(p0.x, p0.y, p2.x, p2.y);
+  tg.addColorStop(0, '#3a1c12');
+  tg.addColorStop(0.7, '#2b130d');
+  tg.addColorStop(1, '#1d0d08');
+  ctx.fillStyle = tg;
+  ctx.fill();
+
+  // belly stripe (offset down)
+  ctx.save();
+  ctx.translate(0, 4 * S);
+  taperedPath(p0, p1, p2, 20, 16 * S, 2.5 * S);
+  ctx.fillStyle = 'rgba(190, 118, 58, 0.30)';
+  ctx.fill();
+  ctx.restore();
+
+  // spines along the top
+  for (let i = 3; i <= 20; i += 3) {
+    const t = i / 20;
+    const p = quadPoint(p0, p1, p2, t);
+    const w = lerp(36 * S, 4.5 * S, t);
+    const sz = (1 - t) * 12 * S + 3.5 * S;
+    ctx.fillStyle = '#22100a';
+    ctx.beginPath();
+    ctx.moveTo(p.x - sz * 0.62, p.y - w * 0.38);
+    ctx.lineTo(p.x, p.y - w * 0.38 - sz);
+    ctx.lineTo(p.x + sz * 0.62, p.y - w * 0.38);
+    ctx.closePath(); ctx.fill();
+  }
+  // spade tip
+  const tip = quadPoint(p0, p1, p2, 1);
+  ctx.fillStyle = '#d8c9a8';
+  ctx.beginPath();
+  ctx.moveTo(tip.x + 20 * S, tip.y);
+  ctx.lineTo(tip.x - 2 * S, tip.y - 10 * S);
+  ctx.lineTo(tip.x - 2 * S, tip.y + 10 * S);
+  ctx.closePath(); ctx.fill();
+}
+
+/* ---------- legs ---------- */
+function drawLegs(m) {
+  for (const side of [-1, 1]) {
+    const hip  = { x: m.cx + side * 60 * S, y: m.bodyY + 50 * S };
+    const knee = { x: m.cx + side * 95 * S, y: m.gy - 58 * S };
+    const claw = { x: m.cx + side * 118 * S, y: m.gy - 9 * S };
+
+    ctx.strokeStyle = '#30150e';
+    ctx.lineWidth = 36 * S; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(hip.x, hip.y); ctx.lineTo(knee.x, knee.y); ctx.stroke();
+    ctx.strokeStyle = '#3a1c12';
+    ctx.lineWidth = 26 * S;
+    ctx.beginPath(); ctx.moveTo(knee.x, knee.y); ctx.lineTo(claw.x, claw.y); ctx.stroke();
+
+    // warm rim on the shin
+    ctx.strokeStyle = 'rgba(255, 150, 70, 0.22)';
+    ctx.lineWidth = 3 * S;
+    ctx.beginPath(); ctx.moveTo(knee.x, knee.y); ctx.lineTo(claw.x, claw.y); ctx.stroke();
+
+    // elbow spike
+    ctx.fillStyle = '#22100a';
+    ctx.beginPath();
+    ctx.moveTo(knee.x - side * 10 * S, knee.y + 6 * S);
+    ctx.lineTo(knee.x - side * 24 * S, knee.y - 6 * S);
+    ctx.lineTo(knee.x - side * 4 * S, knee.y - 8 * S);
+    ctx.closePath(); ctx.fill();
+
+    // claws: 3 slim sharp talons splayed forward
+    ctx.fillStyle = '#d8c9a8';
+    for (let c = -1; c <= 1; c++) {
+      const a = (side > 0 ? 0.42 : Math.PI - 0.42) + c * 0.30;
+      const bx = claw.x + c * 6 * S * side;
+      ctx.beginPath();
+      ctx.moveTo(bx - 2.5 * S, claw.y - 3 * S);
+      ctx.lineTo(bx + Math.cos(a) * 15 * S, claw.y + Math.sin(a) * 7 * S + 6 * S);
+      ctx.lineTo(bx + Math.cos(a + 0.35) * 6 * S, claw.y + Math.sin(a + 0.35) * 4 * S + 5 * S);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+}
+
+/* ---------- body ---------- */
+function drawBody(m) {
+  const { cx, bodyY, bodyRx, bodyRy } = m;
+
+  ctx.beginPath();
+  ctx.moveTo(cx, bodyY - bodyRy);
+  ctx.bezierCurveTo(cx + bodyRx * 1.10, bodyY - bodyRy * 0.52,
+                    cx + bodyRx * 0.98, bodyY + bodyRy * 0.72,
+                    cx, bodyY + bodyRy);
+  ctx.bezierCurveTo(cx - bodyRx * 0.98, bodyY + bodyRy * 0.72,
+                    cx - bodyRx * 1.10, bodyY - bodyRy * 0.52,
+                    cx, bodyY - bodyRy);
+  ctx.closePath();
+  const bg = ctx.createLinearGradient(cx - bodyRx, bodyY, cx + bodyRx, bodyY);
+  bg.addColorStop(0, '#150905');
+  bg.addColorStop(0.36, '#3d1c11');
+  bg.addColorStop(0.55, '#582a1a');
+  bg.addColorStop(1, '#150905');
+  ctx.fillStyle = bg;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(8, 3, 2, 0.65)';
+  ctx.lineWidth = 3.5 * S;
+  ctx.stroke();
+
+  ctx.save();
+  ctx.clip();
+
+  // scale rows on the flanks
+  ctx.strokeStyle = 'rgba(10, 4, 2, 0.60)';
+  ctx.lineWidth = 2.2 * S;
+  for (let row = 0; row < 6; row++) {
+    const y = bodyY - bodyRy * 0.92 + row * 21 * S;
+    const rel = (y - bodyY) / bodyRy;
+    if (Math.abs(rel) >= 1) continue;
+    const hw = bodyRx * Math.sqrt(1 - rel * rel) * 0.96;
+    const cols = Math.floor(hw / (14 * S));
+    for (let c = -cols; c <= cols; c++) {
+      const x = cx + c * 14 * S + (row % 2 ? 7 * S : 0);
+      if (Math.abs(x - cx) > hw - 8 * S) continue;
+      ctx.beginPath();
+      ctx.arc(x, y, 7.5 * S, 0.12 * Math.PI, 0.88 * Math.PI);
+      ctx.stroke();
+    }
+  }
+
+  // belly plates (fewer, larger, brighter)
+  for (let i = 0; i < 4; i++) {
+    const y = bodyY + bodyRy * (0.04 + i * 0.225);
+    const rel = (y - bodyY) / bodyRy;
+    if (Math.abs(rel) >= 1) continue;
+    const hw = bodyRx * Math.sqrt(1 - rel * rel) * 0.58;
+    ctx.strokeStyle = `rgba(232, 172, 104, ${0.58 - i * 0.04})`;
+    ctx.lineWidth = 5.0 * S;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx - hw, y);
+    ctx.quadraticCurveTo(cx, y + 16 * S, cx + hw, y);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 205, 140, 0.28)';
+    ctx.lineWidth = 1.6 * S;
+    ctx.beginPath();
+    ctx.moveTo(cx - hw, y - 3.5 * S);
+    ctx.quadraticCurveTo(cx, y + 13 * S, cx + hw, y - 3.5 * S);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // rim light (warm, from below/front)
+  ctx.strokeStyle = 'rgba(255, 150, 70, 0.34)';
+  ctx.lineWidth = 2.6 * S;
+  ctx.beginPath();
+  ctx.moveTo(cx - bodyRx * 0.88, bodyY + bodyRy * 0.34);
+  ctx.bezierCurveTo(cx - bodyRx * 0.62, bodyY + bodyRy * 0.88,
+                    cx + bodyRx * 0.62, bodyY + bodyRy * 0.88,
+                    cx + bodyRx * 0.88, bodyY + bodyRy * 0.34);
+  ctx.stroke();
+
+  // crest spikes along the torso top
+  ctx.fillStyle = '#22100a';
+  for (let i = -2; i <= 2; i++) {
+    const x = cx + i * 33 * S;
+    const rel = Math.abs(i) / 3;
+    const y = bodyY - bodyRy * Math.sqrt(Math.max(0, 1 - rel * rel * 0.6));
+    const sz = (1 - Math.abs(i) * 0.16) * 16 * S;
+    ctx.beginPath();
+    ctx.moveTo(x - sz * 0.55, y + 5 * S);
+    ctx.lineTo(x, y - sz);
+    ctx.lineTo(x + sz * 0.55, y + 5 * S);
+    ctx.closePath(); ctx.fill();
+  }
+}
+
+/* ---------- neck ---------- */
+function drawNeck(m) {
+  taperedPath(m.neckP0, m.neckP1, m.neckP2, 22, 66 * S, 33 * S);
+  const ng = ctx.createLinearGradient(m.neckP0.x, m.neckP0.y, m.neckP2.x, m.neckP2.y);
+  ng.addColorStop(0, '#3c1c11');
+  ng.addColorStop(0.6, '#2e150d');
+  ng.addColorStop(1, '#22100a');
+  ctx.fillStyle = ng;
+  ctx.fill();
+
+  // belly plates on the front (lower side) of the neck
+  for (let i = 3; i <= 20; i += 3) {
+    const t = i / 20;
+    const p = quadPoint(m.neckP0, m.neckP1, m.neckP2, t);
+    const w = lerp(66 * S, 33 * S, t);
+    ctx.strokeStyle = 'rgba(232, 172, 104, 0.42)';
+    ctx.lineWidth = 2.2 * S;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(p.x - w * 0.48, p.y + w * 0.14);
+    ctx.quadraticCurveTo(p.x, p.y + w * 0.38, p.x + w * 0.48, p.y + w * 0.14);
+    ctx.stroke();
+  }
+
+  // crest spikes along the back (upper side)
+  for (let i = 2; i <= 20; i += 2) {
+    const t = i / 20;
+    const p = quadPoint(m.neckP0, m.neckP1, m.neckP2, t);
+    const w = lerp(66 * S, 33 * S, t);
+    const sz = (1 - t) * 15 * S + 5 * S;
+    ctx.fillStyle = '#22100a';
+    ctx.beginPath();
+    ctx.moveTo(p.x - sz * 0.5, p.y - w * 0.40);
+    ctx.lineTo(p.x, p.y - w * 0.40 - sz);
+    ctx.lineTo(p.x + sz * 0.5, p.y - w * 0.40);
+    ctx.closePath(); ctx.fill();
+  }
+
+  // scale ticks on the upper neck
+  ctx.strokeStyle = 'rgba(10, 4, 2, 0.5)';
+  ctx.lineWidth = 1.8 * S;
+  for (let i = 4; i <= 18; i += 3) {
+    const t = i / 20;
+    const p = quadPoint(m.neckP0, m.neckP1, m.neckP2, t);
+    const w = lerp(66 * S, 33 * S, t);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y - w * 0.05, w * 0.30, 1.15 * Math.PI, 1.85 * Math.PI);
+    ctx.stroke();
+  }
+}
+
+/* ---------- head ---------- */
+function drawHead(m) {
+  const hx = m.head.x, hy = m.head.y;
+  const R = 60 * S;
+  const tilt = Math.sin(time * 0.5) * 0.05 + m.roar * -0.05;
+  const jawOpen = m.roar * 0.40;
+
+  ctx.save();
+  ctx.translate(hx, hy);
+  ctx.rotate(tilt);
+
+  // --- horns (behind skull) ---
+  for (const side of [-1, 1]) {
+    // main horn: tapered shape sweeping back-up
+    const hornGrad = ctx.createLinearGradient(side * 0.4 * R, -0.4 * R, side * 1.3 * R, -1.6 * R);
+    hornGrad.addColorStop(0, '#b9a67e');
+    hornGrad.addColorStop(0.55, '#d8c9a8');
+    hornGrad.addColorStop(1, '#efe6cf');
+    ctx.fillStyle = hornGrad;
+    ctx.beginPath();
+    ctx.moveTo(side * 0.28 * R, -0.38 * R);
+    ctx.quadraticCurveTo(side * 1.08 * R, -0.66 * R, side * 1.40 * R, -1.66 * R);
+    ctx.quadraticCurveTo(side * 0.92 * R, -0.78 * R, side * 0.52 * R, -0.50 * R);
+    ctx.closePath(); ctx.fill();
+    // horn ridges
+    ctx.strokeStyle = 'rgba(90, 70, 45, 0.85)';
+    ctx.lineWidth = 2.4 * S;
+    for (let i = 1; i <= 3; i++) {
+      const t = i / 4;
+      const bx = lerp(side * 0.40 * R, side * 1.30 * R, t);
+      const by = lerp(-0.46 * R, -1.56 * R, t);
+      ctx.beginPath();
+      ctx.moveTo(bx - side * 0.13 * R, by + 0.14 * R);
+      ctx.lineTo(bx + side * 0.13 * R, by - 0.02 * R);
+      ctx.stroke();
+    }
+    // small cheek horn (short, pointing out-down)
+    ctx.fillStyle = '#c9b892';
+    ctx.beginPath();
+    ctx.moveTo(side * 0.74 * R, 0.08 * R);
+    ctx.lineTo(side * 1.12 * R, 0.24 * R);
+    ctx.lineTo(side * 0.72 * R, 0.32 * R);
+    ctx.closePath(); ctx.fill();
+  }
+  // skull crest spikes between the horns
+  ctx.fillStyle = '#2a130c';
+  for (let i = -1; i <= 1; i++) {
+    const x = i * 0.30 * R;
+    const sz = (1 - Math.abs(i) * 0.35) * 0.30 * R;
+    ctx.beginPath();
+    ctx.moveTo(x - 0.11 * R, -0.74 * R);
+    ctx.lineTo(x, -0.74 * R - sz);
+    ctx.lineTo(x + 0.11 * R, -0.74 * R);
+    ctx.closePath(); ctx.fill();
+  }
+
+  // --- frill spikes behind the jaw ---
+  ctx.fillStyle = '#22100a';
+  for (let i = 0; i < 3; i++) {
+    const side = i % 2 ? 1 : -1;
+    const y0 = (0.28 + i * 0.16) * R;
+    ctx.beginPath();
+    ctx.moveTo(side * 0.55 * R, y0 - 0.10 * R);
+    ctx.lineTo(side * (0.98 + i * 0.12) * R, y0);
+    ctx.lineTo(side * 0.58 * R, y0 + 0.12 * R);
+    ctx.closePath(); ctx.fill();
+  }
+
+  // --- jaw (drawn first so cranium overlaps its top edge) ---
+  ctx.save();
+  ctx.translate(0, 0.30 * R);
+  ctx.rotate(jawOpen);
+  ctx.translate(0, -0.30 * R);
+
+  const jawGrad = ctx.createLinearGradient(0, 0.28 * R, 0, 0.95 * R);
+  jawGrad.addColorStop(0, '#2e140c');
+  jawGrad.addColorStop(1, '#170a06');
+  ctx.fillStyle = jawGrad;
+  ctx.beginPath();
+  ctx.moveTo(-0.46 * R, 0.30 * R);
+  ctx.quadraticCurveTo(-0.36 * R, 0.95 * R, 0, 0.98 * R);
+  ctx.quadraticCurveTo(0.36 * R, 0.95 * R, 0.46 * R, 0.30 * R);
+  ctx.quadraticCurveTo(0.22 * R, 0.50 * R, 0, 0.53 * R);
+  ctx.quadraticCurveTo(-0.22 * R, 0.50 * R, -0.46 * R, 0.30 * R);
+  ctx.closePath(); ctx.fill();
+
+  // lower fangs
+  ctx.fillStyle = '#efe6cf';
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(side * 0.17 * R, 0.55 * R);
+    ctx.lineTo(side * 0.23 * R, 0.97 * R);
+    ctx.lineTo(side * 0.30 * R, 0.55 * R);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+
+  // --- cranium ---
+  const cran = ctx.createLinearGradient(0, -0.8 * R, 0, 0.55 * R);
+  cran.addColorStop(0, '#51281a');
+  cran.addColorStop(0.5, '#371910');
+  cran.addColorStop(1, '#22100a');
+  ctx.fillStyle = cran;
+  ctx.beginPath();
+  ctx.moveTo(-0.76 * R, -0.28 * R);
+  ctx.quadraticCurveTo(-0.80 * R, -0.74 * R, -0.18 * R, -0.82 * R);
+  ctx.quadraticCurveTo(0.18 * R, -0.82 * R, 0.76 * R, -0.28 * R);
+  ctx.quadraticCurveTo(0.84 * R, 0.02 * R, 0.52 * R, 0.24 * R);
+  ctx.quadraticCurveTo(0.40 * R, 0.45 * R, 0, 0.52 * R);
+  ctx.quadraticCurveTo(-0.40 * R, 0.45 * R, -0.52 * R, 0.24 * R);
+  ctx.quadraticCurveTo(-0.84 * R, 0.02 * R, -0.76 * R, -0.28 * R);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(8, 3, 2, 0.7)';
+  ctx.lineWidth = 3 * S;
+  ctx.stroke();
+
+  // skull ridge highlight
+  ctx.strokeStyle = 'rgba(255, 170, 100, 0.34)';
+  ctx.lineWidth = 2.2 * S;
+  ctx.beginPath();
+  ctx.moveTo(-0.30 * R, -0.76 * R);
+  ctx.quadraticCurveTo(0, -0.86 * R, 0.30 * R, -0.76 * R);
+  ctx.stroke();
+
+  // brow ridges (angry V)
+  for (const side of [-1, 1]) {
+    ctx.strokeStyle = '#140705';
+    ctx.lineWidth = 10 * S;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(side * 0.64 * R, -0.22 * R);
+    ctx.lineTo(side * 0.10 * R, -0.02 * R);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 165, 90, 0.38)';
+    ctx.lineWidth = 2.6 * S;
+    ctx.beginPath();
+    ctx.moveTo(side * 0.62 * R, -0.27 * R);
+    ctx.lineTo(side * 0.14 * R, -0.06 * R);
+    ctx.stroke();
+  }
+
+  // --- eyes ---
+  for (const side of [-1, 1]) {
+    const ex = side * 0.37 * R, ey = 0.03 * R;
+    const ang = side * -0.30;
+    const glow = 0.75 + 0.25 * Math.sin(time * 3.1 + side * 1.7);
+    ctx.save();
+    ctx.translate(ex, ey);
+    ctx.rotate(ang);
+    ctx.shadowColor = 'rgba(255, 150, 40, 0.95)';
+    ctx.shadowBlur = 24 * glow;
+    ctx.fillStyle = '#ffcf6e';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 0.235 * R, 0.115 * R, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#1a0d05';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 0.045 * R, 0.12 * R, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255, 240, 190, 0.95)';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 0.05 * R, 0.032 * R, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // --- snout ---
+  ctx.fillStyle = '#140705';
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.ellipse(side * 0.14 * R, 0.38 * R, 0.055 * R, 0.08 * R, side * 0.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  if (m.roar > 0.1) {
+    ctx.fillStyle = `rgba(255, 150, 50, ${0.55 * m.roar})`;
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      ctx.ellipse(side * 0.14 * R, 0.38 * R, 0.04 * R, 0.055 * R, side * 0.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // upper fangs (long, curved)
+  ctx.fillStyle = '#efe6cf';
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(side * 0.21 * R, 0.42 * R);
+    ctx.quadraticCurveTo(side * 0.26 * R, 0.80 * R, side * 0.34 * R, 0.88 * R);
+    ctx.quadraticCurveTo(side * 0.37 * R, 0.60 * R, side * 0.40 * R, 0.44 * R);
+    ctx.closePath(); ctx.fill();
+  }
+
+  // cheek spikes
+  ctx.fillStyle = '#22100a';
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(side * 0.68 * R, 0.10 * R);
+    ctx.lineTo(side * 1.06 * R, 0.24 * R);
+    ctx.lineTo(side * 0.64 * R, 0.34 * R);
+    ctx.closePath(); ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/* ---------- fire ---------- */
+function spawnFireParticles(m, dt) {
+  if (fireAmount < 0.05) return;
+  const R = 60 * S;
+  const mx = m.head.x + Math.sin(Math.sin(time * 0.5) * 0.05) * 0.5 * R;
+  const my = m.head.y + Math.cos(Math.sin(time * 0.5) * 0.05) * 0.55 * R + fireAmount * 12 * S;
+  const targetX = W * 0.5 + Math.sin(time * 0.9) * 40 * S;
+  const targetY = H * 1.12;
+  const baseAngle = Math.atan2(targetY - my, targetX - mx);
+
+  const rate = 160 * fireAmount;
+  const n = Math.floor(rate * dt + rng());
+  for (let i = 0; i < n; i++) {
+    const a = baseAngle + (rng() - 0.5) * 0.66;
+    const speed = (430 + rng() * 760) * S;
+    particles.push({
+      x: mx + (rng() - 0.5) * 18 * S,
+      y: my + (rng() - 0.5) * 10 * S,
+      vx: Math.cos(a) * speed,
+      vy: Math.sin(a) * speed,
+      life: 0,
+      maxLife: 0.45 + rng() * 0.55,
+      size: (14 + rng() * 26) * S,
+      grow: 1.6 + rng() * 1.8,
+    });
+  }
+}
+
+function drawFire(m, dt) {
+  // inner flame stream
+  if (fireAmount > 0.05) {
+    const R = 60 * S;
+    const mx = m.head.x, my = m.head.y + 0.52 * R;
+    const targetX = W * 0.5 + Math.sin(time * 0.9) * 40 * S;
+    const targetY = H * 1.05;
+    const ex = lerp(mx, targetX, 0.45), ey = lerp(my, targetY, 0.45);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const sg = ctx.createLinearGradient(mx, my, ex, ey);
+    sg.addColorStop(0, `rgba(255, 230, 150, ${0.75 * fireAmount})`);
+    sg.addColorStop(0.4, `rgba(255, 150, 50, ${0.45 * fireAmount})`);
+    sg.addColorStop(1, 'rgba(255, 80, 20, 0)');
+    ctx.strokeStyle = sg;
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 22 * S * fireAmount;
+    ctx.beginPath();
+    ctx.moveTo(mx, my);
+    ctx.quadraticCurveTo(lerp(mx, ex, 0.6) + Math.sin(time * 13) * 9 * S,
+                         lerp(my, ey, 0.6),
+                         ex, ey);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  if (particles.length === 0 && fireAmount < 0.05) return;
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (const p of particles) {
+    const t = p.life / p.maxLife;
+    const alpha = t < 0.18 ? t / 0.18 : 1 - (t - 0.18) / 0.82;
+    const size = p.size * (1 + t * p.grow);
+    let r, gg, b;
+    if (t < 0.25) { r = 255; gg = 235; b = 170; }
+    else if (t < 0.55) { r = 255; gg = 165; b = 60; }
+    else { r = 230; gg = 70 + (0.9 - t) * 60; b = 20; }
+
+    const rg = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, size);
+    rg.addColorStop(0, `rgba(${r},${gg},${b},${0.55 * alpha})`);
+    rg.addColorStop(0.55, `rgba(${r},${Math.max(30, gg * 0.45)},${b * 0.5},${0.28 * alpha})`);
+    rg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = rg;
+    ctx.beginPath(); ctx.arc(p.x, p.y, size, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+
+  // mouth glow + light wash over the dragon
+  if (fireAmount > 0.05) {
+    const R = 60 * S;
+    const mx = m.head.x, my = m.head.y + 0.55 * R;
+    const glow = ctx.createRadialGradient(mx, my, 0, mx, my, 150 * S);
+    glow.addColorStop(0, `rgba(255, 190, 90, ${0.55 * fireAmount})`);
+    glow.addColorStop(0.5, `rgba(255, 110, 30, ${0.22 * fireAmount})`);
+    glow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(mx, my, 150 * S, 0, Math.PI * 2); ctx.fill();
+
+    const wash = ctx.createRadialGradient(mx, my, 0, mx, my, 520 * S);
+    wash.addColorStop(0, `rgba(255, 130, 40, ${0.13 * fireAmount})`);
+    wash.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = wash;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+}
+
+function updateParticles(dt) {
+  for (const p of particles) {
+    p.life += dt;
+    p.vx *= (1 - 1.35 * dt);
+    p.vy *= (1 - 1.35 * dt);
+    p.vy -= 55 * S * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+  }
+  particles = particles.filter(p => p.life < p.maxLife);
+}
+
+/* ---------- embers / smoke update ---------- */
+function updateAmbient(dt) {
+  for (const e of embers) {
+    e.life += dt;
+    e.x += Math.sin(time * e.swaySpeed + e.sway) * 12 * S * dt;
+    e.y += e.vy * dt;
+    if (e.life > e.maxLife || e.y < -10) {
+      e.x = rng() * W; e.y = H + 10;
+      e.life = 0; e.maxLife = 6 + rng() * 8;
+      e.vy = -(14 + rng() * 30) * S;
+    }
+  }
+  for (const s of smoke) {
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+    if (s.y < -s.r) { s.y = H + s.r * 0.5; s.x = rng() * W; }
+    if (s.x < -s.r) s.x = W + s.r * 0.5;
+    if (s.x > W + s.r) s.x = -s.r * 0.5;
+  }
+}
+
+/* ---------- vignette ---------- */
+function drawVignette() {
+  const vg = ctx.createRadialGradient(W / 2, H * 0.46, Math.min(W, H) * 0.32, W / 2, H * 0.52, Math.max(W, H) * 0.78);
+  vg.addColorStop(0, 'rgba(0,0,0,0)');
+  vg.addColorStop(1, 'rgba(0,0,0,0.72)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, W, H);
+}
+
+/* ---------- main loop ---------- */
+function frame(now) {
+  const dt = clamp((now - last) / 1000, 0.001, 0.05);
+  last = now;
+  time += dt;
+
+  if (firing && time >= fireUntil) firing = false;
+  if (!firing && time >= nextAutoFire) triggerFire();
+  const target = firing ? 1 : 0;
+  fireAmount += (target - fireAmount) * Math.min(1, dt * (firing ? 6 : 2.4));
+
+  updateAmbient(dt);
+
+  const camX = Math.sin(time * 0.11) * 7;
+  const camY = Math.cos(time * 0.14) * 5;
+  ctx.save();
+  ctx.translate(camX, camY);
+
+  const m = dragonMetrics();
+
+  drawBackground(m);
+  drawEmbers();
+
+  // far wing
+  const flapFar = Math.sin(time * 1.15 + 0.35) * 0.28 - 0.03;
+  drawWing({ x: m.cx - 52 * S, y: m.bodyY - 52 * S }, -1, flapFar, true, m);
+
+  // tail
+  drawTail(m);
+
+  // near wing (in front of far wing, behind body)
+  const flapNear = Math.sin(time * 1.15) * 0.28 - 0.03 - fireAmount * 0.10;
+  drawWing({ x: m.cx + 52 * S, y: m.bodyY - 52 * S }, 1, flapNear, false, m);
+
+  // body / legs / neck / head
+  drawLegs(m);
+  drawBody(m);
+  drawNeck(m);
+  drawHead(m);
+
+  // fire
+  spawnFireParticles(m, dt);
+  updateParticles(dt);
+  drawFire(m, dt);
+
+  ctx.restore();
+
+  drawVignette();
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
