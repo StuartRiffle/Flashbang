@@ -71,6 +71,11 @@ pub fn package(key: &str) -> Option<Package> {
         .and_then(|i| all.into_iter().nth(i))
 }
 
+// The packages that have loaded here, by key (the tray's menus offer them; the loaded setting in desktop.json)
+pub fn loaded_before() -> Vec<String> {
+    crate::paths::setting("loaded").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
 // The engine's model list, from `flashbang --mode models`; read once at startup
 pub fn load_models(executable: &Path) -> anyhow::Result<()> {
     let mut command = std::process::Command::new(executable);
@@ -423,6 +428,12 @@ impl Engine {
             };
             let _ = self.offline(None).await;
         } else if self.ready() {
+            if !self.up
+                && let Some(model) = &self.model
+                && !loaded_before().contains(model)
+            {
+                let _ = crate::paths::set("loaded", json!([loaded_before(), vec![model.clone()]].concat()));
+            }
             self.up = true;
             self.remember();
         }

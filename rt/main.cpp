@@ -1156,7 +1156,7 @@ int main(int argc, char** argv) {
     }
 
     int n2 = 0;   // slots with a second state buffer: the ones that may draft (set once the slot count is known)
-    const int mtp_auto_n = dense ? 64 : 8;   // mtp_streams 0 (auto): 8, a dense model 64 (drafts at every load)
+    const int mtp_auto_n = dense || info->arch == Arch::INK ? 64 : 8;   // mtp_streams 0 (auto): 8; a dense model, Inkling 64
     auto mtp_streams = [&] { return cfg.i("mtp_streams") > 0 ? cfg.i("mtp_streams") : mtp_auto_n; };
     auto set_n2 = [&] { n2 = has_mtp ? A::qfn ? std::min(slots, mtp_streams()) : slots : 0; };   // (DSF: no state buffers)
 

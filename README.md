@@ -26,8 +26,9 @@ You need Windows 10 or 11 and an NVIDIA GPU from the RTX 30 series or newer.
 
 1. Download `Flashbang-Setup-<version>.exe` from the [releases page](https://github.com/StuartRiffle/Flashbang/releases)
    and run it. It installs for your user account only and doesn't need administrator rights.
-2. Flashbang starts in the system tray. Double-click the icon to open the status window, then use **Model** to choose
-   and download a model.
+2. Flashbang starts in the system tray. Double-click the icon to open the status window, then use **Model** to open
+   the dashboard's Model page, where you choose, download and load a model. Models that have loaded once are offered
+   in the tray's menu and under **Model** from then on.
 3. Once the model is loaded, point your client at `http://127.0.0.1:11434/v1`. Any API key works. Use `current` as the
    model name, and it will keep working when you switch models.
 

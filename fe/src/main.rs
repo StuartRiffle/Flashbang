@@ -36,7 +36,6 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 pub enum Action {
     Select(Option<String>),
     Update,           // install the newer release
-    Download(String), // a package from the catalog
     Cancel,           // the download in flight
     Open,
     Dashboard,
@@ -117,15 +116,12 @@ fn download_bar(downloads: &catalog::Downloads) -> Option<(String, f32, String)>
 }
 
 // with nothing to show: why a download stopped, or with nothing installed the package to start with
-fn hint(downloads: &catalog::Downloads, refused: &str) -> String {
+fn hint(downloads: &catalog::Downloads) -> String {
     if downloads.active().is_some() {
         return String::new();
     }
     if let Some((key, why)) = downloads.failed() {
         return format!("The download of {key} stopped: {why}");
-    }
-    if !refused.is_empty() {
-        return refused.into();
     }
     if engine::packages().iter().any(|p| p.path.is_file()) {
         return String::new();
@@ -260,7 +256,6 @@ async fn run() -> Result<()> {
     {
         tray.show(); // the first run: the status window suggests a package
     }
-    let mut refused = String::new(); // why the last download did not start
     let router = http::router(app.clone());
     let (mut stop, mut server) = serve(listener, router.clone());
     let metrics = tokio::spawn(metrics::run(backend.clone()));
@@ -310,7 +305,7 @@ async fn run() -> Result<()> {
                     let sample = ready.then(|| [f("gen_s"), if experts && f("steps_s") > 0. { f("expert_hit") } else { f32::NAN },
                         if f("drafts_s") > 0. { f("mtp_accept") } else { f32::NAN }]);
                     tray.update(state["model"].as_str(), &label, &detail, sample);
-                    tray.progress(download_bar(&app.downloads), hint(&app.downloads, &refused));
+                    tray.progress(download_bar(&app.downloads), hint(&app.downloads));
                     if browser.as_ref().is_some_and(|t| t.is_finished()) { browser = None; tray.dashboard_ready(); }
                 }
                 if instance.requested() { let _ = actions.send(Action::Open); }
@@ -329,10 +324,6 @@ async fn run() -> Result<()> {
                 Some(Action::Open) => if let Some(tray) = &tray { tray.show(); } else { let _ = actions.send(Action::Dashboard); },
                 Some(Action::Dashboard) => if browser.as_ref().is_none_or(|t| t.is_finished()) {
                     let url = url(); browser = Some(tokio::task::spawn_blocking(move || desktop::open_dashboard(&url)));
-                }
-                Some(Action::Download(key)) => {
-                    refused = app.downloads.start(&key).err().map(|e| format!("{e:#}")).unwrap_or_default();
-                    if !refused.is_empty() { note(&format!("download {key}: {refused}")); }
                 }
                 Some(Action::Cancel) => if let Some((key, _)) = app.downloads.active() { app.downloads.cancel(&key); },
                 Some(Action::Models) => {
