@@ -682,12 +682,9 @@ unsafe fn menu(window: HWND, state: &TrayWindow) -> Result<()> {
         AppendMenuW(menu, MF_STRING, 4, w!("Show status"))?;
         AppendMenuW(menu, MF_STRING, 1, w!("Dashboard..."))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-        // the installed packages (the dashboard's Model page downloads others)
-        let installed: Vec<_> = crate::engine::packages()
-            .into_iter()
-            .filter(|p| p.path.is_file())
-            .collect();
-        for (i, package) in installed.iter().enumerate() {
+        // the packages that have loaded here, then the dashboard's Model page for the others
+        let known = known();
+        for (i, package) in known.iter().enumerate() {
             let mut flags = MF_STRING;
             if status.model.as_ref() == Some(&package.key) {
                 flags |= MF_CHECKED;
@@ -699,9 +696,7 @@ unsafe fn menu(window: HWND, state: &TrayWindow) -> Result<()> {
                 PCWSTR(wide(format!("Load {}", package.name())).as_ptr()),
             )?;
         }
-        if installed.is_empty() {
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("No models installed"))?;
-        }
+        AppendMenuW(menu, MF_STRING, 5, w!("Load model..."))?;
         AppendMenuW(
             menu,
             MF_STRING
@@ -740,11 +735,12 @@ unsafe fn menu(window: HWND, state: &TrayWindow) -> Result<()> {
                 None
             }
             4 => Some(Action::Open),
+            5 => Some(Action::Models),
             2 => Some(Action::Select(None)),
             3 => Some(Action::Quit),
             7 => Some(Action::Update),
-            c if c >= 10 && ((c - 10) as usize) < installed.len() => {
-                Some(Action::Select(Some(installed[(c - 10) as usize].key.clone())))
+            c if c >= 10 && ((c - 10) as usize) < known.len() => {
+                Some(Action::Select(Some(known[(c - 10) as usize].key.clone())))
             }
             _ => None,
         };
@@ -755,40 +751,34 @@ unsafe fn menu(window: HWND, state: &TrayWindow) -> Result<()> {
     }
 }
 
-// the Model button's menu, above it: load an installed package, download one, cancel the download, the Model page
+// the installed packages that have loaded here, for the menus' Load items
+fn known() -> Vec<crate::engine::Package> {
+    let keys = crate::engine::loaded_before();
+    crate::engine::packages().into_iter().filter(|p| p.path.is_file() && keys.contains(&p.key)).collect()
+}
+
+// the Model button's menu, above it: load a package that has loaded here, the Model page, cancel the download; with
+// nothing else to offer the button opens the Model page
 unsafe fn model_menu(window: HWND, state: &TrayWindow) -> Result<()> {
     unsafe {
-        let menu = CreatePopupMenu()?;
         let status = state.status.lock().unwrap();
-        let all = crate::engine::packages();
-        let mut actions = Vec::new(); // command 10 + i
-        for p in all.iter().filter(|p| p.path.is_file()) {
+        let known = known();
+        let downloading = status.progress.is_some();
+        if known.is_empty() && !downloading {
+            let _ = state.sender.send(Action::Models);
+            return Ok(());
+        }
+        let menu = CreatePopupMenu()?;
+        for (i, p) in known.iter().enumerate() {
             let loaded = status.model.as_ref() == Some(&p.key);
             let flags = MF_STRING | if loaded { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
-            AppendMenuW(menu, flags, 10 + actions.len(), PCWSTR(wide(format!("Load {}", p.name())).as_ptr()))?;
-            actions.push(Action::Select(Some(p.key.clone())));
+            AppendMenuW(menu, flags, 10 + i, PCWSTR(wide(format!("Load {}", p.name())).as_ptr()))?;
         }
-        if actions.is_empty() {
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("No models installed"))?;
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-        let downloading = status.progress.is_some();
-        let best = crate::catalog::recommend().map(|e| e.key.clone());
-        for p in all.iter().filter(|p| !p.path.is_file()) {
-            let Some(e) = crate::catalog::entry(&p.key).filter(|e| !e.url.is_empty()) else {
-                continue;
-            };
-            let mark = if best.as_deref() == Some(p.key.as_str()) { "  (recommended)" } else { "" };
-            let flags = MF_STRING | if downloading { MF_GRAYED } else { MENU_ITEM_FLAGS(0) };
-            let text = format!("Download {} · {:.0} GB{mark}", p.name(), e.size as f64 / 1e9);
-            AppendMenuW(menu, flags, 10 + actions.len(), PCWSTR(wide(text).as_ptr()))?;
-            actions.push(Action::Download(p.key.clone()));
-        }
+        AppendMenuW(menu, MF_STRING, 6, w!("Load model..."))?;
         if downloading {
+            AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
             AppendMenuW(menu, MF_STRING, 5, w!("Cancel the download"))?;
         }
-        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-        AppendMenuW(menu, MF_STRING, 6, w!("Models and storage..."))?;
         drop(status);
         let mut r = RECT::default();
         GetWindowRect(GetDlgItem(Some(window), 102)?, &mut r)?;
@@ -797,7 +787,9 @@ unsafe fn model_menu(window: HWND, state: &TrayWindow) -> Result<()> {
         let action = match command {
             5 => Some(Action::Cancel),
             6 => Some(Action::Models),
-            c if c >= 10 => actions.into_iter().nth((c - 10) as usize),
+            c if c >= 10 && ((c - 10) as usize) < known.len() => {
+                Some(Action::Select(Some(known[(c - 10) as usize].key.clone())))
+            }
             _ => None,
         };
         if let Some(action) = action {

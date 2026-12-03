@@ -658,11 +658,13 @@ tokens.
   card: port, model alias). During startup the conductor keeps the telemetry going while a helper thread runs the
   long phases (`expert_preload_all`'s reads, a span per expert on the IO rows; building the stages), so the timeline
   moves. Telemetry arrives batched over `/ws?batch=1`.
-- **Tray** (`fe/src/desktop/windows.rs`, Windows): the installed packages' menu (and an update when there is one), and
-  a status window with the last 10 s of tokens / s, expert cache hits and MTP drafts kept, a download's progress, or
-  with nothing installed the package to start with (it opens by itself then). Its Model button loads, downloads or
-  cancels; its Dashboard button brings forward a browser window whose active tab is the dashboard (by title), else
-  searches the browsers' tab strips (not their pages, at most 1.5 s), else opens a new tab.
+- **Tray** (`fe/src/desktop/windows.rs`, Windows): a menu that loads the installed packages that have loaded here
+  before (`loaded` in `desktop.json`, kept when one first gets ready) and opens the dashboard's Model page for the
+  others (and an update when there is one), and a status window with the last 10 s of tokens / s, expert cache hits
+  and MTP drafts kept, a download's progress, or with nothing installed the package to start with (it opens by itself
+  then). Its Model button offers the same packages, the Model page and cancelling a download (with none of those but
+  the page, it opens the page); its Dashboard button brings forward a browser window whose active tab is the
+  dashboard (by title), else searches the browsers' tab strips (not their pages, at most 1.5 s), else opens a new tab.
 
 ## 10. Settings (`rt/config.h`)
 

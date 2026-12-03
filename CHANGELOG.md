@@ -6,6 +6,13 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Changed
+
+- The tray's menu and the status window's Model button no longer list every installed package: they offer the
+  packages that have loaded on this PC before, and **Load model...** opens the dashboard's Model page for the others
+  (with nothing loaded before, the Model button opens the page). The status window no longer downloads; the Model
+  page does.
+
 ## [0.5.0] - 2026-12-02
 
 ### Added
