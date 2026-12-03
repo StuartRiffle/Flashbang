@@ -12,6 +12,8 @@ settings, packages or the engine protocol.
   packages that have loaded on this PC before, and **Load model...** opens the dashboard's Model page for the others
   (with nothing loaded before, the Model button opens the page). The status window no longer downloads; the Model
   page does.
+- Inkling drafts at every load by default (`mtp_streams` 0 means 64 for it, as for the dense models; its drafts still
+  run only while they pay): 16 concurrent streams decode 7-13% faster.
 
 ## [0.5.0] - 2026-12-02
 

@@ -130,9 +130,9 @@ struct Config {
             "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth) or its DSpark drafter (a block of "
             "up to 5 a step for DeepSeek, 7 for Inkling), verified in the next step");
         add("mtp_streams", "0", "drain", "Model and server", "int", "",
-            "drafts only while at most this many streams run (a MoE model's drafts pay at light load; under load its GPUs are better "
-            "used without), and that many slots keep a second state buffer (DSF: every slot may draft; 0: auto: 8, a dense model 64, "
-            "every load)");
+            "drafts only while at most this many streams run (QFN's and DeepSeek's drafts pay at light load; under load their GPUs are "
+            "better used without), and that many slots keep a second state buffer (DSF: every slot may draft; 0: auto: 8, a dense "
+            "model and Inkling 64, every load)");
         add("mtp_depth", "1", "restart", "Model and server", "int", "",
             "MTP drafts a step at most (QFN and the dense models, with a draft vocabulary; up to 4): the MTP layer runs again on its "
             "own output for each further draft, which runs while the draft head is at least mtp_min_p sure of it; a chain slot "

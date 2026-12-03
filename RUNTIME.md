@@ -388,7 +388,7 @@ loop:
 - **Timeslicing**: a sequence that fills its last page is at a boundary. With a free page and nobody waiting it
   takes one more; otherwise it is parked (slot state and pages copied to a host blob, slot and pages freed) and
   waits at the back of the queue.
-- **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model 64, every load). A
+- **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model and Inkling 64, every load). A
   sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). Drafting
   slots (the first `mtp_streams`) keep two recurrent-state buffers, the first `mtp_chain_streams` of them (chain
   slots) `mtp_depth` + 1: the kernels also write the state after each drafted step's tokens but its last to the next

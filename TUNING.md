@@ -115,7 +115,11 @@ python tool\load.py --n 16                                        the same throu
   by default (64): with the 32-row tiles below its verify rows are cheap. The 9B Q3 on a 4090 + 3090 (`bench --gen
   256`, tok/s a stream) with a cutoff of 6 against 64: the same up to 4 streams, then 79.8 / 60.6 / 48.1 against
   100.1 / 77.0 / 55.1 at 8 / 16 / 32. A power-capped GPU, whose GEMV is compute bound, may do better with a lower
-  cutoff: measure 4, 8 and 16 streams and pin `mtp_streams` in the model's section. `mtp_depth` 2-4 chains more drafts
+  cutoff: measure 4, 8 and 16 streams and pin `mtp_streams` in the model's section. Inkling drafts at every load too
+  (its DSpark drafts still run only while they pay): Q4 on a 4090 + 3090 through the front end (`tool/bench_api.py`,
+  coding prompts of about 1.6K tokens, 512 tokens greedy, 32 slots, 576 KV pages, tok/s while every stream decodes)
+  with a cutoff of 8 against 64: 470 / 571 against 533 / 575 at 16 / 32 streams; `bench --streams 16 --gen 256`
+  (auto slots) 22.7 against 24.4 tok/s a stream. `mtp_depth` 2-4 chains more drafts
   a step. Until
   its copies became kernels (graphs replay kernels only) the chain ran on stale rows (65% of its drafts kept, against
   85% after): QFN Q3 on a 4090 + 3090, one stream, greedy, `bench --streams 1 --gen 1024 --preload wait` over the
