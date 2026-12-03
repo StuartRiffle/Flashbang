@@ -1,17 +1,8 @@
 # Flashbang
 
-Flashbang is an AI model server with built-in profiling tools, made for local use. It is optimized for throughput with lots of concurrent agents.
+Flashbang is a local AI model server with built-in profiling tools. It's optimized for throughput with lots of concurrent agents.
 
 ![Inference timeline](./misc/timeline-busy2.gif)
-
-![Inference timeline](./misc/timing-charts.png)
-
-![Inference timeline](./misc/memory-view.png)
-
-![Inference timeline](./misc/annotated-step.png)
-
-
-
 
 Flashbang runs large language models on your own PC and serves them to other programs through an OpenAI-compatible
 API. It is built for a workstation with one or more NVIDIA GPUs: models that fit go entirely on the GPUs, and
@@ -23,15 +14,33 @@ dashboard in the browser shows what the engine is doing while it works.
 
 ## Models
 
-- **Qwen3.8 Flash Next**, a 125B mixture-of-experts model. The experts the GPUs can't hold run on the CPU.
-- **Qwen3.8 27B** and **Qwen3.5 9B**, dense models that run on the GPUs.
-- **DeepSeek V4.1 Flash 1017**, a 552B mixture-of-experts model, bigger than most PCs' RAM and VRAM together. Its experts
-  are read from disk through a cache in RAM, so it wants a fast NVMe drive and as much memory as you can give it.
-- **Inkling 2 Mini**, a 26B mixture-of-experts model that runs entirely on the GPUs (one 24 GB card is enough for
-  the smaller quantizations).
+The following models are supported. Weights are on Hugging Face, with a range of sizes for each model. 
 
-Each model comes in a few quantizations (2, 3 and 4 bits; Inkling also 8). The app shows which ones fit your machine
-and downloads them from Hugging Face.
+- **Qwen3.8 Flash Next**, a 125B mixture-of-experts model. The experts the GPUs can't hold run on the CPU.
+- **DeepSeek V4.1 Flash 1017**, a 552B mixture-of-experts model. Its experts are streamed read from disk through a cache in DRAM.
+- **Qwen3.8 27B** and **Qwen3.5 9B** are dense models that run on GPU only.
+- **Inkling 2 Mini**, a 26B looping mixture-of-experts model, also runs on GPU only.
+
+## Performance
+
+Flashbang on a 128GB workstation with a 4090 and a 3090 (at 280W) runs:
+- Qwen 27B Q4 at **84 tok/s**
+- Qwen 3.8 Flash Next Q3 at **119 tok/s**
+- Inkling 2 Mini Q4 at **164 tok/s**
+
+![Model timings](./misc/timing-charts.png)
+
+## Window into VRAM
+
+![Inference timeline](./misc/memory-view.png)
+
+## One step of Qwen 3.8 Flash Next
+
+This is a timeline for one forward pass of QFN 3.8, all 48 layers.
+
+![Inference timeline](./misc/annotated-step.png)
+
+
 
 ## Getting started
 
@@ -45,9 +54,8 @@ You need Windows 10 or 11 and a CUDA-compatible GPU.
 3. Once the model is loaded, point your client at `http://127.0.0.1:11434/v1`. Any API key works. Use `current` as the
    model name, and it will keep working when you switch models.
 
-Settings, logs, downloaded models and saved chats live in `%LOCALAPPDATA%\Flashbang`. Models can be kept on another
-drive (Model page, Storage), and chats in another folder (Settings, Server). The app updates itself when a new release
-comes out.
+Settings, logs and downloaded models live in `%LOCALAPPDATA%\Flashbang`. Models can be kept on another drive (Model
+page, Storage). The app updates itself when a new release comes out.
 
 ## Using the API
 
@@ -72,9 +80,6 @@ These endpoints are available:
 - Long contexts, up to a million tokens on models that support it.
 - A dashboard with a live timeline of every GPU and CPU thread, memory use, the KV cache, live views of each
   conversation, a speed test, and every engine setting.
-- A Chat page in the dashboard for quick questions and to see that a model works: images and text files as
-  attachments, how full the context is, and, with chat history turned on in Settings, saved chats to resume or delete
-  (a JSON file each, its attachments inside; off by default).
 
 ## The code
 
