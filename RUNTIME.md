@@ -388,11 +388,11 @@ loop:
 - **Timeslicing**: a sequence that fills its last page is at a boundary. With a free page and nobody waiting it
   takes one more; otherwise it is parked (slot state and pages copied to a host blob, slot and pages freed) and
   waits at the back of the queue.
-- **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model's from a startup
-  GEMV benchmark, 6 or 64). A sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). Drafting
-  slots (the first `mtp_streams`) keep `mtp_depth` + 1 recurrent-state buffers: the kernels also write the state after
-  each drafted step's tokens but its last to the next buffers in turn, and a step that keeps acc of its n tokens
-  continues from buffer (sbuf + acc) % that count, so a rejected draft falls back to the state before it. Sampling each
+- **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model 64, every load). A
+  sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). Drafting
+  slots (the first `mtp_streams`) keep two recurrent-state buffers, the first `mtp_chain_streams` of them (chain
+  slots) `mtp_depth` + 1: the kernels also write the state after each drafted step's tokens but its last to the next
+  buffers in turn, and a step that keeps acc of its n tokens continues from buffer (sbuf + acc) % that count, so a rejected draft falls back to the state before it. Sampling each
   row normally and keeping its draft only if it comes out is exact for any sampling.
 - **DSpark** (DSF): every slot may draft, and the drafter's window latents run in every step, so a sequence never
   loses drafting. Its drafts come with their chances to stand (the confidence head's products; below `mtp_min_p` none
@@ -404,12 +404,16 @@ loop:
   pass itself costs d (its time is measured and kept out of the fit): a wave of n decoding sequences runs it while
   n (1 + g) / (a + b n (1 + k) + d) > n / (a + b n), with g the chance-weighted drafts a step verifies per sequence
   (what it expects to keep) and k their number, averaged; when it does not pay, one pass in 64 refreshes g and k.
-- **MTP chain** (QFN, `mtp_depth` > 1, opt-in): the MTP pass runs the layer again on its own draft rows' residual and
+- **MTP chain** (QFN and the dense models, `mtp_depth` > 1, opt-in): the MTP pass runs the layer again on its own draft
+  rows' output (QFN's residual; a dense model's after the head's norm, which is what vLLM's qwen3_5_mtp feeds back) and
   their drafts' embeddings (the draft vocabulary's rows of `token_embd` in bf16 on the last GPU), one position further
   each time, up to `mtp_depth` drafts; each draft after the first runs only while the draft head's probability is at
   least `mtp_min_p`. A level whose position its sequence's pages (or the step's attention) do not reach runs at
   position 0 of a trash page of the MTP KV cache and its draft is dropped. Not with presence or frequency penalties or
-  a reasoning budget that may force a token. Faster for one stream, slower under load (TUNING.md 2.1).
+  a reasoning budget that may force a token. Faster for one stream, slower under load (TUNING.md 2.1): a step verifies
+  the drafts after the first only in a chain slot while at most `mtp_chain_streams` streams run, and a step with more
+  draft rows than that runs the first level alone. New sequences take the lowest free slot, so the chain slots go
+  first.
 - **Lighter MTP** (QFN, opt-in, output unchanged: drafts are verified): `mtp_q8` uses Q8_0 copies of the MTP layer's
   bf16 matrices (not the K = 320 hyper-connection ones), `mtp_head_q4` a Q4_0 copy of the draft head, both made at load
   from the package. The draft argmax over the vocabulary runs in many blocks a row (`ARGMAX_SCRATCH`).
@@ -482,7 +486,8 @@ the file (head and tail of each tensor). `token_embd` stays in host memory: the 
 ### 6.4 Sequence state
 
 - **Slots** (`slots`, 0: auto): per stage the GDN states and conv tails of its layers, the n-gram history (QFN).
-  Buffer index of slot s: `s < n2 ? nb s + sbuf : n2 (nb - 1) + s` (drafting slots have nb = `mtp_depth` + 1).
+  Slot s's first buffer: `s < nc ? nb s : s < n2 ? 2 s + nc (nb - 2) : s + n2 + nc (nb - 2)` (ops.h `sbuf_first`;
+  n2 drafting slots, the first nc of them chain slots with nb = `mtp_depth` + 1, the rest 2).
 - **KV pages** (`kv_pages`, 0: 12 a slot, at least one full `context`): 128 tokens, the same page numbers on every
   stage; a page holds that stage's attention layers' K/V rows, the MTP layer's rows, and QFN's indexer keys
   (`IPAGE` floats a layer). A sequence's page table travels in `Meta`. A free page that held tokens keeps its page
@@ -538,7 +543,8 @@ tokens.
 - `cuda/fbcu.cu` (fbcu): quantized GEMV (M <= 8 rows a pass) and int8 `mma.sync` GEMM over the GGUF integer
   formats, GPU activation quantization (`cu_quant`), the grouped expert GEMV. `Model::gemm` picks GEMV up to 16
   rows (32 for outputs <= 4096 wide), MMA above; Inkling's GEMV up to 8 rows, MMA in 32-row tiles up to 32
-  (`CU_MMA32`), 128-row tiles above. `cu_quant` needs `M * K % 256 == 0`.
+  (`CU_MMA32`), 128-row tiles above; the dense models' the same tiles from 5 rows. `cu_quant` needs
+  `M * K % 256 == 0`.
 - `rt/ink.cu`: Inkling's ops. Decode attention splits a row's keys over up to 32 blocks (4 on a window visit), a key
   a lane, and the last block to finish merges the splits; the depth mix is a block a token with every state in
   registers; decode rows' loop gates run in three kernels a set (down with the norms, up, norm; the q, k and v gates

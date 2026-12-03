@@ -110,7 +110,7 @@ inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
         M.s0[0] = 0;
         M.sn[0] = T;
         M.sslot[0] = 0;
-        M.n2 = 0;
+        M.n2 = M.nc = 0;
         M.sbuf[0] = 0;
         M.ckpt[0] = -1;
         for (int t = 0; t < T; t++) {

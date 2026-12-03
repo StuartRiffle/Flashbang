@@ -604,9 +604,8 @@ static vector<Golden> read_goldens(const string& path) {
 }
 
 // The startup GEMV benchmark on each GPU, over the qkv weights of up to 12 GDN layers (~130 MB, more than any L2; DSF:
-// the q_b weights, ~350 MB): ms per weight matrix at 4 rows (the GEMV or the MMA, as the engine picks) and with the GEMV
-// at 8 rows
-static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, vector<double>& gemv8_ms, const string& name = "attn_qkv") {
+// the q_b weights, ~350 MB): ms per weight matrix at 4 rows (the GEMV or the MMA, as the engine picks)
+static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, const string& name = "attn_qkv") {
     // of one format: the first layer's (a Q4_K_M file mixes q4_K and q6_K layers), or with fewer than 12 layers of it
     // the most common (a mixed-precision file varies it more)
     map<int, vector<const fbr::Tensor*>> by;
@@ -627,7 +626,7 @@ static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, vecto
     ts.resize(std::min<size_t>(ts.size(), 12));
 
     const fbr::Tensor& t = *ts[0];
-    const int K = (int)t.ne[0], N = (int)t.ne[1], M = 8;
+    const int K = (int)t.ne[0], N = (int)t.ne[1], M = 4;
     for (int d = 0; d < ndev; d++) {
         CK(cudaSetDevice(d));
         cu_init();
@@ -672,7 +671,6 @@ static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, vecto
         };
 
         gemv_ms[d] = best(4, CU_AUTO);
-        gemv8_ms[d] = best(8, CU_GEMV);
 
         CK(cudaEventDestroy(e0));
         CK(cudaEventDestroy(e1));
@@ -1082,17 +1080,20 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!dense) {   // the MTP chain: its drafts' embeddings are the draft vocabulary's rows
-        qfn::mtp_depth = has_mtp && !dvoc.empty() ? std::clamp(cfg.i("mtp_depth"), 1, 4) : 1;
-        qfn::mtp_min_p = (float)atof(cfg.s("mtp_min_p").c_str());
+    // the MTP chain (QFN and dense models): its drafts' embeddings are the draft vocabulary's rows
+    qfn::mtp_depth = has_mtp && !dvoc.empty() ? std::clamp(cfg.i("mtp_depth"), 1, 4) : 1;
+    qfn::mtp_min_p = (float)atof(cfg.s("mtp_min_p").c_str());
+    auto set_chain = [&] { qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? 16 : 4; };
+    set_chain();
+    if (!dense) {
         qfn::mtp_q8 = cfg.b("mtp_q8");
         qfn::mtp_head_q4 = cfg.b("mtp_head_q4") && !dvoc.empty();
         qfn::sample_cands = cfg.b("sample_candidates");
-        if (qfn::mtp_depth > 1)
-            printf("MTP chain: up to %d drafts a step, each after the first at a draft-head probability of %.2f or more\n",
-                   qfn::mtp_depth, qfn::mtp_min_p);
     }
-    const int nbuf = dense ? 2 : qfn::mtp_depth + 1;   // a drafting slot's recurrent-state buffers
+    if (qfn::mtp_depth > 1)
+        printf("MTP chain: up to %d drafts a step, each after the first at a draft-head probability of %.2f or more\n",
+               qfn::mtp_depth, qfn::mtp_min_p);
+    const int nbuf = qfn::mtp_depth + 1;   // a chain slot's recurrent-state buffers
 
     // The vision encoder in the archive (or beside a loose manifest); its projection must match the model's width.
     typename A::Vision venc;
@@ -1155,7 +1156,7 @@ int main(int argc, char** argv) {
     }
 
     int n2 = 0;   // slots with a second state buffer: the ones that may draft (set once the slot count is known)
-    int mtp_auto_n = 8;   // mtp_streams 0 (auto): 8, a dense model's from a GEMV benchmark below
+    const int mtp_auto_n = dense ? 64 : 8;   // mtp_streams 0 (auto): 8, a dense model 64 (drafts at every load)
     auto mtp_streams = [&] { return cfg.i("mtp_streams") > 0 ? cfg.i("mtp_streams") : mtp_auto_n; };
     auto set_n2 = [&] { n2 = has_mtp ? A::qfn ? std::min(slots, mtp_streams()) : slots : 0; };   // (DSF: no state buffers)
 
@@ -1231,7 +1232,7 @@ int main(int argc, char** argv) {
 
     // layer ranges, GPU d: bnd[d] to bnd[d + 1] - 1. From the split setting (each GPU's first layer after GPU0's), else
     // in proportion to the GPUs' speed, the head counting as hl layers on the last
-    vector<double> gemv_ms(ndev, 1.0), gemv8_ms(ndev, 1.0);   // per GPU: the startup GEMV benchmark
+    vector<double> gemv_ms(ndev, 1.0);   // per GPU: the startup GEMV benchmark
     const vector<int> sp = cfg.list("split");
     const bool auto_split = (int)sp.size() != ndev - 1 || std::any_of(sp.begin(), sp.end(), [](int v) { return v <= 0; });
     vector<int> bnd;
@@ -1277,18 +1278,8 @@ int main(int argc, char** argv) {
         return r;
     };
 
-    const bool mtp_auto = dense && cfg.i("mtp_streams") <= 0;
-    if ((ndev > 1 && auto_split) || mtp_auto)
-        bench_gemv(tc, ndev, gemv_ms, gemv8_ms, A::gemv_weight());
-    if (mtp_auto) {
-        // a dense model's drafts pay at every load unless a GPU's 8-row GEMV is compute bound (a power-capped GPU: there
-        // drafts pay only up to about 6 streams)
-        double r = 0;
-        for (int d = 0; d < ndev; d++)
-            r = std::max(r, gemv8_ms[d] / gemv_ms[d]);
-        mtp_auto_n = r > 1.15 ? 6 : 64;
-        printf("8-row / 4-row GEMV: %.2f at most, drafts up to %d streams\n", r, mtp_auto_n);
-    }
+    if (ndev > 1 && auto_split)
+        bench_gemv(tc, ndev, gemv_ms, A::gemv_weight());
 
     if (dense) {
         for (int d = 0; d < ndev; d++) {
@@ -2148,10 +2139,12 @@ int main(int argc, char** argv) {
                 continue;
 
             const int dev = m->g->device, g0 = M::gdn_before(m->l0);
-            int nb = 2;   // a drafting slot's buffers
-            if constexpr (requires(M * x) { x->nbuf; })
+            int nb = 2, nc = 0;   // a chain slot's buffers, the chain slots
+            if constexpr (requires(M * x) { x->nbuf; }) {
                 nb = m->nbuf;
-            const size_t b = slot < m->n2 ? (size_t)slot * nb + sbuf % nb : (size_t)m->n2 * (nb - 1) + slot;   // the current buffer
+                nc = m->nc();
+            }
+            const size_t b = sbuf_first(slot, m->n2, nc, nb) + sbuf % sbuf_count(slot, m->n2, nc, nb);   // the current buffer
             ps->push_back({ dev, (uint8_t*)m->S + b * m->sS * sb, m->sS * sb, h + g0 * M::SW * sb });
             ps->push_back({ dev, (uint8_t*)(m->ctail + b * m->sC), m->sC * 4, h + oC + g0 * M::CW * 4 });
             if constexpr (M::PB > 0)
@@ -2360,6 +2353,10 @@ int main(int argc, char** argv) {
         return ++sgate.off % 64 == 0;
     };
 
+    // an MTP chain's drafts are verified, and the chain runs, only in a chain slot while at most mtp_chain_streams of
+    // the nact streams run
+    auto chains = [&](const qfn::Seq* q, size_t nact) { return (int)nact <= qfn::mtp_chain && q->slot < std::min(n2, qfn::mtp_chain); };
+
     // the next step of wave w: one token per decoding sequence, then prompt chunks, up to TMAX tokens; with decoding
     // sequences in the step, at most prefill_budget prompt tokens (a long prompt then does not stall them, nor through
     // the stage-0 gate the other wave). Only positions its KV pages hold: a sequence with its pages full is at a page
@@ -2371,6 +2368,7 @@ int main(int argc, char** argv) {
             T += (int)tk.size();
             nl += nlog;
             segs->push_back({ q, std::move(tk), nlog, 0, -1, sample && nlog > 0, q->fresh, prompt });
+            segs->back().chain_ok = chains(q, act.size());
             q->fresh = false;
         };
 
@@ -2415,7 +2413,8 @@ int main(int argc, char** argv) {
             if (q->toks.size() >= room)
                 continue;
 
-            const int nv = q->stand.empty() ? 1 + (int)q->more.size() : verify.count(q) ? verify[q] : 0;   // drafts to verify
+            const int nmore = chains(q, act.size()) ? (int)q->more.size() : 0;   // drafts to verify
+            const int nv = q->stand.empty() ? 1 + nmore : verify.count(q) ? verify[q] : 0;
             const bool draft = sample && q->draft >= 0 && nv > 0 && q->mtp_ok && q->slot < n2 && (int)act.size() <= mtp_streams() &&
                                q->toks.size() + 3 <= (size_t)qfn::CTX && q->toks.size() + 2 <= room;
             if (draft) {
@@ -2589,8 +2588,8 @@ int main(int argc, char** argv) {
                 pump.n_accept += g.acc - 1;
                 pump.all_draft += nd;
                 pump.all_accept += g.acc - 1;
-                if (g.acc <= nd)
-                    g.sq->sbuf = (g.sq->sbuf + g.acc) % nbuf;   // the state after its last kept token
+                if (g.acc <= nd)   // the state after its last kept token
+                    g.sq->sbuf = (g.sq->sbuf + g.acc) % sbuf_count(g.sq->slot, n2, std::min(n2, qfn::mtp_chain), nbuf);
             }
         }
 
@@ -3086,6 +3085,7 @@ int main(int argc, char** argv) {
         sfmt = cfg.choice("state_format");
         graph_max = cfg.i("graphs");
         slots = cfg.i("slots") > 0 ? cfg.i("slots") : auto_slots();
+        set_chain();
         set_n2();
         if (cfg.i("slots") <= 0)
             grow_slots();
@@ -3750,6 +3750,7 @@ int main(int argc, char** argv) {
                 q->pending.erase(q->pending.begin(), q->pending.begin() + n);
                 const int nlog = q->pending.empty() ? 1 : 0;
                 segs->push_back({ q, std::move(tk), nlog, 0, -1, nlog > 0, false, true });
+                segs->back().chain_ok = chains(q, act.size());
                 if (!q->pending.empty())
                     segs->back().follow = q->pending.front();
                 launch(w, segs, q->chain);

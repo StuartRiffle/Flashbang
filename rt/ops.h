@@ -26,15 +26,17 @@ constexpr int IHEADS = 4, IDIM = 128;   // indexer q heads (one k head), head si
 // a page's indexer region, one layer: KP raw keys, then KP / IBLK block keys, then each token's rotary position (3 floats)
 constexpr int IPAGE = (KP + KP / IBLK) * IDIM + 3 * KP;
 
-// The recurrent state (GDN state, conv tails, n-gram history) of the first n2 slots has nb buffers (MTP drafts): the
-// kernels also write the state after each of a segment's tokens from ckpt on, but its last, to the next buffers in
-// turn, so a step that keeps its first acc tokens of n continues from buffer (buf + acc) % nb (acc < n), a rejected
-// draft falling back to the state before it. Buffer index of slot s: s < n2 ? nb s + buf : n2 (nb - 1) + s.
+// The recurrent state (GDN state, conv tails, n-gram history) of the first n2 slots has more than one buffer (MTP
+// drafts): nb for the first nc of them (an MTP chain's), 2 for the rest. The kernels also write the state after each
+// of a segment's tokens from ckpt on, but its last, to the next buffers in turn, so a step that keeps its first acc
+// tokens of n continues from buffer (buf + acc) % (its buffers) (acc < n), a rejected draft falling back to the state
+// before it. Slot s's buffers: sbuf_count of them from sbuf_first.
 struct Meta {
     int T;      // tokens
     int nseg;   // segments
     int nlog;   // logit rows
-    int n2;     // slots with nb state buffers
+    int n2;     // slots with more than one state buffer
+    int nc;     // of them, the first ones with nb (the rest: 2)
     int nb;     // state buffers of such a slot (2: one draft a step)
 
     // per token
@@ -59,6 +61,14 @@ struct Meta {
     int npages;
     int page[MS * KPS];    // packed page tables; only npages entries travel to the GPU
 };
+
+__host__ __device__ inline int sbuf_count(int s, int n2, int nc, int nb) {
+    return s < nc ? nb : s < n2 ? 2 : 1;
+}
+__host__ __device__ inline size_t sbuf_first(int s, int n2, int nc, int nb) {
+    const size_t x = (size_t)nc * (nb - 2);   // the chain slots' extra buffers
+    return s < nc ? (size_t)s * nb : s < n2 ? 2 * (size_t)s + x : (size_t)s + n2 + x;
+}
 
 inline size_t meta_bytes(const Meta& m) {
     return offsetof(Meta, page) + (size_t)m.npages * sizeof(int);

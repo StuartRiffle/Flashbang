@@ -51,7 +51,8 @@ aligned with 16 bytes of readable tail padding.
   GEMV and decode instructions per byte set the speed.
 - GEMM time is flat for M = 9..128 (one 128-row tile). Flashbang therefore uses GEMV passes up to 16 rows (32 for
   outputs up to 4096 wide) and the MMA above (`qfn::Model::gemm`); Inkling uses the 32-row tiles for 9-32 rows
-  (`ink::Model::gemm`: 12 streams of Q4 on a 3090 at 280 W, 284 -> 309 tok/s).
+  (`ink::Model::gemm`: 12 streams of Q4 on a 3090 at 280 W, 284 -> 309 tok/s), the dense models for 5-32 rows
+  (`dense::Model::gemm`: the 27B Q4 at 8 streams with depth-3 MTP drafts, 29.5 -> 40.3 tok/s a stream).
 - GEMM is latency-bound: one 256-thread block per SM (128-row tiles), decode and MMA phases do not overlap. For full
   tiles, smaller tiles with two blocks per SM measured slower. For MoE groups of a few dozen rows they are faster:
   Inkling's prompt chunks give an expert 16 rows on average, and its grouped expert GEMM took 848 instead of 1405 us
