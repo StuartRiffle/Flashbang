@@ -3,6 +3,7 @@
 mod api;
 mod backend;
 mod catalog;
+mod chats;
 #[cfg(test)]
 mod checks;
 mod desktop;

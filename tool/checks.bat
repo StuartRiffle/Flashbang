@@ -44,4 +44,5 @@ python tool\check_model.py %OUT%\check_model.exe || exit /b 1
 %OUT%\check_fusion.exe || exit /b 1
 node tool\check_terminal.mjs || exit /b 1
 node tool\check_memory_ui.mjs || exit /b 1
+node tool\check_markdown.mjs || exit /b 1
 echo all checks passed

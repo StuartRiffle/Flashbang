@@ -60,6 +60,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/heap", post(heap_snapshot))
         .route("/tensor", post(tensor_sample))
         .route("/test", post(test_query))
+        .route("/chats", get(chats_get))
+        .route("/chats/{id}", get(chat_get).put(chat_put).delete(chat_delete))
+        .route("/chat/tokens", post(chat_tokens))
         .route(
             "/speed-test",
             get(speed_get).post(speed_start).delete(speed_stop),
@@ -185,19 +188,32 @@ async fn paths_post(State(app): State<Arc<App>>, request: JsonBody) -> Result<Js
     crate::paths::set(key, value).map_err(|e| ApiError::unavailable(e.to_string()))?;
     Ok(catalog_get(State(app)).await)
 }
-// the server settings (desktop.json): the port, and the model alias /v1/models lists
+// the server settings (desktop.json): the port, the model alias /v1/models lists, and the Chat page's history
 async fn server_get(State(app): State<Arc<App>>) -> Json<Value> {
     let model = app.backend.ready().ok().map(|(s, _)| s.model.clone());
     Json(json!({"port":crate::paths::port(), "serving":app.port.load(Ordering::Relaxed), "flag":app.port_flag,
-        "alias":crate::paths::alias().unwrap_or_default(), "model":model}))
+        "alias":crate::paths::alias().unwrap_or_default(), "model":model, "chat_history":crate::chats::enabled(),
+        "chats_dir":crate::chats::dir(), "chats_default":crate::paths::setting("chats_dir").is_none()}))
 }
-// an alias ("" for none); a port, served at once (requests in flight finish on the old one) unless --port holds it
+// an alias ("" for none); chat history on or off, its folder ("" for the default); a port, served at once (requests
+// in flight finish on the old one) unless --port holds it
 async fn server_post(State(app): State<Arc<App>>, request: JsonBody) -> Result<Json<Value>> {
     let request = body(request)?;
     let save = |key, value| crate::paths::set(key, value).map_err(|e| ApiError::unavailable(e.to_string()));
     if let Some(alias) = request.get("alias") {
         let alias = alias.as_str().ok_or_else(|| ApiError::bad("Expected an alias", "alias"))?.trim();
         save("model_alias", if alias == "current" { Value::Null } else { json!(alias) })?;
+    }
+    if let Some(on) = request.get("chat_history") {
+        let on = on.as_bool().ok_or_else(|| ApiError::bad("Expected true or false", "chat_history"))?;
+        save("chat_history", if on { json!(true) } else { Value::Null })?;
+    }
+    if let Some(dir) = request.get("chats_dir") {
+        let dir = dir.as_str().ok_or_else(|| ApiError::bad("Expected a folder", "chats_dir"))?.trim();
+        if !dir.is_empty() {
+            std::fs::create_dir_all(dir).map_err(|e| ApiError::bad(format!("Cannot use {dir}: {e}"), "chats_dir"))?;
+        }
+        save("chats_dir", if dir.is_empty() { Value::Null } else { json!(dir) })?;
     }
     if let Some(port) = request.get("port") {
         let port = port.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|&n| n > 0);
@@ -381,25 +397,7 @@ async fn chat_output(app: &App, request: Value) -> Result<Output> {
     .await
     .map_err(|e| ApiError::bad(e.to_string(), "messages"))?
     .map_err(|e| ApiError::bad(e.to_string(), "messages"))?;
-    let mut pictures = Vec::new();
-    for message in request["messages"].as_array().unwrap() {
-        if let Some(parts) = message["content"].as_array() {
-            for part in parts.iter().filter(|p| {
-                p.get("image").is_some() || p.get("image_url").is_some() || p["type"] == "image"
-            }) {
-                let maximum = meta["vision"].as_u64().unwrap_or(0) as usize;
-                if maximum == 0 {
-                    return Err(ApiError::bad(
-                        "no vision encoder in the backend",
-                        "messages",
-                    ));
-                }
-                pictures.push(vision::prepare(part, maximum, session.tokens.kind).await.map_err(|e| {
-                    ApiError::bad(format!("cannot read an image: {e}"), "messages")
-                })?);
-            }
-        }
-    }
+    let mut pictures = pictures(&request, &meta, session.tokens.kind).await?;
     let pad = session.tokens.kind.pad();
     if !pictures.is_empty() {
         if ids.iter().filter(|&&n| n == pad).count() != pictures.len() {
@@ -578,6 +576,88 @@ async fn chat_output(app: &App, request: Value) -> Result<Output> {
             "completion_tokens_details":{"reasoning_tokens":reasoning_tokens}}});
     });
     Ok(output)
+}
+
+// a chat request's images in prompt order, read and planned for the vision encoder
+async fn pictures(request: &Value, meta: &Value, kind: vision::Kind) -> Result<Vec<vision::Picture>> {
+    let mut pictures = Vec::new();
+    for message in request["messages"].as_array().unwrap() {
+        if let Some(parts) = message["content"].as_array() {
+            for part in parts.iter().filter(|p| {
+                p.get("image").is_some() || p.get("image_url").is_some() || p["type"] == "image"
+            }) {
+                let maximum = meta["vision"].as_u64().unwrap_or(0) as usize;
+                if maximum == 0 {
+                    return Err(ApiError::bad(
+                        "no vision encoder in the backend",
+                        "messages",
+                    ));
+                }
+                pictures.push(vision::prepare(part, maximum, kind).await.map_err(|e| {
+                    ApiError::bad(format!("cannot read an image: {e}"), "messages")
+                })?);
+            }
+        }
+    }
+    Ok(pictures)
+}
+
+// the tokens a chat request's prompt takes, its images' included, and the context: the Chat page's meter
+async fn chat_tokens(State(app): State<Arc<App>>, request: JsonBody) -> Result<Json<Value>> {
+    let request = body(request)?;
+    let (session, meta) = app.backend.ready()?;
+    let options = api::chat_options(&request, session.tokens.kind)?;
+    let tokens = session.tokens.clone();
+    let ids = tokio::task::spawn_blocking(move || tokens.encode(&tokens.render(options.messages, options.template)?))
+        .await
+        .map_err(|e| ApiError::bad(e.to_string(), "messages"))?
+        .map_err(|e| ApiError::bad(e.to_string(), "messages"))?;
+    let pad = session.tokens.kind.pad();
+    let images: usize = pictures(&request, &meta, session.tokens.kind).await?.iter().map(|p| (p.nx * p.ny) as usize).sum();
+    Ok(Json(json!({"tokens":ids.iter().filter(|&&n| n != pad).count() + images, "context":meta["ctx"]})))
+}
+
+// the Chat page's saved chats (chats.rs), only while chat_history is on
+fn history() -> Result<std::path::PathBuf> {
+    if !crate::chats::enabled() {
+        return Err(ApiError { status: StatusCode::CONFLICT, ..ApiError::bad("Chat history is off", "") });
+    }
+    Ok(crate::chats::dir())
+}
+async fn chats_get() -> Json<Value> {
+    let (on, dir) = (crate::chats::enabled(), crate::chats::dir());
+    let list = if on {
+        let dir = dir.clone();
+        tokio::task::spawn_blocking(move || crate::chats::list(&dir)).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Json(json!({"enabled":on, "dir":dir, "chats":list}))
+}
+async fn chat_get(Path(id): Path<String>) -> Result<Response> {
+    let dir = history()?;
+    let bytes = tokio::task::spawn_blocking(move || crate::chats::read(&dir, &id))
+        .await
+        .map_err(|e| ApiError::unavailable(e.to_string()))?
+        .map_err(|e| ApiError { status: StatusCode::NOT_FOUND, ..ApiError::bad(format!("{e:#}"), "id") })?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+}
+async fn chat_put(Path(id): Path<String>, request: JsonBody) -> Result<Json<Value>> {
+    let chat = body(request)?;
+    let dir = history()?;
+    let bytes = tokio::task::spawn_blocking(move || crate::chats::write(&dir, &id, chat))
+        .await
+        .map_err(|e| ApiError::unavailable(e.to_string()))?
+        .map_err(|e| ApiError::bad(format!("{e:#}"), ""))?;
+    Ok(Json(json!({"ok":true, "bytes":bytes})))
+}
+async fn chat_delete(Path(id): Path<String>) -> Result<Json<Value>> {
+    let dir = history()?;
+    tokio::task::spawn_blocking(move || crate::chats::delete(&dir, &id))
+        .await
+        .map_err(|e| ApiError::unavailable(e.to_string()))?
+        .map_err(|e| ApiError::bad(format!("{e:#}"), "id"))?;
+    Ok(Json(json!({"ok":true})))
 }
 
 fn delta(reasoning: &str, content: &str, calls: Vec<Value>) -> Value {
@@ -1198,6 +1278,8 @@ fn asset(name: &str) -> Response {
         "index.html",
         "app.js",
         "brand.js",
+        "chat.js",
+        "markdown.js",
         "kvmap.js",
         "memory.js",
         "models.js",

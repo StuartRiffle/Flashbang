@@ -45,8 +45,9 @@ You need Windows 10 or 11 and a CUDA-compatible GPU.
 3. Once the model is loaded, point your client at `http://127.0.0.1:11434/v1`. Any API key works. Use `current` as the
    model name, and it will keep working when you switch models.
 
-Settings, logs and downloaded models live in `%LOCALAPPDATA%\Flashbang`. Models can be kept on another drive (Model
-page, Storage). The app updates itself when a new release comes out.
+Settings, logs, downloaded models and saved chats live in `%LOCALAPPDATA%\Flashbang`. Models can be kept on another
+drive (Model page, Storage), and chats in another folder (Settings, Server). The app updates itself when a new release
+comes out.
 
 ## Using the API
 
@@ -71,6 +72,9 @@ These endpoints are available:
 - Long contexts, up to a million tokens on models that support it.
 - A dashboard with a live timeline of every GPU and CPU thread, memory use, the KV cache, live views of each
   conversation, a speed test, and every engine setting.
+- A Chat page in the dashboard for quick questions and to see that a model works: images and text files as
+  attachments, how full the context is, and, with chat history turned on in Settings, saved chats to resume or delete
+  (a JSON file each, its attachments inside; off by default).
 
 ## The code
 

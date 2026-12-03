@@ -586,7 +586,14 @@ tokens.
   `%LOCALAPPDATA%\Flashbang`, which updates and uninstalls leave alone. The models folder is `models_dir`, else
   `FLASHBANG_MODEL_PATH`, else `.cache/flashbang/models` in the home folder (the engine looks there for a `model`
   given as a file name alone, and the tools default to it). `models_dir` and `kv_dir` (passed to the engine as
-  `--kv-dir`) are set on the Model page, `port` and `model_alias` on the Settings page's Server card (`/server`).
+  `--kv-dir`) are set on the Model page, `port`, `model_alias`, `chat_history` and `chats_dir` on the Settings
+  page's Server card (`/server`).
+- **Saved chats** (`fe/src/chats.rs`): while `chat_history` is on (off by default; the Chat page and the Server card
+  switch it), the Chat page saves each chat as `<id>.json` in `chats_dir`, else `chats` in the data folder: its
+  options, its messages and their attachments (images as data URLs, text files as text), the whole file written again
+  through a `.part` file after each change. `/chats` lists them (title, time, message count; a JSON file without a
+  `messages` list is not a chat), `/chats/<id>` reads, writes (PUT) and deletes them; ids are letters, digits, `-`
+  and `_`. With history off these refuse (409) and nothing is read or written.
 - **Port**: the API and dashboard are served on 127.0.0.1 at `port` (11434 by default; `--port` overrides it for a
   run). A new port from the Settings page is bound at once (or refused, if it is taken), the old listener closes and
   finishes its requests in flight, and the page moves to the new one; under `--port` it is only saved.
@@ -627,8 +634,9 @@ tokens.
   carry the reasoning as `reasoning_text`, and as `encrypted_content` when `include` asks, base64 and not secret,
   read back from a later request's input), `/v1/completions` (with
   `suffix`: fill-in-the-middle), `/infill` (llama.cpp), `/v1/models`, `/health`; control: `/engine`, `/settings`,
-  `/server`, `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI); any
-  other path is a JSON 404 naming it. No grammar constraints, logprobs or `n > 1`. `/v1/models` lists the loaded package's name and `model_alias`
+  `/server`, `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI),
+  `/chats` (saved chats, above), `/chat/tokens` (a chat request's prompt tokens, its images' included, and the
+  context: the Chat page's meter); any other path is a JSON 404 naming it. No grammar constraints, logprobs or `n > 1`. `/v1/models` lists the loaded package's name and `model_alias`
   (`current` by default, empty for none), which names whichever model is loaded; a request's `model` selects
   nothing, every request goes to the loaded model, and replies carry its name.
 - **Reasoning budget** (`api::reasoning_budget`, `Seq::think`): a share of the output limit by reasoning effort (the
@@ -654,10 +662,20 @@ tokens.
   "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars, budgets
   and DRAM caches; redrawn once a second), Model (a row per model with a cell per package: size colored by fit,
   installed, loaded or a download's progress; the selected package's details and actions: download, cancel,
-  resume, load, unload, delete; folders; updates), Tensors (tensor viewer), Settings (with the front end's Server
-  card: port, model alias). During startup the conductor keeps the telemetry going while a helper thread runs the
+  resume, load, unload, delete; folders; updates), Chat (below), Tensors (tensor viewer), Settings (with the front
+  end's Server card: port, model alias, chat history and its folder). During startup the conductor keeps the telemetry going while a helper thread runs the
   long phases (`expert_preload_all`'s reads, a span per expert on the IO rows; building the stages), so the timeline
   moves. Telemetry arrives batched over `/ws?batch=1`.
+- **Chat page** (`ui/chat.js`, `ui/markdown.js`): a conversation with the loaded model over `/v1/chat/completions`
+  (streamed; Stop drops the request, which cancels it), for quick questions and to see that a model works. Each chat
+  has its own system prompt, reasoning effort and temperature. Attachments, by the button, pasting or dropping: PNG,
+  JPEG, GIF, WebP and BMP images up to 20 MB (data URLs; they need `vision`) and UTF-8 text files up to 1 MB (in the
+  message as a fenced block after the file's name). Replies are Markdown built as DOM nodes, never HTML (links only
+  http(s) and mailto; an image is a link, nothing is fetched); the reasoning folds above the reply, and a line below
+  gives the model, tokens, tokens / s and the time to the first token. Any message can be deleted (with undo) and the
+  last one regenerated or answered. The context meter is `/chat/tokens` of the conversation as the next request would
+  send it (smaller than the last reply's usage when the template drops earlier turns' reasoning), plus the reply's
+  tokens while it streams. Saved chats: above.
 - **Tray** (`fe/src/desktop/windows.rs`, Windows): a menu that loads the installed packages that have loaded here
   before (`loaded` in `desktop.json`, kept when one first gets ready) and opens the dashboard's Model page for the
   others (and an update when there is one), and a status window with the last 10 s of tokens / s, expert cache hits
@@ -695,5 +713,5 @@ caches, context, formats): a split or KV page count tuned for QFN can keep a den
   `--mode test` teacher-forces them and counts argmax agreement. Misses with small logit gaps are near-ties
   (int8 activation rounding, CPU/GPU expert split); bugs miss early, often, with large gaps.
 - `tool/checks.bat`: unit checks of attention/YaRN/indexer, graphs, kernel fusion, sampling, expert exchanges and
-  schedules, heap accounting, ZIP loading, CPU GEMM dispatch, shared memory, terminal and memory-planner JS.
-  `cd fe && cargo test --release` covers the front end.
+  schedules, heap accounting, ZIP loading, CPU GEMM dispatch, shared memory, terminal, memory-planner and chat
+  Markdown JS. `cd fe && cargo test --release` covers the front end.

@@ -3,7 +3,7 @@
 // out, so a new default reaches it). Restart settings apply after "Restart engine"; drain ones rebuild the memory
 // between steps (a dense model restarts for them too). The Memory page owns the budgets and DRAM caches; a few
 // developer knobs are only in the file and on the command line. The Server card holds the front end's own settings
-// (/server: the port and the model alias), there with or without an engine. With no engine running (none loaded, or
+// (/server: the port, the model alias, the Chat page's history and its folder), there with or without an engine. With no engine running (none loaded, or
 // it stopped) the front end still serves and saves the settings; a stopped engine's banner gives its reason and the
 // settings changed since it last ran, with Undo and restart.
 import { st, fmtBytes } from "./state.js";
@@ -101,11 +101,33 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
       r.append(lab, ctl);
       return r;
     };
+    const history = el("button", `switch${s.chat_history ? " on" : ""}`);
+    history.setAttribute("role", "switch");
+    history.setAttribute("aria-checked", String(s.chat_history));
+    history.setAttribute("aria-label", "Chat history");
+    history.onclick = () => server({ chat_history: !s.chat_history });
+    const folder = el("div", "stack"), picks = el("div", "inline"), change = el("button", "", "Change…");
+    change.onclick = async () => {
+      try {
+        const r = await (await fetch("/pick-folder", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ start: s.chats_dir }) })).json();
+        if (r.path) server({ chats_dir: r.path });
+      } catch { say("The front end did not answer", true); }
+    };
+    picks.append(change);
+    if (!s.chats_default) {
+      const reset = el("button", "", "Default");
+      reset.onclick = () => server({ chats_dir: "" });
+      picks.append(reset);
+    }
+    folder.append(el("code", "set-folder", s.chats_dir), picks);
     document.getElementById("set-server-rows").replaceChildren(
       line("Port", ports, s.flag ? `This run serves on ${s.serving}, set by --port; a change here is saved for when the app starts without it.`
         : `The API (http://127.0.0.1:${s.serving}/v1 for coding clients) and this dashboard. A change moves both at once: requests in flight finish on the old port, this page follows, and clients need the new address. Default: 11434.`),
       line("Model alias", alias, `A second name /v1/models lists for the loaded model, whichever it is (now ${s.model || "none: no model loaded"}), ` +
-        "so a client set up with it keeps working when the model changes. Requests go to the loaded model whatever name they give. Empty: no alias. Default: current."));
+        "so a client set up with it keeps working when the model changes. Requests go to the loaded model whatever name they give. Empty: no alias. Default: current."),
+      line("Chat history", history, "Saves every chat on the Chat page as a JSON file, its images and files inside, to resume or delete there. " +
+        "Off: a chat lasts as long as the page. Default: off."),
+      ...(s.chat_history ? [line("Chat folder", folder, "One JSON file per chat; chats already in the old folder stay there. Default: chats in the data folder.")] : []));
   }
 
   // undo: first the settings the stopped engine last ran with

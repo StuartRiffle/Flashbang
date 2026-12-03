@@ -6,6 +6,14 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- A Chat page in the dashboard, for quick questions and to see that a model works: streamed replies with their
+  reasoning, images and text files as attachments, a per-chat system prompt, reasoning effort and temperature, a
+  meter of how full the context is, and messages that can be deleted or regenerated. With **Chat history** on
+  (Settings, Server; off by default) each chat is saved as a JSON file with its attachments inside, in the `chats`
+  folder of the data folder or one of your choosing, and the page lists them to resume or delete.
+
 ### Changed
 
 - The tray's menu and the status window's Model button no longer list every installed package: they offer the

@@ -23,5 +23,6 @@ rt/fbref
 fe/target/
 fe/flashbang-desktop
 /desktop.json
+/chats/
 /catalog.json
 dist/
