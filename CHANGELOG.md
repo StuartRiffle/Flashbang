@@ -15,6 +15,13 @@ settings, packages or the engine protocol.
 - Inkling drafts at every load by default (`mtp_streams` 0 means 64 for it, as for the dense models; its drafts still
   run only while they pay): 16 concurrent streams decode 7-13% faster.
 
+### Fixed
+
+- While streams ran the timeline flickered (since 0.4.1): its clock carried on between telemetry batches past the
+  newest data, so the right of the window stayed blank until the next batch filled it, and the busy shares beside
+  the rows rose and fell with it. The view trails the telemetry by 100 ms instead of 30, longer than the gaps between
+  batches.
+
 ## [0.5.0] - 2026-12-02
 
 ### Added

@@ -1,0 +1,9 @@
+model,engine,1,2,4,8,16,32
+QFN Q3,Flashbang,124,182,251,315,347,385
+QFN Q3,Strata,154,174,224,296,338,157
+QFN Q3,llama.cpp,35,41,45,45,46,88
+27B Q4,Flashbang,82,150,254,445,691,925
+27B Q4,llama.cpp,82,145,255,351,227,412
+Inkling Q4,Flashbang,164,272,348,403,515,582
+Inkling Q4,Strata,64,84,126,178,249,289
+Inkling Q4,llama.cpp,25,39,59,75,59,97
