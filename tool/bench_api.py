@@ -1,40 +1,31 @@
-# Throughput through an OpenAI-compatible server (Flashbang's front end or llama-server), the same requests for
-# both: N concurrent streamed /v1/completions of a text prompt, greedy, each its own (no shared prefix to reuse).
-# Prints each stream's time to first token and decode rate, then one JSON line: aggregate generation rate, median
-# first token and decode rate, prompt tokens.
-#   python tool/bench_api.py --url http://127.0.0.1:11434 --n 1|8|32 [--max-tokens 256] [--prompt-file f --prompt-chars N]
-import argparse, asyncio, json, statistics, time
+# Throughput through an OpenAI-compatible server (Flashbang's front end, llama-server, or another engine), the same
+# requests for all: N concurrent streamed /v1/chat/completions of coding requests (tool/coding_prompts.py: a file
+# excerpt and a task, about 1.2K prompt tokens), greedy, thinking off, each its own (a run tag leads every prompt, so
+# no prefix is reused across runs). Prints each stream's time to first token and decode rate, then one JSON line per
+# stream count: aggregate generation rate (prefill included), the rate while every stream decodes, median first token
+# and decode rate, prompt tokens.
+#   python tool/bench_api.py --url http://127.0.0.1:11434[,<url>...] --n 1,2,4,8,16,32 [--max-tokens 512] [--label x --out f.jsonl]
+import argparse, asyncio, json, random, statistics, time
 import aiohttp
+from coding_prompts import coding_prompt
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--url", default="http://127.0.0.1:11434")
-ap.add_argument("--n", type=int, default=1, help="concurrent streams")
-ap.add_argument("--max-tokens", type=int, default=256)
-ap.add_argument("--prompt-file", help="a long text to start each prompt with (prefill), instead of a short request")
-ap.add_argument("--prompt-chars", type=int, default=0, help="--prompt-file: its first this many characters (0: all)")
+ap.add_argument("--url", default="http://127.0.0.1:11434", help="a comma-separated list deals the streams over several servers")
+ap.add_argument("--n", default="1", help="concurrent streams, a comma-separated list runs each in turn")
+ap.add_argument("--max-tokens", type=int, default=512)
+ap.add_argument("--model", default="current")
 ap.add_argument("--label", default="")
+ap.add_argument("--out", help="append each stream count's JSON line to this file")
 a = ap.parse_args()
 
-TOPICS = ["a cat who runs a tiny bakery", "a lighthouse keeper's cat", "a cat who learns to sail", "a cat detective in Paris",
-          "a cat living on a space station", "a cat and a very old tortoise", "a cat who collects buttons", "a cat orchestra",
-          "a cat who is afraid of mice", "a cat mayor of a small town", "a cat who writes letters", "a cat at the opera"]
-long_text = open(a.prompt_file, encoding="utf-8").read() if a.prompt_file else ""
-if a.prompt_chars:
-    long_text = long_text[:a.prompt_chars]
 
-
-def prompt(i):   # distinct from its first token: request i's number leads
-    head = f"Request {i}. "
-    if long_text:
-        return head + long_text + "\n\nSummarize the text above in a few paragraphs.\n\n"
-    return head + f"Here is a long, rambling story about {TOPICS[i % len(TOPICS)]}.\n\n"
-
-
-async def one(s, i, t0):
-    body = {"model": "x", "prompt": prompt(i), "max_tokens": a.max_tokens, "temperature": 0, "stream": True,
-            "stream_options": {"include_usage": True}}
-    first, n, usage = None, 0, None
-    async with s.post(f"{a.url}/v1/completions", json=body) as r:
+async def one(s, i, tag, t0):
+    body = {"model": a.model, "messages": [{"role": "user", "content": coding_prompt(i, tag)}],
+            "max_tokens": a.max_tokens, "temperature": 0, "stream": True, "stream_options": {"include_usage": True},
+            "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}}
+    first, n, usage, times = None, 0, None, []
+    urls = a.url.split(",")
+    async with s.post(f"{urls[i % len(urls)]}/v1/chat/completions", json=body) as r:
         if r.status != 200:
             raise RuntimeError(f"HTTP {r.status}: {await r.text()}")
         async for line in r.content:
@@ -43,26 +34,45 @@ async def one(s, i, t0):
                 continue
             d = json.loads(line[6:])
             usage = d.get("usage") or usage
-            if any(c.get("text") for c in d.get("choices", [])):
+            if any(c.get("delta", {}).get(k) for c in d.get("choices", []) for k in ("content", "reasoning_content", "reasoning")):
                 first = first or time.time()
+                times.append(time.time() - t0)
                 n += 1
     end = time.time()
     gen = (usage or {}).get("completion_tokens") or n
     return dict(ttft=first - t0 if first else -1, gen=gen, end=end - t0, prompt=(usage or {}).get("prompt_tokens", 0),
-                rate=(gen - 1) / (end - first) if first and end > first and gen > 1 else 0)
+                rate=(gen - 1) / (end - first) if first and end > first and gen > 1 else 0, usage=usage is not None,
+                times=times)
 
 
-async def main():
+def all_decoding(res):   # tokens a second while every stream decodes: from the last first token to the first last one
+    res = [r for r in res if r["times"]]   # (of a reply that ran to max_tokens: one that ended early ends no window)
+    if not res:
+        return None
+    full = [r["times"][-1] for r in res if r["gen"] >= a.max_tokens]
+    lo, hi = max(r["times"][0] for r in res), min(full or [r["times"][-1] for r in res])
+    if hi - lo < 1:
+        return None
+    return round(sum(sum(lo < t <= hi for t in r["times"]) * r["gen"] / len(r["times"]) for r in res) / (hi - lo), 2)
+
+
+async def run(n):
+    tag = f"{random.getrandbits(48):012x}"
     t0 = time.time()
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6 * 3600)) as s:
-        res = await asyncio.gather(*(one(s, i, t0) for i in range(a.n)))
+        res = await asyncio.gather(*(one(s, i, tag, t0) for i in range(n)))
     dt = max(r["end"] for r in res)
     for i, r in enumerate(res):
         print(f"stream {i}: {r['prompt']} prompt tokens, first token {r['ttft']:7.2f} s, {r['gen']} tokens, {r['rate']:6.2f} tok/s")
-    out = dict(label=a.label, n=a.n, prompt_tokens=statistics.median(r["prompt"] for r in res),
+    out = dict(label=a.label, n=n, prompt_tokens=statistics.median(r["prompt"] for r in res),
                ttft_s=round(statistics.median(r["ttft"] for r in res), 2), decode_tok_s=round(statistics.median(r["rate"] for r in res), 2),
-               aggregate_tok_s=round(sum(r["gen"] for r in res) / dt, 2), wall_s=round(dt, 1), tokens=sum(r["gen"] for r in res))
-    print(json.dumps(out))
+               aggregate_tok_s=round(sum(r["gen"] for r in res) / dt, 2), decoding_tok_s=all_decoding(res), wall_s=round(dt, 1),
+               tokens=sum(r["gen"] for r in res), usage=all(r["usage"] for r in res))
+    print(json.dumps(out), flush=True)
+    if a.out:
+        with open(a.out, "a") as f:
+            f.write(json.dumps(out) + "\n")
 
 
-asyncio.run(main())
+for n in map(int, a.n.split(",")):
+    asyncio.run(run(n))
