@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-02
+
 ### Added
 
 - Chained MTP drafts for the dense models (Qwen3.8 27B, Qwen3.5 9B): with `mtp_depth` 2-4 the MTP layer drafts up to
