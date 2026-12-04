@@ -42,7 +42,7 @@ three times a token, with window and global attention and short convolutions (2.
 
 | arch | code | models | shape |
 |---|---|---|---|
-| `Arch::QFN` (`qwen4exp`) | `rt/qfn.h` | Qwen3.8 Flash Next | compile time: `model/qwen-3.8-flash-next.h`, namespace `qfn` |
+| `Arch::QFN` (`qwen4exp`) | `rt/qfn.h` | Qwen3.8 Flash Next, Qwen4 35B A3B | compile time: a shape struct per model (`qfn::Flash` in `model/qwen-3.8-flash-next.h`, `qfn::A3B` in `model/qwen-4-35b-a3b.h`) for `qfn::ModelT` / `PipeT` and the shaped ops of `rt/ops.cu` (instantiated for each) |
 | `Arch::DENSE` (`qwen35`) | `rt/dense.h` | Qwen3.8 27B, Qwen3.5 9B | runtime globals in `dn::`, set once by `dn::shape(info->shape)` before any Model exists |
 | `Arch::DSF` (`deepseek41`) | `rt/dsf.h`, `rt/dsf.cu`, `rt/dsf_vision.h` | DeepSeek V4.1 Flash 1017 | compile time: `model/deepseek-v4.1-flash.h`, namespace `dsf`; the attention layout from the package |
 | `Arch::INK` (`inkling2_loop`) | `rt/ink.h`, `rt/ink.cu`, `rt/ink_vision.h` | Inkling 2 Mini | compile time: `model/inkling-2-mini.h`, namespace `ink` |
@@ -50,14 +50,18 @@ three times a token, with window and global attention and short convolutions (2.
 The dense path reuses QFN's `Seq`, `Seg`, `Wt`, sampling and step machinery; it has no experts, n-grams or
 hyper-connections, and one wave per GPU by default. DSF reuses the same and QFN's expert machinery (`ExpertCacheT`
 shaped by its model: residency, promotions, DRAM caches, CPU expert jobs) and n-gram row cache. The conductor's body
-in `main()` is a generic lambda over an arch traits type (`QfnArch`, `DsfArch`, `InkArch`: the stage types, the shape,
-a few sizes), so QFN and the dense models compile to the same code as before. INK reuses DSF's pattern (stages of
+in `main()` is a generic lambda over an arch traits type (`QfnArchT<shape>`, `DsfArch`, `InkArch`: the stage types, the
+shape, a few sizes), so QFN and the dense models compile to the same code as before. INK reuses DSF's pattern (stages of
 layers, its experts all resident, positional state) and its DSpark conductor paths.
 
 ### 2.1 QFN forward pass
 
 48 layers, width 2560, vocab 248320, native context 262144. All stored norm weights already include the "+1" of
-zero-centered RMSNorm (plain `x / rms(x) * w`), except the GDN norm. `ssm_a` is stored as `-exp(A)`.
+zero-centered RMSNorm (plain `x / rms(x) * w`), except the GDN norm. `ssm_a` is stored as `-exp(A)`. Qwen4 35B A3B is
+the same with 40 layers, width 2048, a rank-256 GR bottleneck, 32 GDN v heads, 16 attention q heads (GQA 8:1), 256
+experts (top 8) of FF 512, n-gram rows of 128 and native context 1048576; its GGUFs fuse three pairs (llama.cpp's
+merged tensors), which the engine reads as row views (`ModelT::part`): `attn_qkv_gate` [qkv | z], `ssm_beta_alpha`
+[β | α], `hc_*_down_inject` [down | inject].
 
 ```
 R_c = E[tok]                         4 residual branches c (hyper-connections): R is 4 x 2560 = 10240 floats a token
@@ -92,7 +96,10 @@ Ngram:   mix_2 = t0·m0 ^ t1·m1; mix_3 = mix_2 ^ t2·m2 (m = ple.layer_multipli
 
 MTP (separate `mtp.manifest.txt` in the package): `R'_c = W_fh RMSNorm(R)_c + W_fe RMSNorm(E[next])`, one attention
 and one MoE sublayer (every expert resident) through GR read/write, then the GR mixer and the main lm head. The draft
-is its argmax over an optional subset of the vocabulary (`draft_vocab.bin`).
+is its argmax over an optional subset of the vocabulary (`draft_vocab.bin`). Qwen4 35B's is its nextn layer blk.40 in
+the text manifest (llama.cpp's `graph_mtp`): `R'_c = W_eh [RMSNorm(E[next]; enorm) | RMSNorm(R_c; hnorm_c)]` per
+branch, the same two sublayers with blk.40's weights (its experts, gate and up apart, placed with the dense weights on
+the last GPU while it drafts: `TensorCache::nextn`), the mixer `nextn.hc_head_*`.
 
 Sizes that drive the design: dense weights 3.4 GiB; routed experts 46.8 GiB (1.4-2.5 MiB per expert per layer, one
 format per layer); n-gram table 26.8 GiB (90 B rows, 16 a token); GDN state 113 MiB a sequence in f32 (57 in bf16),
@@ -240,11 +247,13 @@ token, 2-D rotary embedding, GELU), a 2 x 2 merge and a GELU MLP to 2304.
 
 One stored (uncompressed) ZIP64 per model and quant, `<stem>-<Q2|Q3|Q4>.flashbang.zip`, built by
 `tool/model_zip.py` from pinned GGUFs (`tool/model_sources.json`, a recipe per model and quant): `manifest.txt` (one
-line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte boundaries, `mtp.manifest.txt` (QFN; DSF's
-DSpark drafter with its tensors under `mtp.`), `vision.manifest.txt`, `draft_vocab.bin` (QFN), tokenizer, chat
-template, generation config (a recipe may bring its own assets), the base model's `LICENSE`, provenance. Each model's
-quants share its vision encoder and MTP layer; QFN's share the n-gram table. A GGUF's first shard also loads directly
-(`--model <name>-00001-of-0000N.gguf`, development only: no MTP, vision or front end assets).
+line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte boundaries, `mtp.manifest.txt` (Flash
+Next; DSF's DSpark drafter with its tensors under `mtp.`; the dense models' and the 35B's MTP layer is the text's nextn
+layer), `vision.manifest.txt`, `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
+config (a recipe may bring its own assets), the base model's `LICENSE`, provenance. Each model's quants share its
+vision encoder and MTP layer; Flash Next's and the 35B's each share their n-gram table (the GGUFs' second shard). A
+GGUF's first shard also loads directly (`--model <name>-00001-of-0000N.gguf`, development only: no MTP, vision or front
+end assets).
 `tool/model_publish.py` puts them in the app's catalog (`fe/catalog.json`: URL at a pinned revision, size, SHA-256,
 the bytes that want RAM or VRAM) and onto the Hugging Face Hub, a public repository per model with a `.torrent` per
 package whose web seed is the Hub. The engine reads tensor ranges in place (`rt/zip.h`, `rt/model.h`), never extracts.
@@ -414,9 +423,9 @@ loop:
   the drafts after the first only in a chain slot while at most `mtp_chain_streams` streams run, and a step with more
   draft rows than that runs the first level alone. New sequences take the lowest free slot, so the chain slots go
   first.
-- **Lighter MTP** (QFN, opt-in, output unchanged: drafts are verified): `mtp_q8` uses Q8_0 copies of the MTP layer's
-  bf16 matrices (not the K = 320 hyper-connection ones), `mtp_head_q4` a Q4_0 copy of the draft head, both made at load
-  from the package. The draft argmax over the vocabulary runs in many blocks a row (`ARGMAX_SCRATCH`).
+- **Lighter MTP** (QFN, opt-in, output unchanged: drafts are verified): `mtp_q8` uses Q8_0 copies of Flash Next's MTP
+  layer's bf16 matrices (not the K = 320 hyper-connection ones), `mtp_head_q4` a Q4_0 copy of the draft head, both
+  made at load from the package. The draft argmax over the vocabulary runs in many blocks a row (`ARGMAX_SCRATCH`).
 
 Modes: `serve` (front end), `test` (goldens), `bench` (no front end), `kbench` (one GPU op at a time), `vision` (an
 image's embeddings), `models` (the model list). test, bench and kbench exit through `std::_Exit`: lane threads are
@@ -442,14 +451,16 @@ or the front end.
 ### 6.2 Dense weights (`rt/tcache.h`)
 
 Placed on the GPU of their layer (the head on the last), loaded by IO jobs through a pinned ring, verified against
-the file (head and tail of each tensor). `token_embd` stays in host memory: the CPU embeds.
+the file (head and tail of each tensor). `token_embd` stays in host memory: the CPU embeds. A QFN model's nextn MTP
+layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (`TensorCache::nextn`).
 
 ### 6.3 Expert cache (`rt/experts.h`, QFN)
 
 - **Residency**: after the split is fixed, each GPU's expert capacity is filled greedily with the hottest experts of
-  its layers, from routing counts saved in `expert-stats.bin` (next to the model, or `stats`; an installed app copies
-  the ones it ships there before QFN first loads, `installer/expert-stats.bin`). Per layer a slab of
-  fixed-size slots (one format per layer), `slot[expert]` and its device copy `dslot`.
+  its layers, from routing counts saved in `expert-stats.bin` (Flash Next's; another model's `expert-stats-<id>.bin`)
+  next to the model, or `stats`; an installed app copies the ones it ships there before QFN first loads,
+  `installer/expert-stats.bin`. Per layer a slab of fixed-size slots (one format per layer), `slot[expert]` and its
+  device copy `dslot`.
 - **cpu policy** (default): misses compute on the CPU. Residency follows a score per (layer, expert): the CPU time a
   resident copy saves, one read of its weights in every step that uses it plus 0.45 of that per routed row (a
   prefill miss of about 9 rows costs about 5 reads, a decode miss 1.5), fading with a half-life of 32 decode steps'
@@ -627,7 +638,12 @@ tokens.
   `reasoning_content`, images, Qwen XML/JSON, DeepSeek DSML (also the plain inner tags it sometimes writes) and
   Inkling JSON tool calls with their arguments streamed as they come, stable indices; Inkling's turn is message blocks, its thinking blocks the reasoning and its text
   blocks the content; `reasoning_effort` none is its least effort, which still thinks: its model card says so, and
-  kept from a thinking block, or given an empty one, it writes its reasoning as the answer or opens another),
+  kept from a thinking block, or given an empty one, it writes its reasoning as the answer or opens another; Qwen4's
+  template, known by its generation prompt with thinking off ending `<think></think>`, takes low, high, xhigh and off:
+  none and minimal are off, medium is high, and its turns are compact, `<think>reasoning</think>answer`; sampling
+  values a request leaves out, or sets to null, are its model card's recommendation for thinking or not, as the
+  prompt opens the reasoning or not, without a presence penalty (it costs the plain sampling path and MTP chains),
+  else the server's: temperature 1, top-p 0.95, top-k 20, no penalties (`api::recommended`)),
   `/v1/responses` (`fe/src/responses.rs`: the request becomes
   a chat request and chat's output becomes the response's items and stream events, so every model works as on
   chat; stateless: `store` is false and `previous_response_id` is refused; function tools only; reasoning items

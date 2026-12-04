@@ -2,7 +2,8 @@
 // QFN 3.8 on the runtime: pipeline stages (a layer range per GPU: dense path with fbcu GEMMs + rt/ops.cu, routing,
 // the resident experts), CPU or uploaded experts on cache misses, embedding and n-gram reads on the IO lane. A step is
 // a batch of segments (token runs of sequences, each with a state slot) for one wave; each wave has its own
-// workspaces, the slots are shared. Same math as rt/ref.cpp (RUNTIME.md 2.1).
+// workspaces, the slots are shared. Same math as rt/ref.cpp (RUNTIME.md 2.1). ModelT and PipeT take a model's shape
+// (model/qwen-*.h: Flash, A3B); Model and Pipe are Qwen3.8 Flash Next's.
 #define FB_ISA FB_SCALAR
 #define FB_NS fbm
 #include "../src/std.h"
@@ -19,6 +20,7 @@
 #include "vision.h"
 #include "../cuda/fbcu.h"
 #include "../model/qwen-3.8-flash-next.h"
+#include "../model/qwen-4-35b-a3b.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -28,7 +30,7 @@
 
 namespace qfn {
 
-// the model's shape: model/qwen-3.8-flash-next.h
+// the models' shapes: model/qwen-3.8-flash-next.h (Flash), model/qwen-4-35b-a3b.h (A3B)
 
 // the step's limits
 constexpr int TMAX = MT;   // tokens per step
@@ -153,8 +155,8 @@ struct Sampling {
 // (its tokens are then in toks)
 struct Chain {
     std::mutex mu;
-    bool done[NL + 3] = {};
-    Job* wait[NL + 3] = {};
+    bool done[64] = {};   // (any model's layers + 3)
+    Job* wait[64] = {};
 
     void signal(int i) {
         Job* j;
@@ -247,7 +249,7 @@ struct Seq {
     vector<int> partial;      // tokens that end inside a character, ascending: the budget is not spent after one
     unordered_map<int, int> generated;
     vector<pair<int, float>> bias;
-    int nv = NV;   // its model's vocabulary (a logits row)
+    int nv = Flash::NV;   // its model's vocabulary (a logits row)
 
     // its next step's rows sample from their best k logits with nothing adjusting them (adjust returns them as they are)
     bool plain(int k) const {
@@ -360,7 +362,13 @@ struct Seg {
 // One wave's view of one pipeline stage: layers l0 .. l1 - 1 on one GPU (the first stage also embeds, the last runs
 // the head and the MTP layer). Workspace and staging are per wave; the sequence state (nslot slots) belongs to wave
 // 0's Model, the other waves' Models share it.
-struct Model {
+template <class Sh> struct ModelT {
+    using Model = ModelT;
+    static constexpr int D = Sh::D, NB = Sh::NB, DR = Sh::DR, HR = Sh::HR, NL = Sh::NL, NE = Sh::NE, TOPK = Sh::TOPK, FF = Sh::FF;
+    static constexpr int QKV = Sh::QKV, GV = Sh::GV, GD = Sh::GD, AH = Sh::AH, AKV = Sh::AKV, AD = Sh::AD, NV = Sh::NV, NG = Sh::NG;
+    static constexpr int ED = Sh::ED;
+    using ExpertCache = ExpertCacheT<NL, NE, FF, D>;
+
     // a layer's dense weights (the resident experts are in ExpertCache)
     struct Layer {
         Wt attn_hc[4], ffn_hc[4];   // GR read / inject of the mixer and of the FFN: [norm, down, up, inject]
@@ -390,15 +398,16 @@ struct Model {
         Wt ple_norm_conv, ple_conv;   // the conv's input RMSNorm, the conv (kernel 4, dilation 3)
     };
 
-    // the MTP layer: input projections, one attention and one MoE sublayer, the mixer ahead of the lm head
+    // the MTP layer: input projections, one attention and one MoE sublayer, the mixer ahead of the lm head. Its own
+    // manifest's, or the model's nextn layer (fc_hidden is then eh_proj over both inputs, the experts' gate and up apart)
     struct MtpWeights {
         Wt fc_embd, fc_hidden;       // input projections: the next token's embedding, the residual (per branch)
         Wt norm_embd, norm_hidden;   // their RMSNorms
         Wt attn_hc[4], ffn_hc[4];    // GR read / inject of its attention and MoE sublayers
         Wt q, k, v, o;               // attention
         Wt q_norm, k_norm;
-        Wt router;   // MoE: router, every expert's gate|up and down rows, the shared expert
-        Wt exp_gu, exp_down;
+        Wt router;   // MoE: router, every expert's gate|up (nextn: gate, then up) and down rows, the shared expert
+        Wt exp_gu, exp_up, exp_down;
         Wt sh_gate, sh_up, sh_down, sh_gate_inp;
         Wt mix[3];   // GR read of the mixer: [norm, down, up]
     };
@@ -430,7 +439,7 @@ struct Model {
     // the residual and the GR (hyper-connection) read / write
     float* R;         // the residual: NB branches of D a token
     float* Rh;        // R normed per branch
-    float* a;         // GR read: the down projection (320 a token)
+    float* a;         // GR read: the down projection (HR a token)
     float* G;         // GR read: the branch gates (DR a token)
     float* x;         // the mixer's input
     float* xf;        // the FFN's input
@@ -516,11 +525,12 @@ struct Model {
     // ---- the MTP draft layer (last stage): weights, its KV cache (one attention layer, in the same pages), workspace,
     // staging
     bool has_mtp = false;
+    bool nextn = false;   // the MTP layer is the model's nextn layer (blk.NL), not its own manifest
     MtpWeights mtp;
     void *Km = nullptr, *Vm = nullptr;   // its KV cache pages
     size_t sKm = 0;                      // per page: K (or V) elements
     float* Rm = nullptr;                 // its residual
-    float* hn = nullptr;                 // its hidden input, RMS-normed
+    float* hn = nullptr;                 // its hidden input, RMS-normed (nextn: each branch's beside the embedding's)
     int* mrow = nullptr;                 // per MTP row: its row of R
     int* dids = nullptr;                 // the drafts
     float* amx = nullptr;                // the draft argmax's scratch
@@ -562,8 +572,9 @@ struct Model {
     static constexpr size_t A2 = (TMAX + 2) * TOPK;    // routing entries per layer in hids / hwts / hpos
     static constexpr int RC = 8;                       // the CPU sum in RC column chunks, so several workers share it
 
-    Model(TensorCache& t, GpuLane* gl, CpuLane* c, ExpertCache* x_, int a_, int b_, int ns)
-        : tc(t), g(gl), cpu(c), xc(x_), l0(a_), l1(b_), nslot(ns) {}
+    ModelT(TensorCache& t, GpuLane* gl, CpuLane* c, ExpertCache* x_, int a_, int b_, int ns)
+        : tc(t), g(gl), cpu(c), xc(x_), l0(a_), l1(b_), nslot(ns),
+          nextn(t.model.find("blk." + to_string(NL) + ".nextn.eh_proj.weight") != nullptr) {}
 
     static int gdn_before(int l) { return l - l / 4; }   // GDN layers below layer l
     static int att_before(int l) { return l / 4; }       // attention layers below layer l
@@ -576,6 +587,13 @@ struct Model {
         const Tensor& t = tc.model.get(name);
         const TEntry* e = tc.find(name);
         return { e ? e->ptr : t.data, t.type, t.nb1(), (int)t.ne[0], (int)t.ne[1] };
+    }
+
+    // n rows of a weight from row r0: a fused tensor's part
+    static Wt part(Wt t, int r0, int n) {
+        t.p += (size_t)r0 * t.ld;
+        t.N = n;
+        return t;
     }
 
     // device buffers from a space: dv(floats, label)
@@ -608,8 +626,15 @@ struct Model {
         // the dense weights
         auto hc = [&](Wt* h, const string& p, bool inj) {   // a GR read: [norm, down, up], and [inject]
             h[0] = w(p + "norm.weight");
-            h[1] = w(p + "down.weight");
             h[2] = w(p + "up.weight");
+            if (tc.model.find(p + "down_inject.weight")) {   // down | inject in one tensor (llama.cpp's)
+                const Wt di = w(p + "down_inject.weight");
+                h[1] = part(di, 0, HR);
+                h[3] = part(di, HR, NB);
+                return;
+            }
+
+            h[1] = w(p + "down.weight");
             if (inj)
                 h[3] = w(p + "inject.weight");
         };
@@ -631,10 +656,18 @@ struct Model {
                 lw.iq_norm = w(b + "indexer.q_norm.weight");
                 lw.ik_norm = w(b + "indexer.k_norm.weight");
             } else {
-                lw.qkv = w(b + "attn_qkv.weight");
-                lw.gate = w(b + "attn_gate.weight");
-                lw.beta = w(b + "ssm_beta.weight");
-                lw.alpha = w(b + "ssm_alpha.weight");
+                if (tc.model.find(b + "attn_qkv_gate.weight")) {   // qkv | z and beta | alpha in one tensor each (llama.cpp's)
+                    const Wt qz = w(b + "attn_qkv_gate.weight"), ba = w(b + "ssm_beta_alpha.weight");
+                    lw.qkv = part(qz, 0, QKV);
+                    lw.gate = part(qz, QKV, GV * GD);
+                    lw.beta = part(ba, 0, GV);
+                    lw.alpha = part(ba, GV, GV);
+                } else {
+                    lw.qkv = w(b + "attn_qkv.weight");
+                    lw.gate = w(b + "attn_gate.weight");
+                    lw.beta = w(b + "ssm_beta.weight");
+                    lw.alpha = w(b + "ssm_alpha.weight");
+                }
                 lw.conv = w(b + "ssm_conv1d.weight");
                 lw.A = w(b + "ssm_a");
                 lw.dtb = w(b + "ssm_dt.bias");
@@ -660,9 +693,31 @@ struct Model {
         hc(out_hc, "output_hc_", false);
         out = w("output.weight");
 
-        // the MTP layer's weights (its own manifest, joined to the model's)
-        has_mtp = l1 == NL && tc.model.find("mtp.fc_embedding.weight") && has_mtp;
-        if (has_mtp) {
+        // the MTP layer's weights: its own manifest, joined to the model's, or the model's nextn layer
+        has_mtp = l1 == NL && (nextn || tc.model.find("mtp.fc_embedding.weight")) && has_mtp;
+        if (has_mtp && nextn) {
+            const string b = "blk." + to_string(NL) + ".";
+            mtp.fc_hidden = w(b + "nextn.eh_proj.weight");
+            mtp.norm_embd = w(b + "nextn.enorm.weight");
+            mtp.norm_hidden = w(b + "nextn.hnorm.weight");
+            hc(mtp.mix, b + "nextn.hc_head_", false);
+            hc(mtp.attn_hc, b + "hc_attn_", true);
+            hc(mtp.ffn_hc, b + "hc_ffn_", true);
+            mtp.q = w(b + "attn_q.weight");
+            mtp.k = w(b + "attn_k.weight");
+            mtp.v = w(b + "attn_v.weight");
+            mtp.o = w(b + "attn_output.weight");
+            mtp.q_norm = w(b + "attn_q_norm.weight");
+            mtp.k_norm = w(b + "attn_k_norm.weight");
+            mtp.router = w(b + "ffn_gate_inp.weight");
+            mtp.sh_gate = w(b + "ffn_gate_shexp.weight");
+            mtp.sh_up = w(b + "ffn_up_shexp.weight");
+            mtp.sh_down = w(b + "ffn_down_shexp.weight");
+            mtp.sh_gate_inp = w(b + "ffn_gate_inp_shexp.weight");
+            mtp.exp_gu = w(b + "ffn_gate_exps.weight");
+            mtp.exp_up = w(b + "ffn_up_exps.weight");
+            mtp.exp_down = w(b + "ffn_down_exps.weight");
+        } else if (has_mtp) {
             auto mw = [&](const string& n) { return w("mtp." + n); };
             auto mhc = [&](Wt* h, const string& p, bool inj) {
                 h[0] = mw(p + "hc_norm.weight");
@@ -819,7 +874,7 @@ struct Model {
             dhead.N = (int)dvoc.size();
         }
 
-        if (has_mtp && mtp_q8) {   // the MTP layer's bf16 matrices as Q8_0 copies, from its file (K = 320: none, cu_quant)
+        if (has_mtp && mtp_q8 && !nextn) {   // its manifest's bf16 matrices as Q8_0 copies, from its file (K = 320: none, cu_quant)
             const pair<Wt*, const char*> ws[] = {
                 { &mtp.fc_embd, "fc_embedding.weight" },
                 { &mtp.fc_hidden, "fc_hidden.weight" },
@@ -898,7 +953,7 @@ struct Model {
         const size_t T2 = TMAX + 2;
         R = dv(T2 * DR, "workspace: R");
         Rh = dv(T2 * DR, "workspace: Rh");
-        a = dv(T2 * 320, "workspace: a");
+        a = dv(T2 * HR, "workspace: a");
         G = dv(T2 * DR, "workspace: G");
         x = dv(T2 * D, "workspace: x");
         s1 = dv(T2 * NB, "workspace: s1");
@@ -949,9 +1004,10 @@ struct Model {
             }
         }
 
-        act.q = (int8_t*)dv(T2 * QKV / 4, "workspace: act.q");
-        act.s = dv(T2 * QKV / 32, "workspace: act.s");
-        act.m = dv(T2 * QKV / 16, "workspace: act.m");
+        const size_t aw = std::max(QKV, (has_mtp && nextn ? 2 : 1) * DR);   // the widest activations a token (nextn: eh_proj's)
+        act.q = (int8_t*)dv(T2 * aw / 4, "workspace: act.q");
+        act.s = dv(T2 * aw / 32, "workspace: act.s");
+        act.m = dv(T2 * aw / 16, "workspace: act.m");
         wts = dv(A2, "workspace: wts");
         gu = dv(A2 * 2 * FF, "Expert gate/up rows");
         hh = dv(A2 * FF, "Expert hidden rows");
@@ -967,7 +1023,7 @@ struct Model {
         md = (Meta*)dv(sizeof(Meta) / 4, "workspace: md");
         if (has_mtp) {
             Rm = dv(T2 * DR, "MTP workspace: Rm");
-            hn = dv(T2 * DR, "MTP workspace: hn");
+            hn = dv(T2 * DR * (nextn ? 2 : 1), "MTP workspace: hn");
             mrow = (int*)dv(T2, "MTP workspace: mrow");
             dids = (int*)dv(LMAX * depth, "MTP workspace: dids");
             amx = dv(LMAX * ARGMAX_SCRATCH, "MTP workspace: amx");
@@ -1047,7 +1103,7 @@ struct Model {
                     run(l * 8 + 4, T, st, [&](cudaStream_t q) { engram(l, T, q); });
                 if (xc->uploads(l, l + 1))
                     run(l * 8 + 5, T, st, [&](cudaStream_t q) {
-                        op_moe_plan(ids, xc->L[l].dslot, T, ng, gslot, goff, rows, pos, nmiss, q);
+                        op_moe_plan<Sh>(ids, xc->L[l].dslot, T, ng, gslot, goff, rows, pos, nmiss, q);
                         moe(l, T, q, y);
                         op_add(yg, y, (size_t)T * D, q);
                     });
@@ -1087,7 +1143,7 @@ struct Model {
             return;
         }
 
-        const int Mp = (M + 1) & ~1;   // cu_quant wants M * K % 256 == 0 (K = 640 rows)
+        const int Mp = (M + 1) & ~1;   // cu_quant wants M * K % 256 == 0 (K = FF rows)
         const auto fl = [](int t) { return t == fb::T_F32 || t == fb::T_F16 || t == fb::T_BF16; };
         if (!prev || fl(prev->type) || prev->K != wt.K || cu_act(prev->type) != cu_act(wt.type))
             cu_quant(wt.type, X, Mp, wt.K, act);
@@ -1104,7 +1160,7 @@ struct Model {
         if (w1.type == fb::T_BF16 && w2.type == fb::T_BF16 && w1.K == w2.K && op_gemvb(w1.p, w1.N, Y1, w2.p, w2.N, Y2, X, M, w1.K, st))
             return;
         gemm(w1, X, Y1, M, st);
-        gemm(w2, X, Y2, M, st);
+        gemm(w2, X, Y2, M, st, &w1);
     }
 
     // GR read of Rin's T rows with weights h: xo = the branches' gated mix; so (if not null) = the inject weights
@@ -1117,10 +1173,10 @@ struct Model {
                 gemm2(h[1], a, h[3], so, Rh, T, st);
             else
                 gemm(h[1], Rh, a, T, st);
-            op_silu_scale(a, (size_t)T * 320, 1.0f / NB, st);
+            op_silu_scale(a, (size_t)T * HR, 1.0f / NB, st);
         }
         gemm(h[2], a, G, T, st);
-        op_gr_mix(G, Rh, xo, T, st, so);
+        op_gr_mix<Sh>(G, Rh, xo, T, st, so);
     }
 
     // layer l's mixer between its GR read and write: GDN, or attention every 4th layer
@@ -1162,7 +1218,7 @@ struct Model {
             gemm(lw.ssm_out, yb, y, T, st);
         }
 
-        op_gr_write(R, s1, y, T, st);
+        op_gr_write<Sh>(R, s1, y, T, st);
     }
 
     // layer l's FFN up to the experts: GR read, routing (top-k, the resident experts' plan), the shared expert
@@ -1170,7 +1226,7 @@ struct Model {
         Layer& lw = L[l];
         gr_read(lw.ffn_hc, R, T, xf, s2, st);
         gemm2(lw.router, lg, lw.sh_gate_inp, gs, xf, T, st);
-        op_route(lg, T, ids, wts, xc->L[l].dslot, ng, gslot, goff, rows, pos, nmiss, st);
+        op_route<Sh>(lg, T, ids, wts, xc->L[l].dslot, ng, gslot, goff, rows, pos, nmiss, st);
         gemm(lw.sh_gate, xf, hg, T, st);
         gemm(lw.sh_up, xf, hu, T, st, &lw.sh_gate);
         op_swiglu(hg, hu, (size_t)T * FF, st);
@@ -1179,20 +1235,20 @@ struct Model {
 
     // the resident experts: grouped gate/up, SwiGLU, grouped down, weighted sum
     void moe(int l, int T, cudaStream_t st, float* sum = nullptr) {
-        const ExpertCache::Layer& xl = xc->L[l];
+        const typename ExpertCache::Layer& xl = xc->L[l];
         const int A = T * TOPK, gmax = std::min({ A, (int)xl.ex.size(), NE });
         const auto* slab = xl.slab;
         cu_quant(xl.tg, xf, T, D, act);
         cu_gemv_grouped(xl.tg, slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
-        op_swiglu_rows(gu, hh, A, st);
+        op_swiglu_rows<Sh>(gu, hh, A, st);
         cu_quant(xl.td, hh, A, FF, act);
         cu_gemv_grouped(xl.td, slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
-        op_moe_gather(yd, pos, wts, sum ? sum : yg, T, st);
+        op_moe_gather<Sh>(yd, pos, wts, sum ? sum : yg, T, st);
     }
 
     // the layer's FFN sum into the residual (launched after the layer's CPU leg, which is empty unless routing missed)
     void combine(int l, int T, cudaStream_t st) {
-        op_moe_combine(y, hyr, 0, nmiss, !xc->L[l].ex.empty() ? yg : nullptr, ys, gs, T, st, R, s2);
+        op_moe_combine<Sh>(y, hyr, 0, nmiss, !xc->L[l].ex.empty() ? yg : nullptr, ys, gs, T, st, R, s2);
     }
 
     // the n-gram branch of layer l (ple_layer), ahead of its mixer: gated per branch, then a short conv
@@ -1200,14 +1256,15 @@ struct Model {
         Layer& lw = L[l];
         gemm(lw.ple_value, e, pv, T, st);
         gemm(lw.ple_key, e, pk, T, st, &lw.ple_value);
-        op_ple_gate(R, pk, pv, (const float*)lw.ple_norm_q.p, (const float*)lw.ple_norm_k.p, (const float*)lw.ple_norm_conv.p, vt, u, T,
-                    eps, st);
-        op_ple_conv(R, vt, u, phist, sP, lw.ple_conv.p, lw.ple_conv.type == fb::T_F32, T, md, st);
+        op_ple_gate<Sh>(R, pk, pv, (const float*)lw.ple_norm_q.p, (const float*)lw.ple_norm_k.p, (const float*)lw.ple_norm_conv.p, vt, u, T,
+                        eps, st);
+        op_ple_conv<Sh>(R, vt, u, phist, sP, lw.ple_conv.p, lw.ple_conv.type == fb::T_F32, T, md, st);
     }
 
     // The MTP layer over the step's mtp_rows rows (mm: their slots and positions, mrow: their rows of R, e: the
-    // embeddings of the tokens after them), then the draft head on its mtp_drafts rows (mm->lrow). As math: R'_c = W_fh RMSNorm(R; 10240)_c + W_fe RMSNorm(E[next]); one attention and one MoE
-    // sublayer through their GR read / write; GR read of the mixer; the main model's lm head; the argmax is the draft.
+    // embeddings of the tokens after them), then the draft head on its mtp_drafts rows (mm->lrow). As math: R'_c = W_fh
+    // RMSNorm(R; DR)_c + W_fe RMSNorm(E[next]) (nextn: R'_c = W_eh [RMSNorm(E[next]) | RMSNorm(R_c)]); one attention and
+    // one MoE sublayer through their GR read / write; GR read of the mixer; the main model's lm head; the argmax is the draft.
     // With depth > 1 the chain (mtp_levels): each further level runs the layer on the draft rows' own residual R' and their
     // drafts' embeddings, one position on, into dids + level * LMAX (the draft head's probability in dprob)
     void mtp_layer(cudaStream_t st) {
@@ -1228,11 +1285,18 @@ struct Model {
     // probability into prob (if given), their residual R' into Rc (keep). False when there are no draft rows.
     bool mtp_pass(int T, int nf, const Meta* m, int* did, float* prob, bool keep, cudaStream_t st) {
         // its input: the hidden state (per branch) and the next token's embedding (on every branch)
-        op_rms(Rm, DR, hn, DR, (const float*)mtp.norm_hidden.p, 1, T, DR, eps, st);
-        gemm(mtp.fc_hidden, hn, Rm, T * NB, st);
-        op_rms(e, D, xf, D, (const float*)mtp.norm_embd.p, 1, T, D, eps, st);
-        gemm(mtp.fc_embd, xf, y, T, st);
-        op_add_streams(Rm, y, T, st);
+        if (nextn) {   // hn rows of 2 D a branch: the normed embedding, then the branch normed with its own weights
+            for (int c = 0; c < NB; c++)
+                op_rms(e, D, hn + c * 2 * D, 2 * DR, (const float*)mtp.norm_embd.p, 1, T, D, eps, st);
+            op_rms(Rm, D, hn + D, 2 * D, (const float*)mtp.norm_hidden.p, NB, T * NB, D, eps, st);
+            gemm(mtp.fc_hidden, hn, Rm, T * NB, st);
+        } else {
+            op_rms(Rm, DR, hn, DR, (const float*)mtp.norm_hidden.p, 1, T, DR, eps, st);
+            gemm(mtp.fc_hidden, hn, Rm, T * NB, st);
+            op_rms(e, D, xf, D, (const float*)mtp.norm_embd.p, 1, T, D, eps, st);
+            gemm(mtp.fc_embd, xf, y, T, st);
+            op_add_streams<Sh>(Rm, y, T, st);
+        }
 
         // attention, over the MTP layer's own KV cache
         gr_read(mtp.attn_hc, Rm, T, x, s1, st);
@@ -1248,26 +1312,34 @@ struct Model {
             return false;   // a prompt-only step just fills the MTP cache
         op_attn(q, Km, Vm, sKm, kvt, AH, AKV, qg, att, T, attn_context(), m, nullptr, st, att_tmp);   // dense: its own indexer is not used
         gemm(mtp.o, att, y, T, st);
-        op_gr_write(Rm, s1, y, T, st);
+        op_gr_write<Sh>(Rm, s1, y, T, st);
 
         // MoE: every expert resident
         gr_read(mtp.ffn_hc, Rm, T, xf, s2, st);
         gemm(mtp.router, xf, lg, T, st);
-        op_route(lg, T, ids, wts, dslot_all, ng, gslot, goff, rows, pos, nmiss, st);
+        op_route<Sh>(lg, T, ids, wts, dslot_all, ng, gslot, goff, rows, pos, nmiss, st);
         const int A = T * TOPK, gmax = std::min(A, NE);
-        const Wt &egu = mtp.exp_gu, &edn = mtp.exp_down;
+        const Wt &egu = mtp.exp_gu, &eup = mtp.exp_up, &edn = mtp.exp_down;
         cu_quant(egu.type, xf, T, D, act);
-        cu_gemv_grouped(egu.type, egu.p, egu.ld, egu.ld * 2 * FF, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
-        op_swiglu_rows(gu, hh, A, st);
+        if (nextn) {   // gate rows into hh, up rows into gu, then SwiGLU in hh
+            cu_gemv_grouped(egu.type, egu.p, egu.ld, egu.ld * FF, ng, gslot, goff, rows, gmax, act, hh, FF, D);
+            if (cu_act(eup.type) != cu_act(egu.type))
+                cu_quant(eup.type, xf, T, D, act);
+            cu_gemv_grouped(eup.type, eup.p, eup.ld, eup.ld * FF, ng, gslot, goff, rows, gmax, act, gu, FF, D);
+            op_swiglu(hh, gu, (size_t)A * FF, st);
+        } else {
+            cu_gemv_grouped(egu.type, egu.p, egu.ld, egu.ld * 2 * FF, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
+            op_swiglu_rows<Sh>(gu, hh, A, st);
+        }
         cu_quant(edn.type, hh, A, FF, act);
         cu_gemv_grouped(edn.type, edn.p, edn.ld, edn.ld * D, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
-        op_moe_gather(yd, pos, wts, yg, T, st);
+        op_moe_gather<Sh>(yd, pos, wts, yg, T, st);
         gemm(mtp.sh_gate, xf, hg, T, st);
         gemm(mtp.sh_up, xf, hu, T, st, &mtp.sh_gate);
         op_swiglu(hg, hu, (size_t)T * FF, st);
         gemm(mtp.sh_down, hg, ys, T, st);
         gemm(mtp.sh_gate_inp, xf, gs, T, st);
-        op_moe_combine(y, hyr, 0, nmiss, yg, ys, gs, T, st, Rm, s2);
+        op_moe_combine<Sh>(y, hyr, 0, nmiss, yg, ys, gs, T, st, Rm, s2);
 
         // the draft rows through the mixer and the lm head (or the draft head's subset of it)
         op_gather_rows(Rm, DR, nf, Rg, m, st);
@@ -1556,8 +1628,8 @@ struct Model {
 
         // chunks of 64-row multiples while every worker (of all the domains) still gets one: a few misses are on the
         // critical path, and one core reads an expert's weights too slowly (one stream decodes 1.5x faster with 10)
-        for (int c : { 2, 5, 10 })
-            if (n * c <= workers)
+        for (int c = 2; c <= 10; c++)   // (whole chunks: Flash's 2, 5 or 10, A3B's 2, 4 or 8)
+            if (FF % (64 * c) == 0 && D % (64 * c) == 0 && n * c <= workers)
                 mo.C = c;
 
         mo.xe.resize(n);
@@ -1582,7 +1654,7 @@ struct Model {
 
     // item = (used expert, chunk of gate / up rows): its columns of SwiGLU(x Wg^T, x Wu^T)
     void expert_gu(int l, Moe& mo, int item) {
-        const ExpertCache::Layer& xl = xc->L[l];
+        const typename ExpertCache::Layer& xl = xc->L[l];
         const int ui = item / mo.C;
         const int n = FF / mo.C, r0 = item % mo.C * n;   // its rows r0 .. r0 + n - 1
         const int M = (int)mo.rows[mo.used[ui]].size();
@@ -1596,7 +1668,7 @@ struct Model {
 
     // item = (used expert, chunk of down rows): its columns of the down projection
     void expert_down(int l, Moe& mo, int item) {
-        const ExpertCache::Layer& xl = xc->L[l];
+        const typename ExpertCache::Layer& xl = xc->L[l];
         const int ui = item / mo.C;
         const int n = D / mo.C, r0 = item % mo.C * n;
         const int M = (int)mo.rows[mo.used[ui]].size();
@@ -1668,7 +1740,11 @@ struct Model {
 };
 
 // one wave: the stages in layer order; the residual crosses a stage boundary through the next stage's pinned hR
-struct Pipe {
+template <class Sh> struct PipeT {
+    using Model = ModelT<Sh>;
+    using ExpertCache = typename Model::ExpertCache;
+    static constexpr int D = Sh::D, NB = Sh::NB, DR = Sh::DR, NL = Sh::NL, NE = Sh::NE, TOPK = Sh::TOPK, FF = Sh::FF, NV = Sh::NV;
+    static constexpr int NG = Sh::NG, ED = Sh::ED;
     vector<Model*> stages;
     int wave = 0;
     int residual = 0;   // residual_format at stage boundaries: 0 f32, 1 bf16 (read at plan time)
@@ -1683,7 +1759,7 @@ struct Pipe {
 
     Model& last() { return *stages.back(); }
 
-    Job* cpu_experts(Step* s, Model* m, const shared_ptr<Model::Moe>& mo, int l, int T, Job* ready, function<void()> route = {}) {
+    Job* cpu_experts(Step* s, Model* m, const shared_ptr<typename Model::Moe>& mo, int l, int T, Job* ready, function<void()> route = {}) {
         auto* xc = m->xc;
         Job* sum = add_job(s, m->cpu, K_COMBINE, l);
         sum->prep = [mo](Job& j) {
@@ -1787,7 +1863,7 @@ struct Pipe {
         auto* xc = m->xc;
         auto& xl = xc->L[l];
         auto miss = make_shared<vector<int>>();
-        auto mo = min_rows > 1 ? make_shared<Model::Moe>() : nullptr;
+        auto mo = min_rows > 1 ? make_shared<typename Model::Moe>() : nullptr;
         int nw = 0;
         for (CpuLane* c : xc->lane)
             nw += c->workers;
@@ -1880,7 +1956,7 @@ struct Pipe {
             Job* prev = reuse;
             Job* kept = reuse;
             for (int first = 0; first < (int)miss->size(); first += batch) {
-                auto swaps = make_shared<ExpertCache::Swaps>();
+                auto swaps = make_shared<typename ExpertCache::Swaps>();
                 Job* choose = add_job(s, m->cpu, K_ROUTE, l);
                 choose->cpu = [xc, m, miss, swaps, l, first, batch](Job&, int) {
                     xc->choose(l, *miss, first, batch, *swaps, m->expert_map, m->expert_full);
@@ -1938,7 +2014,7 @@ struct Pipe {
                         return;
 
                     m->run(l * 8 + 5, T, (cudaStream_t)st, [=](cudaStream_t q) {
-                        op_moe_plan(m->ids, m->xc->L[l].dslot, T, m->ng, m->gslot, m->goff, m->rows, m->pos, m->nmiss, q);
+                        op_moe_plan<Sh>(m->ids, m->xc->L[l].dslot, T, m->ng, m->gslot, m->goff, m->rows, m->pos, m->nmiss, q);
                         m->moe(l, T, q, m->y);
                         op_add(m->yg, m->y, (size_t)T * D, q);
                     });
@@ -2239,7 +2315,7 @@ struct Pipe {
                 last_routing = to_cpu;
 
                 // CPU experts by domain, split across workers only when there are few; their sum goes to mapped hyr
-                auto mo = make_shared<Model::Moe>();
+                auto mo = make_shared<typename Model::Moe>();
                 int nw = 0;
                 for (CpuLane* c : m->xc->lane)
                     nw += c->workers;
@@ -2480,5 +2556,8 @@ struct Pipe {
         return s;
     }
 };
+
+using Model = ModelT<Flash>;   // Qwen3.8 Flash Next's (and the other models' shared helpers: sample, space_dv, Scratch)
+using Pipe = PipeT<Flash>;
 
 }   // namespace qfn

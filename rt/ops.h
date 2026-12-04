@@ -92,12 +92,14 @@ void op_gemvf(const void* W, int wt, const float* X, float* Y, int M, int N, int
 bool op_gemvb(const void* W1, int N1, float* Y1, const void* W2, int N2, float* Y2, const float* X, int M, int K, cudaStream_t st,
               float silu1 = 0);
 void op_silu_scale(float* x, size_t n, float scale, cudaStream_t st);
+// The ops with a template parameter S are QFN's, shaped by a model's shape struct (model/qwen-*.h; rt/ops.cu instantiates
+// them for each): S::D a branch's width, S::NB branches, S::NE experts, S::TOPK of them a token, S::FF an expert's width.
 // GR read tail: x[t][i] = mean_c sigmoid(G[t][c][i]) * Rh[t][c][i]
-// Optional s: also transform the inject logits to 2 sigmoid(s / 4).
-void op_gr_mix(const float* G, const float* Rh, float* x, int T, cudaStream_t st, float* s = nullptr);
-// s = 2 sigmoid(s / 4); R[t][c][i] += s[t][c] * y[t][i]
-void op_gr_inject(float* s, int T, cudaStream_t st);
-void op_gr_write(float* R, const float* s, const float* y, int T, cudaStream_t st);
+// Optional s: also transform the inject logits to 2 sigmoid(s / NB).
+template <class S> void op_gr_mix(const float* G, const float* Rh, float* x, int T, cudaStream_t st, float* s = nullptr);
+// s = 2 sigmoid(s / NB); R[t][c][i] += s[t][c] * y[t][i]
+template <class S> void op_gr_inject(float* s, int T, cudaStream_t st);
+template <class S> void op_gr_write(float* R, const float* s, const float* y, int T, cudaStream_t st);
 // causal depthwise conv (kernel 4) over each segment's tokens of C channels, then SiLU; the slot's tail (at
 // tail + slot * tstride) holds the 3 previous inputs, oldest first
 void op_conv_silu(float* x, float* tail, size_t tstride, const float* w, int T, int C, const Meta* m, cudaStream_t st);
@@ -145,8 +147,8 @@ void op_from_half(const uint16_t* x, float* y, size_t n, int bf, cudaStream_t st
 void op_gather_rows(const float* R, int ld, int n, float* out, const Meta* m, cudaStream_t st);
 // out[i] = x[idx[i]] for i < n (rows of ld floats; idx on the device)
 void op_gather_idx(const float* x, int ld, const int* idx, int n, float* out, cudaStream_t st);
-// R[t][c] += y[t] for the 4 branches c (the MTP layer's input: the embedding branch on every stream)
-void op_add_streams(float* R, const float* y, int T, cudaStream_t st);
+// R[t][c] += y[t] for the NB branches c (the MTP layer's input: the embedding branch on every stream)
+template <class S> void op_add_streams(float* R, const float* y, int T, cudaStream_t st);
 // out[r] = the first index of the maximum of row r (rows of n floats), through map[] if given; prob[r] (if given) its
 // softmax probability. With scratch (rows * ARGMAX_SCRATCH floats) many blocks share a row: wide rows (a vocabulary)
 constexpr int ARGMAX_SCRATCH = 64 * 3;
@@ -165,25 +167,26 @@ void op_swiglu(float* g, const float* u, size_t n, cudaStream_t st);
 // y[t] = yr[t] (the CPU's experts, mapped host memory in format yrt (0 f32, 1 f16, 2 bf16), read only if *nmiss)
 // + yg[t] (if yg) + sigmoid(gs[t]) * ys[t]
 // With R and inject weights s, write the sum directly into the residual; y is unused.
-void op_moe_combine(float* y, const void* yr, int yrt, const int* nmiss, const float* yg, const float* ys, const float* gs, int T,
-                    cudaStream_t st, float* R = nullptr, const float* s = nullptr);
-// MoE on the GPU: top 10 of 512 router logits with softmax weights; plan the resident experts (slot[e] >= 0) as
-// groups for cu_gemv_grouped (pos[t * 10 + k]: the assignment's row, -1 if not resident; nmiss: how many are -1);
+template <class S> void op_moe_combine(float* y, const void* yr, int yrt, const int* nmiss, const float* yg, const float* ys,
+                                       const float* gs, int T, cudaStream_t st, float* R = nullptr, const float* s = nullptr);
+// MoE on the GPU: top TOPK of NE router logits with softmax weights; plan the resident experts (slot[e] >= 0) as
+// groups for cu_gemv_grouped (pos[t * TOPK + k]: the assignment's row, -1 if not resident; nmiss: how many are -1);
 // gate|up rows -> SwiGLU; yg[t] = sum over resident k of wts * yd[pos]
-void op_topk(const float* lg, int T, int* ids, float* wts, cudaStream_t st);
+template <class S> void op_topk(const float* lg, int T, int* ids, float* wts, cudaStream_t st);
+template <class S>
 void op_moe_plan(const int* ids, const int* slot, int T, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss, cudaStream_t st);
 void op_patch(const int64_t* p, int n, cudaStream_t st);   // n (address, value) pairs, mapped host memory
-void op_route(const float* lg, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss,
-              cudaStream_t st);
-void op_swiglu_rows(const float* gu, float* h, int rows, cudaStream_t st);
-void op_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st);
+template <class S> void op_route(const float* lg, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off, int* rows,
+                                 int* pos, int* nmiss, cudaStream_t st);
+template <class S> void op_swiglu_rows(const float* gu, float* h, int rows, cudaStream_t st);
+template <class S> void op_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st);
 // n-gram gate per branch: vt = alpha * v, u = RMSNorm(vt) * nc
-void op_ple_gate(const float* R, const float* kk, const float* v, const float* nq, const float* nk, const float* nc, float* vt, float* u,
-                 int T, float eps, cudaStream_t st);
+template <class S> void op_ple_gate(const float* R, const float* kk, const float* v, const float* nq, const float* nk, const float* nc,
+                                    float* vt, float* u, int T, float eps, cudaStream_t st);
 // R += SiLU(conv4 dilated 3 over u, with the slot's 9-token history per channel at hist + slot * hstride) + vt, per
 // segment; w is [ch][4], f16 or (f32) f32
-void op_ple_conv(float* R, const float* vt, const float* u, float* hist, size_t hstride, const void* w, bool f32, int T,
-                 const Meta* m, cudaStream_t st);
+template <class S> void op_ple_conv(float* R, const float* vt, const float* u, float* hist, size_t hstride, const void* w, bool f32, int T,
+                                    const Meta* m, cudaStream_t st);
 
 // ---- the vision encoder (rt/vision.h): f16 activations (f32 sums), the residual in f32
 // y (f16) = (x - mean) / sqrt(var + eps) * w + b, per row of n

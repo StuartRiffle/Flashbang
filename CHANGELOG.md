@@ -6,6 +6,22 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- Qwen4 35B A3B: a 35B mixture-of-experts model with 3B active, in Q2, Q3 and Q4 packages with its vision encoder
+  and MTP drafts (its own nextn layer). It runs on the Qwen3.8 Flash Next code: experts that miss VRAM run on the CPU.
+  Its chat template's reasoning efforts are low, high and xhigh: a request's none and minimal turn thinking off, and
+  medium is high.
+
+### Changed
+
+- A chat request's sampling values that it leaves out are now its model card's recommendation, for thinking or not as
+  the prompt opens its reasoning: the Qwen models' temperature 1.0, top-p 0.95, top-k 20 when thinking, and 0.7, 0.8,
+  20 when not; DeepSeek's temperature 1.0, top-p 1.0. Inkling's card names none, so it keeps the server's defaults.
+  Completions and infill keep them too. The Qwen cards' presence penalty of 1.5 is left out: a presence penalty turns
+  off the GPU's sampling candidates (and chained MTP drafts, `mtp_depth` above 1) for that stream, so a request asks
+  for one itself.
+
 ## [0.6.0] - 2026-12-03
 
 ### Added

@@ -20,12 +20,12 @@ void check(int chunks) {
     mo->used = { 0, 1 };
     mo->u0 = { 0, 2 };
     mo->ord = { 0, 1 };
-    mo->rows.resize(qfn::NE);   // as routing() does
+    mo->rows.resize(qfn::Model::NE);   // as routing() does
     mo->rows[0] = { { 0, .25f } };
     mo->rows[1] = { { 0, .5f } };
-    vector<float> out0(qfn::D, 2), out1(qfn::D, 3);
+    vector<float> out0(qfn::Model::D, 2), out1(qfn::Model::D, 3);
     mo->out = { out0.data(), out1.data() };
-    vector<float> output(qfn::D, -1);
+    vector<float> output(qfn::Model::D, -1);
     model.hyr = output.data();
     Step step;
     Job* ready = add_job(&step, &cpu, K_ROUTE, 0);
@@ -122,8 +122,8 @@ void check_upload(int misses, int min_rows, bool resident_first, int tokens) {
     layer.ex = { 0 };
     layer.slot[0] = 0;
     qfn::Model model(tc, nullptr, &cpu, &cache, 0, 1, 1);
-    vector<int> ids(tokens * qfn::TOPK), pos(ids.size()), map(qfn::NE), full(qfn::NE);
-    vector<float> weights(ids.size(), .1f), input(tokens * qfn::D);
+    vector<int> ids(tokens * qfn::Model::TOPK), pos(ids.size()), map(qfn::Model::NE), full(qfn::Model::NE);
+    vector<float> weights(ids.size(), .1f), input(tokens * qfn::Model::D);
     if (misses & 1) {
         ids[0] = 1;
         pos[0] = -1;

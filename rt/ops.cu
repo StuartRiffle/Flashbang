@@ -5,11 +5,12 @@
 #include <cuda_bf16.h>
 #include <mma.h>
 #include <cfloat>
+#include "../model/qwen-3.8-flash-next.h"
+#include "../model/qwen-4-35b-a3b.h"
 
-constexpr int D = 2560, NB = 4, DR = D * NB;   // width of a residual branch, branches, the residual
-constexpr int GK = 16, GV = 48, GD = 128;      // GDN k heads, v heads, head size
-constexpr int AH = 24, AD = 256;               // attention q heads, head size
-constexpr int NE = 512, MK = 10, FF = 640;     // experts, experts per token, expert FFN width
+// The shaped ops (ops.h) take their model's shape struct S; the rest are the same for every QFN-architecture model.
+constexpr int GK = 16, GD = 128;   // GDN k heads, head size
+constexpr int AD = 256;            // attention head size
 
 __device__ __forceinline__ float sigm(float x) {
     return 1.f / (1.f + __expf(-x));
@@ -538,7 +539,8 @@ void op_silu_scale(float* x, size_t n, float scale, cudaStream_t st) {
     cu_launch(k_silu_scale, blocks(n, 256), 256, 0, st, x, n, scale);
 }
 
-__global__ void k_gr_mix(const float* G, const float* Rh, float* x, int T, float* s) {
+template <class S> __global__ void k_gr_mix(const float* G, const float* Rh, float* x, int T, float* s) {
+    constexpr int D = S::D, NB = S::NB, DR = S::DR;
     size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (s && i < T * NB)
         s[i] = 2.f * sigm(s[i] / NB);
@@ -553,21 +555,23 @@ __global__ void k_gr_mix(const float* G, const float* Rh, float* x, int T, float
     x[i] = acc / NB;
 }
 
-void op_gr_mix(const float* G, const float* Rh, float* x, int T, cudaStream_t st, float* s) {
-    cu_launch(k_gr_mix, blocks((size_t)T * D, 256), 256, 0, st, G, Rh, x, T, s);
+template <class S> void op_gr_mix(const float* G, const float* Rh, float* x, int T, cudaStream_t st, float* s) {
+    cu_launch(k_gr_mix<S>, blocks((size_t)T * S::D, 256), 256, 0, st, G, Rh, x, T, s);
 }
 
-__global__ void k_gr_inject(float* s, int n) {
+template <class S> __global__ void k_gr_inject(float* s, int n) {
+    constexpr int NB = S::NB;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n)
         s[i] = 2.f * sigm(s[i] / NB);
 }
 
-void op_gr_inject(float* s, int T, cudaStream_t st) {
-    cu_launch(k_gr_inject, blocks(T * NB, 256), 256, 0, st, s, T * NB);
+template <class S> void op_gr_inject(float* s, int T, cudaStream_t st) {
+    cu_launch(k_gr_inject<S>, blocks(T * S::NB, 256), 256, 0, st, s, T * S::NB);
 }
 
-__global__ void k_gr_write(float* R, const float* s, const float* y, int T) {
+template <class S> __global__ void k_gr_write(float* R, const float* s, const float* y, int T) {
+    constexpr int D = S::D, NB = S::NB, DR = S::DR;
     size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)T * DR)
         return;
@@ -576,8 +580,8 @@ __global__ void k_gr_write(float* R, const float* s, const float* y, int T) {
     R[i] += s[t * NB + c] * y[t * D + d];
 }
 
-void op_gr_write(float* R, const float* s, const float* y, int T, cudaStream_t st) {
-    cu_launch(k_gr_write, blocks((size_t)T * DR, 256), 256, 0, st, R, s, y, T);
+template <class S> void op_gr_write(float* R, const float* s, const float* y, int T, cudaStream_t st) {
+    cu_launch(k_gr_write<S>, blocks((size_t)T * S::DR, 256), 256, 0, st, R, s, y, T);
 }
 
 // ---- per segment: the recurrent state
@@ -1508,14 +1512,15 @@ void op_gather_idx(const float* x, int ld, const int* idx, int n, float* out, cu
         cu_launch(k_gather_idx, n, 256, 0, st, x, ld, idx, out);
 }
 
-__global__ void k_add_streams(float* R, const float* y, int T) {
+template <class S> __global__ void k_add_streams(float* R, const float* y, int T) {
+    constexpr int D = S::D, DR = S::DR;
     size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i < (size_t)T * DR)
         R[i] += y[i / DR * D + i % D];
 }
 
-void op_add_streams(float* R, const float* y, int T, cudaStream_t st) {
-    cu_launch(k_add_streams, blocks((size_t)T * DR, 256), 256, 0, st, R, y, T);
+template <class S> void op_add_streams(float* R, const float* y, int T, cudaStream_t st) {
+    cu_launch(k_add_streams<S>, blocks((size_t)T * S::DR, 256), 256, 0, st, R, y, T);
 }
 
 // one block per row: each thread's best (first on ties), then a block reduction
@@ -1861,9 +1866,9 @@ void op_swiglu(float* g, const float* u, size_t n, cudaStream_t st) {
     cu_launch(k_swiglu, blocks(n, 256), 256, 0, st, g, u, n);
 }
 
-template <int YT, bool RESIDUAL> __global__ void k_moe_combine(float* y, const void* yr, const int* nmiss, const float* yg, const float* ys,
-                                                               const float* gs, int T, float* R, const float* s) {
-
+template <class S, int YT, bool RESIDUAL> __global__ void k_moe_combine(float* y, const void* yr, const int* nmiss, const float* yg,
+                                                                        const float* ys, const float* gs, int T, float* R, const float* s) {
+    constexpr int D = S::D;
     size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)T * D)
         return;
@@ -1880,6 +1885,7 @@ template <int YT, bool RESIDUAL> __global__ void k_moe_combine(float* y, const v
 
     const float v = r + (yg ? yg[i] : 0.f) + sigm(gs[i / D]) * ys[i];
     if constexpr (RESIDUAL) {
+        constexpr int NB = S::NB, DR = S::DR;
         const size_t t = i / D, d = i % D;
         for (int c = 0; c < NB; c++)
             R[t * DR + c * D + d] += s[t * NB + c] * v;
@@ -1887,39 +1893,41 @@ template <int YT, bool RESIDUAL> __global__ void k_moe_combine(float* y, const v
         y[i] = v;
 }
 
-template <bool RESIDUAL> static void moe_combine(float* y, const void* yr, int yrt, const int* nmiss, const float* yg, const float* ys,
-                                                 const float* gs, int T, cudaStream_t st, float* R, const float* s) {
-    const unsigned g = blocks((size_t)T * D, 256);
+template <class S, bool RESIDUAL> static void moe_combine(float* y, const void* yr, int yrt, const int* nmiss, const float* yg,
+                                                          const float* ys, const float* gs, int T, cudaStream_t st, float* R,
+                                                          const float* s) {
+    const unsigned g = blocks((size_t)T * S::D, 256);
     if (yrt == 1)
-        cu_launch((k_moe_combine<1, RESIDUAL>), g, 256, 0, st, y, yr, nmiss, yg, ys, gs, T, R, s);
+        cu_launch((k_moe_combine<S, 1, RESIDUAL>), g, 256, 0, st, y, yr, nmiss, yg, ys, gs, T, R, s);
     else if (yrt == 2)
-        cu_launch((k_moe_combine<2, RESIDUAL>), g, 256, 0, st, y, yr, nmiss, yg, ys, gs, T, R, s);
+        cu_launch((k_moe_combine<S, 2, RESIDUAL>), g, 256, 0, st, y, yr, nmiss, yg, ys, gs, T, R, s);
     else
-        cu_launch((k_moe_combine<0, RESIDUAL>), g, 256, 0, st, y, yr, nmiss, yg, ys, gs, T, R, s);
+        cu_launch((k_moe_combine<S, 0, RESIDUAL>), g, 256, 0, st, y, yr, nmiss, yg, ys, gs, T, R, s);
 }
 
-void op_moe_combine(float* y, const void* yr, int yrt, const int* nmiss, const float* yg, const float* ys, const float* gs, int T,
-                    cudaStream_t st, float* R, const float* s) {
+template <class S> void op_moe_combine(float* y, const void* yr, int yrt, const int* nmiss, const float* yg, const float* ys,
+                                       const float* gs, int T, cudaStream_t st, float* R, const float* s) {
     if (R)
-        moe_combine<true>(y, yr, yrt, nmiss, yg, ys, gs, T, st, R, s);
+        moe_combine<S, true>(y, yr, yrt, nmiss, yg, ys, gs, T, st, R, s);
     else
-        moe_combine<false>(y, yr, yrt, nmiss, yg, ys, gs, T, st, R, s);
+        moe_combine<S, false>(y, yr, yrt, nmiss, yg, ys, gs, T, st, R, s);
 }
 
-// one warp per token: top 10 of 512 (ties to the lower index), softmax over them
-__device__ void topk(const float* lg, int T, int* ids, float* wts) {
+// one warp per token: top MK of NE (ties to the lower index), softmax over them
+template <class S> __device__ void topk(const float* lg, int T, int* ids, float* wts) {
+    constexpr int NE = S::NE, MK = S::TOPK;
     const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (t >= T)
         return;
 
-    float v[16], top[MK];
+    float v[NE / 32], top[MK];
     int ix[MK];
-    for (int j = 0; j < 16; j++)
+    for (int j = 0; j < NE / 32; j++)
         v[j] = rankable(lg[(size_t)t * NE + j * 32 + lane]);
     for (int k = 0; k < MK; k++) {
         float bv = -INFINITY;
         int bi = 1 << 30;
-        for (int j = 0; j < 16; j++) {
+        for (int j = 0; j < NE / 32; j++) {
             if (v[j] > bv) {
                 bv = v[j];
                 bi = j * 32 + lane;
@@ -1952,16 +1960,18 @@ __device__ void topk(const float* lg, int T, int* ids, float* wts) {
     }
 }
 
-__global__ void k_topk(const float* lg, int T, int* ids, float* wts) {
-    topk(lg, T, ids, wts);
+template <class S> __global__ void k_topk(const float* lg, int T, int* ids, float* wts) {
+    topk<S>(lg, T, ids, wts);
 }
 
-void op_topk(const float* lg, int T, int* ids, float* wts, cudaStream_t st) {
-    cu_launch(k_topk, blocks((size_t)T * 32, 128), 128, 0, st, lg, T, ids, wts);
+template <class S> void op_topk(const float* lg, int T, int* ids, float* wts, cudaStream_t st) {
+    cu_launch(k_topk<S>, blocks((size_t)T * 32, 128), 128, 0, st, lg, T, ids, wts);
 }
 
-// one block of 512: groups of resident experts (ascending expert id), their rows (token ids), pos per assignment (-1: not resident)
+// one block of NE: groups of resident experts (ascending expert id), their rows (token ids), pos per assignment (-1: not resident)
+template <class S>
 __device__ void moe_plan(const int* ids, const int* slot, int n, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss) {
+    constexpr int NE = S::NE, MK = S::TOPK;
     __shared__ int cnt[NE], sc[NE], base[NE], miss;
     const int e = threadIdx.x;
     cnt[e] = 0;
@@ -2012,34 +2022,37 @@ __device__ void moe_plan(const int* ids, const int* slot, int n, int* ng, int* g
     }
 }
 
+template <class S>
 __global__ void k_moe_plan(const int* ids, const int* slot, int n, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss) {
-    moe_plan(ids, slot, n, ng, gslot, off, rows, pos, nmiss);
+    moe_plan<S>(ids, slot, n, ng, gslot, off, rows, pos, nmiss);
 }
 
+template <class S>
 void op_moe_plan(const int* ids, const int* slot, int T, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss, cudaStream_t st) {
-    cu_launch(k_moe_plan, 1, NE, 0, st, ids, slot, T * MK, ng, gslot, off, rows, pos, nmiss);
+    cu_launch(k_moe_plan<S>, 1, S::NE, 0, st, ids, slot, T * S::TOPK, ng, gslot, off, rows, pos, nmiss);
 }
 
-__global__ void k_route(const float* lg, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off, int* rows, int* pos,
-                        int* nmiss) {
-    topk(lg, T, ids, wts);
+template <class S> __global__ void k_route(const float* lg, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off,
+                                           int* rows, int* pos, int* nmiss) {
+    topk<S>(lg, T, ids, wts);
     __syncthreads();
-    moe_plan(ids, slot, T * MK, ng, gslot, off, rows, pos, nmiss);
+    moe_plan<S>(ids, slot, T * S::TOPK, ng, gslot, off, rows, pos, nmiss);
 }
 
-// k_route for one token in one warp: its 10 experts are distinct, so each resident one is a group of one row (groups by
+// k_route for one token in one warp: its MK experts are distinct, so each resident one is a group of one row (groups by
 // ascending expert id, as moe_plan)
-__global__ void k_route1(const float* lg, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off, int* rows, int* pos,
-                         int* nmiss) {
+template <class S> __global__ void k_route1(const float* lg, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off,
+                                            int* rows, int* pos, int* nmiss) {
+    constexpr int NE = S::NE, MK = S::TOPK;
     const int lane = threadIdx.x;
-    float v[16], top[MK];
+    float v[NE / 32], top[MK];
     int ix[MK];
-    for (int j = 0; j < 16; j++)
+    for (int j = 0; j < NE / 32; j++)
         v[j] = rankable(lg[j * 32 + lane]);
     for (int k = 0; k < MK; k++) {   // as topk: every lane ends with the same top / ix
         float bv = -INFINITY;
         int bi = 1 << 30;
-        for (int j = 0; j < 16; j++) {
+        for (int j = 0; j < NE / 32; j++) {
             if (v[j] > bv) {
                 bv = v[j];
                 bi = j * 32 + lane;
@@ -2095,19 +2108,20 @@ __global__ void k_route1(const float* lg, int* ids, float* wts, const int* slot,
     }
 }
 
-void op_route(const float* lg, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss,
-              cudaStream_t st) {
+template <class S> void op_route(const float* lg, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off, int* rows,
+                                 int* pos, int* nmiss, cudaStream_t st) {
     if (T == 1)
-        cu_launch(k_route1, 1, 32, 0, st, lg, ids, wts, slot, ng, gslot, off, rows, pos, nmiss);
+        cu_launch(k_route1<S>, 1, 32, 0, st, lg, ids, wts, slot, ng, gslot, off, rows, pos, nmiss);
     else if (T <= 4)
-        cu_launch(k_route, 1, NE, 0, st, lg, T, ids, wts, slot, ng, gslot, off, rows, pos, nmiss);
+        cu_launch(k_route<S>, 1, S::NE, 0, st, lg, T, ids, wts, slot, ng, gslot, off, rows, pos, nmiss);
     else {
-        op_topk(lg, T, ids, wts, st);
-        op_moe_plan(ids, slot, T, ng, gslot, off, rows, pos, nmiss, st);
+        op_topk<S>(lg, T, ids, wts, st);
+        op_moe_plan<S>(ids, slot, T, ng, gslot, off, rows, pos, nmiss, st);
     }
 }
 
-__global__ void k_swiglu_rows(const float* gu, float* h, size_t n) {
+template <class S> __global__ void k_swiglu_rows(const float* gu, float* h, size_t n) {
+    constexpr int FF = S::FF;
     size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i < n) {
         const float g = gu[i / FF * 2 * FF + i % FF], u = gu[i / FF * 2 * FF + FF + i % FF];
@@ -2115,11 +2129,12 @@ __global__ void k_swiglu_rows(const float* gu, float* h, size_t n) {
     }
 }
 
-void op_swiglu_rows(const float* gu, float* h, int rows, cudaStream_t st) {
-    cu_launch(k_swiglu_rows, blocks((size_t)rows * FF, 256), 256, 0, st, gu, h, (size_t)rows * FF);
+template <class S> void op_swiglu_rows(const float* gu, float* h, int rows, cudaStream_t st) {
+    cu_launch(k_swiglu_rows<S>, blocks((size_t)rows * S::FF, 256), 256, 0, st, gu, h, (size_t)rows * S::FF);
 }
 
-__global__ void k_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T) {
+template <class S> __global__ void k_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T) {
+    constexpr int D = S::D, MK = S::TOPK;
     size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)T * D)
         return;
@@ -2135,15 +2150,16 @@ __global__ void k_moe_gather(const float* yd, const int* pos, const float* wts, 
     yg[i] = s;
 }
 
-void op_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st) {
-    cu_launch(k_moe_gather, blocks((size_t)T * D, 256), 256, 0, st, yd, pos, wts, yg, T);
+template <class S> void op_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st) {
+    cu_launch(k_moe_gather<S>, blocks((size_t)T * S::D, 256), 256, 0, st, yd, pos, wts, yg, T);
 }
 
 // ---- the n-gram branch
 
 // one block per (token, branch)
-__global__ void k_ple_gate(const float* R, const float* kk, const float* v, const float* nq, const float* nk, const float* nc, float* vt,
-                           float* u, float eps) {
+template <class S> __global__ void k_ple_gate(const float* R, const float* kk, const float* v, const float* nq, const float* nk,
+                                              const float* nc, float* vt, float* u, float eps) {
+    constexpr int D = S::D, NB = S::NB, DR = S::DR;
     const int t = blockIdx.x / NB, c = blockIdx.x % NB;
     const float* r = R + (size_t)t * DR + c * D;
     const float* k = kk + (size_t)t * DR + c * D;
@@ -2173,14 +2189,15 @@ __global__ void k_ple_gate(const float* R, const float* kk, const float* v, cons
         u[(size_t)t * DR + c * D + i] = o[i] * rv * nc[c * D + i];
 }
 
-void op_ple_gate(const float* R, const float* kk, const float* v, const float* nq, const float* nk, const float* nc, float* vt, float* u,
-                 int T, float eps, cudaStream_t st) {
-    cu_launch(k_ple_gate, T * NB, 256, 0, st, R, kk, v, nq, nk, nc, vt, u, eps);
+template <class S> void op_ple_gate(const float* R, const float* kk, const float* v, const float* nq, const float* nk, const float* nc,
+                                    float* vt, float* u, int T, float eps, cudaStream_t st) {
+    cu_launch(k_ple_gate<S>, T * S::NB, 256, 0, st, R, kk, v, nq, nk, nc, vt, u, eps);
 }
 
 // taps at p-9, p-6, p-3, p; hist holds the previous 9 inputs per channel, oldest first
-__global__ void k_ple_conv(float* R, const float* vt, const float* u, float* hist, size_t hstride, const void* w, bool f32,
-                           const Meta* m) {
+template <class S>
+__global__ void k_ple_conv(float* R, const float* vt, const float* u, float* hist, size_t hstride, const void* w, bool f32, const Meta* m) {
+    constexpr int DR = S::DR;
     const int c = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y;
     if (c >= DR || s >= m->nseg)
         return;
@@ -2215,10 +2232,29 @@ __global__ void k_ple_conv(float* R, const float* vt, const float* u, float* his
         hist[(size_t)i * DR + c] = r[i];
 }
 
-void op_ple_conv(float* R, const float* vt, const float* u, float* hist, size_t hstride, const void* w, bool f32, int T,
-                 const Meta* m, cudaStream_t st) {
-    cu_launch(k_ple_conv, dim3(blocks(DR, 256), segs(T)), 256, 0, st, R, vt, u, hist, hstride, w, f32, m);
+template <class S> void op_ple_conv(float* R, const float* vt, const float* u, float* hist, size_t hstride, const void* w, bool f32, int T,
+                                    const Meta* m, cudaStream_t st) {
+    cu_launch(k_ple_conv<S>, dim3(blocks(S::DR, 256), segs(T)), 256, 0, st, R, vt, u, hist, hstride, w, f32, m);
 }
+
+// the shaped ops of each QFN-architecture model
+#define QFN_OPS(S)                                                                                                                         \
+    template void op_gr_mix<S>(const float*, const float*, float*, int, cudaStream_t, float*);                                             \
+    template void op_gr_inject<S>(float*, int, cudaStream_t);                                                                              \
+    template void op_gr_write<S>(float*, const float*, const float*, int, cudaStream_t);                                                   \
+    template void op_add_streams<S>(float*, const float*, int, cudaStream_t);                                                              \
+    template void op_moe_combine<S>(float*, const void*, int, const int*, const float*, const float*, const float*, int, cudaStream_t,     \
+                                    float*, const float*);                                                                                 \
+    template void op_topk<S>(const float*, int, int*, float*, cudaStream_t);                                                               \
+    template void op_moe_plan<S>(const int*, const int*, int, int*, int*, int*, int*, int*, int*, cudaStream_t);                           \
+    template void op_route<S>(const float*, int, int*, float*, const int*, int*, int*, int*, int*, int*, int*, cudaStream_t);              \
+    template void op_swiglu_rows<S>(const float*, float*, int, cudaStream_t);                                                              \
+    template void op_moe_gather<S>(const float*, const int*, const float*, float*, int, cudaStream_t);                                     \
+    template void op_ple_gate<S>(const float*, const float*, const float*, const float*, const float*, const float*, float*, float*, int,  \
+                                 float, cudaStream_t);                                                                                     \
+    template void op_ple_conv<S>(float*, const float*, const float*, float*, size_t, const void*, bool, int, const Meta*, cudaStream_t);
+QFN_OPS(qfn::Flash)
+QFN_OPS(qfn::A3B)
 
 // ---- the vision encoder: f16 activations between its ops, f32 sums and the residual
 

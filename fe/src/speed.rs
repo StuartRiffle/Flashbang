@@ -135,7 +135,7 @@ impl Test {
                 ));
             }
             let sampling =
-                Sampling::parse(&json!({"temperature":0,"seed":42}), session.tokens.vocab)?;
+                Sampling::parse(&json!({"temperature":0,"seed":42}), session.tokens.vocab, &Value::Null)?;
             let mut generation = backend.submit(
                 session,
                 Submit {

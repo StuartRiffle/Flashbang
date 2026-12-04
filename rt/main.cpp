@@ -51,28 +51,30 @@ Glue g_glue = glue_base();
 // What the conductor's expert-model code paths need of a model: its stages' types and shape, the bytes the UI's KV
 // viewers and the automatic slot count go by, and where a layer split may fall. QFN's (the dense models go through its
 // paths with their own dn:: stages), DSF's (rt/dsf.h) and INK's (rt/ink.h). DONE: a step's chain index once it is done.
-struct QfnArch {
-    using Model = qfn::Model;
-    using Pipe = qfn::Pipe;
-    using XC = ExpertCache;
+// QfnArchT takes the model's shape (model/qwen-*.h).
+template <class S> struct QfnArchT {
+    using Model = qfn::ModelT<S>;
+    using Pipe = qfn::PipeT<S>;
+    using XC = typename Model::ExpertCache;
     using Vision = vis::Encoder;
     static constexpr bool qfn = true, dsf = false, ink = false;
     static constexpr const char* kind = "qfn";
-    static constexpr int NL = qfn::NL, NE = qfn::NE, TOPK = qfn::TOPK, NV = qfn::NV, D = qfn::D, DONE = NL + 1;
+    static constexpr int NL = S::NL, NE = S::NE, TOPK = S::TOPK, NV = S::NV, D = S::D, DONE = NL + 1;
     // a token's K and V; a page's indexer region; a slot's recurrent state (GDN states, conv tails in f32, the n-gram history)
-    static size_t token_bytes(int kvt) { return (size_t)qfn::NATT * 2 * qfn::AKV * qfn::AD * kv_bytes(kvt); }
-    static size_t page_extra() { return (size_t)qfn::NATT * IPAGE * 4; }
+    static size_t token_bytes(int kvt) { return (size_t)S::NATT * 2 * S::AKV * S::AD * kv_bytes(kvt); }
+    static size_t page_extra() { return (size_t)S::NATT * IPAGE * 4; }
     static size_t slot_bytes(int sfmt, int) {
-        return (size_t)qfn::NGDN * qfn::GV * qfn::GD * qfn::GD * (sfmt ? 2 : 4) + ((size_t)qfn::NGDN * 3 * qfn::QKV + 9 * qfn::DR) * 4;
+        return (size_t)S::NGDN * S::GV * S::GD * S::GD * (sfmt ? 2 : 4) + ((size_t)S::NGDN * 3 * S::QKV + 9 * S::DR) * 4;
     }
     // what a slot costs over the GPUs, for the automatic slot count: its GDN state and 12 KV pages
     static size_t slot_auto(int sfmt, int kvt, int ndev) {
-        return (size_t)qfn::NGDN * (3 * qfn::QKV * 4 + (size_t)qfn::GV * qfn::GD * qfn::GD * (sfmt ? 2 : 4)) / ndev +
-               (size_t)qfn::NATT * 12 * KP * qfn::AKV * qfn::AD * 2 * kv_bytes(kvt) / ndev;
+        return (size_t)S::NGDN * (3 * S::QKV * 4 + (size_t)S::GV * S::GD * S::GD * (sfmt ? 2 : 4)) / ndev +
+               (size_t)S::NATT * 12 * KP * S::AKV * S::AD * 2 * kv_bytes(kvt) / ndev;
     }
     static bool cut_ok(const Model&, int) { return true; }
     static const char* gemv_weight() { return "attn_qkv"; }
 };
+using QfnArch = QfnArchT<qfn::Flash>;
 
 struct DsfArch {
     using Model = dsf::Model;
@@ -558,7 +560,9 @@ static const ModelInfo* identify(const fbr::Model& m) {
         return find_model(Arch::INK, width, (int)m.hpi("inkling2_loop.block_count"));
 
     if (m.find("blk.0.ffn_gate_exps.weight"))
-        return find_model(Arch::QFN, width, (int)m.hpi("qwen4exp.block_count"));
+        return find_model(Arch::QFN, width,
+                          (int)(m.hpi("qwen4exp.block_count") -
+                                (m.hp.count("qwen4exp.nextn_predict_layers") ? m.hpi("qwen4exp.nextn_predict_layers") : 0)));
 
     return nullptr;
 }
@@ -605,12 +609,14 @@ static vector<Golden> read_goldens(const string& path) {
 
 // The startup GEMV benchmark on each GPU, over the qkv weights of up to 12 GDN layers (~130 MB, more than any L2; DSF:
 // the q_b weights, ~350 MB): ms per weight matrix at 4 rows (the GEMV or the MMA, as the engine picks)
-static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, const string& name = "attn_qkv") {
+static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, string name = "attn_qkv") {
+    if (name == "attn_qkv" && !tc.model.find("blk.0.attn_qkv.weight"))
+        name = "attn_qkv_gate";   // fused with the output gate's (llama.cpp's)
     // of one format: the first layer's (a Q4_K_M file mixes q4_K and q6_K layers), or with fewer than 12 layers of it
     // the most common (a mixed-precision file varies it more)
     map<int, vector<const fbr::Tensor*>> by;
     for (int l = 0;; l++) {
-        if (name == "attn_qkv" && l % 4 == 3)
+        if (name.rfind("attn_qkv", 0) == 0 && l % 4 == 3)
             continue;   // an attention layer
 
         const fbr::Tensor* q = tc.model.find("blk." + to_string(l) + "." + name + ".weight");
@@ -1056,10 +1062,12 @@ int main(int argc, char** argv) {
         printf("DSpark: %s\n", has_mtp ? mp.c_str() : ("no manifest at " + mp + ", drafts off").c_str());
     }
     if (cfg.b("mtp") && mode != "kbench" && A::qfn) {
-        if (dense) {   // the model's own nextn layer
-            const string nx = "blk." + to_string(dn::NL);
+        const string nx = "blk." + to_string(dense ? dn::NL : A::NL);
+        if (dense || tc.model.find(nx + ".nextn.eh_proj.weight")) {   // the model's own nextn layer
             has_mtp = tc.model.find(nx + ".nextn.eh_proj.weight") != nullptr;
             printf("MTP: %s\n", has_mtp ? ("the model's nextn layer (" + nx + ")").c_str() : "no nextn layer, drafts off");
+            if (has_mtp && !dense)
+                TensorCache::nextn = nx + ".";   // its experts on the last GPU too
         } else {
             const string mp = fbr::model_part(manifest, "mtp");
             has_mtp = tc.model.load(mp, false, direct);
@@ -1379,7 +1387,8 @@ int main(int argc, char** argv) {
         }
 
         if (stats.empty())
-            stats = manifest.substr(0, manifest.find_last_of("/\\") + 1) + (A::qfn ? "expert-stats.bin" : "expert-stats-" + string(info->id) + ".bin");
+            stats = manifest.substr(0, manifest.find_last_of("/\\") + 1) +
+                    (string(info->id) == "qfn" ? "expert-stats.bin" : "expert-stats-" + string(info->id) + ".bin");
         xc.load(stats);
         if (spark) {
             dxc.init(tc.model, "mtp.");
@@ -3862,5 +3871,8 @@ int main(int argc, char** argv) {
     }
     };
 
-    return info->arch == Arch::DSF ? run(DsfArch{}) : info->arch == Arch::INK ? run(InkArch{}) : run(QfnArch{});
+    return info->arch == Arch::DSF   ? run(DsfArch{})
+           : info->arch == Arch::INK ? run(InkArch{})
+           : info == &qwen4_35b      ? run(QfnArchT<qfn::A3B>{})
+                                     : run(QfnArch{});
 }

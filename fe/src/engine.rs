@@ -388,7 +388,8 @@ impl Engine {
                     .to_string_lossy()
                     .trim_end_matches(".flashbang.zip")
                     .to_owned();
-                self.backend.attach(memory, Arc::new(tokens), name);
+                let id = self.model.as_deref().and_then(|k| k.split('-').next()).unwrap_or("").to_owned();
+                self.backend.attach(memory, Arc::new(tokens), name, id);
             }
             Err(error) => {
                 self.model = model; // kept: Restart tries it again

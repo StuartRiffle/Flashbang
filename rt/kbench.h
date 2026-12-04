@@ -17,8 +17,11 @@ struct KbenchArgs {
     int pos = 2048;                  // the attention's positions end here
 };
 
-inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
+template <class S> int kbench(vector<qfn::PipeT<S>>& pipes, const KbenchArgs& ka) {
     using namespace qfn;
+    using Model = ModelT<S>;
+    constexpr int D = S::D, NB = S::NB, DR = S::DR, HR = S::HR, NE = S::NE, TOPK = S::TOPK, FF = S::FF, QKV = S::QKV;
+    constexpr int GV = S::GV, GD = S::GD, AH = S::AH, AKV = S::AKV, AD = S::AD, NV = S::NV;
     Model* m = pipes[0].stages[0];                       // the first stage: every op but the head
     Model* h = pipes[0].stages.back();                   // the last stage: the lm head
     const int lg = m->l0 % 4 == 3 ? m->l0 + 1 : m->l0;   // its first GDN layer
@@ -42,7 +45,7 @@ inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
                          { m->Rh, T2 * DR },
                          { m->x, T2 * D },
                          { m->xf, T2 * D },
-                         { m->a, T2 * 320 },
+                         { m->a, T2 * HR },
                          { m->G, T2 * DR },
                          { m->qkvb, T2 * QKV },
                          { m->z, T2 * GV * GD },
@@ -168,7 +171,7 @@ inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
           none },
         { "gr_down", m, [&](int T, cudaStream_t st) { m->gemm(G.attn_hc[1], m->Rh, m->a, T, st); },
           [&](int T) {
-              return Out{ m->a, (size_t)T * 320 };
+              return Out{ m->a, (size_t)T * HR };
           },
           none, wb(G.attn_hc[1]) },
         { "gr_up", m, [&](int T, cudaStream_t st) { m->gemm(G.attn_hc[2], m->a, m->G, T, st); },
@@ -256,14 +259,14 @@ inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
               return Out{ m->lg, (size_t)T * NE };
           },
           none, wb(G.router) },
-        { "topk", m, [&](int T, cudaStream_t st) { op_topk(m->lg, T, m->ids, m->wts, st); },
+        { "topk", m, [&](int T, cudaStream_t st) { op_topk<S>(m->lg, T, m->ids, m->wts, st); },
           [&](int T) {
               return Out{ m->wts, (size_t)T * TOPK };
           },
           none },
         { "moe_plan", m,
           [&](int T, cudaStream_t st) {
-              op_moe_plan(m->ids, m->xc->L[lg].dslot, T, m->ng, m->gslot, m->goff, m->rows, m->pos, m->nmiss, st);
+              op_moe_plan<S>(m->ids, m->xc->L[lg].dslot, T, m->ng, m->gslot, m->goff, m->rows, m->pos, m->nmiss, st);
           },
           [&](int) {
               return Out{ nullptr, 0 };
@@ -290,7 +293,7 @@ inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
         { "combine", m,
           [&](int T, cudaStream_t st) {
               CK(cudaMemsetAsync(m->nmiss, 0, 4, st));
-              op_moe_combine(m->y, m->hyr, 0, m->nmiss, m->yg, m->ys, m->gs, T, st);
+              op_moe_combine<S>(m->y, m->hyr, 0, m->nmiss, m->yg, m->ys, m->gs, T, st);
           },
           [&](int T) {
               return Out{ m->y, (size_t)T * D };
@@ -299,7 +302,7 @@ inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
         { "combine_cpu", m,
           [&](int T, cudaStream_t st) {
               CK(cudaMemsetAsync(m->nmiss, 1, 4, st));
-              op_moe_combine(m->y, m->hyr, 0, m->nmiss, m->yg, m->ys, m->gs, T, st);
+              op_moe_combine<S>(m->y, m->hyr, 0, m->nmiss, m->yg, m->ys, m->gs, T, st);
           },
           [&](int T) {
               return Out{ m->y, (size_t)T * D };
@@ -308,7 +311,7 @@ inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
         { "combine_cpu16", m,
           [&](int T, cudaStream_t st) {
               CK(cudaMemsetAsync(m->nmiss, 1, 4, st));
-              op_moe_combine(m->y, m->hyr, 2, m->nmiss, m->yg, m->ys, m->gs, T, st);
+              op_moe_combine<S>(m->y, m->hyr, 2, m->nmiss, m->yg, m->ys, m->gs, T, st);
           },
           [&](int T) {
               return Out{ m->y, (size_t)T * D };
@@ -346,8 +349,8 @@ inline int kbench(vector<qfn::Pipe>& pipes, const KbenchArgs& ka) {
     for (int T : ka.T) {
         meta(T);
         CK(cudaSetDevice(m->g->device));
-        op_topk(m->lg, T, m->ids, m->wts, cudaStreamPerThread);   // consistent routing for the expert ops
-        op_moe_plan(m->ids, m->xc->L[lg].dslot, T, m->ng, m->gslot, m->goff, m->rows, m->pos, m->nmiss, cudaStreamPerThread);
+        op_topk<S>(m->lg, T, m->ids, m->wts, cudaStreamPerThread);   // consistent routing for the expert ops
+        op_moe_plan<S>(m->ids, m->xc->L[lg].dslot, T, m->ng, m->gslot, m->goff, m->rows, m->pos, m->nmiss, cudaStreamPerThread);
         CK(cudaMemset(m->nmiss, 0, 4));
         CK(cudaDeviceSynchronize());
         for (auto& o : ops) {

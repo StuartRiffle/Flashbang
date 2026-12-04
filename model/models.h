@@ -1,6 +1,7 @@
 #pragma once
 // Every supported model. To add one: a header in this folder, its entry here, its sources in tool/model_sources.json.
 #include "qwen-3.8-flash-next.h"
+#include "qwen-4-35b-a3b.h"
 #include "qwen-3.8-27b.h"
 #include "qwen-3.5-9b.h"
 #include "deepseek-v4.1-flash.h"
@@ -8,7 +9,9 @@
 #include <cstdio>
 #include <string>
 
-inline constexpr const ModelInfo* kModels[] = { &qwen38_flash_next, &qwen38_27b, &qwen35_9b, &deepseek41_flash, &inkling2_mini };
+inline constexpr const ModelInfo* kModels[] = {
+    &qwen38_flash_next, &qwen4_35b, &qwen38_27b, &qwen35_9b, &deepseek41_flash, &inkling2_mini
+};
 
 // the registered model with this architecture, width and layer count (null: not supported)
 inline const ModelInfo* find_model(Arch arch, int width, int layers) {

@@ -10,7 +10,7 @@ int main() {
         failed += !ok;
     };
 
-    vector<float> logits(qfn::NV, 4.f), row(qfn::NV);
+    vector<float> logits(qfn::Model::NV, 4.f), row(qfn::Model::NV);
     qfn::Seq q;
     const vector<int> draft{ 30, 40 };
     check(q.adjust(logits.data(), row, draft, 1, 0, -1) == logits.data(), "default avoids a copy");

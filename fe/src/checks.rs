@@ -277,6 +277,79 @@ fn inkling_template_round_trip() {
     }
 }
 
+// Qwen4's template (installed packages, or QWEN4_TEMPLATE_DIR: a folder with its tokenizer.json, generation_config.json
+// and chat_template.jinja): it renders every effort the API takes, its compact turn reads back through the parser, also
+// one its reasoning budget closed
+#[test]
+fn qwen4_template_round_trip() {
+    let mut paths = std::fs::read_dir(crate::paths::default_models())
+        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect::<Vec<_>>())
+        .unwrap_or_default();
+    paths.retain(|p| p.to_string_lossy().ends_with(".flashbang.zip"));
+    let dir = std::env::var_os("QWEN4_TEMPLATE_DIR").map(|d| std::path::PathBuf::from(d).join("x.manifest.txt"));
+    paths.extend(dir.clone());
+    for path in paths {
+        let tokens = std::sync::Arc::new(tokenizer::Tokens::load(&path).unwrap());
+        assert!(tokens.kind == vision::Kind::Qwen4 || Some(&path) != dir.as_ref());
+        if tokens.kind != vision::Kind::Qwen4 {
+            continue;
+        }
+        let user = json!({"role":"user","content":"Weather in Paris?"});
+        for effort in [None, Some("none"), Some("minimal"), Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("off")] {
+            for thinking in [None, Some(true), Some(false)] {
+                let mut req = json!({"messages":[user]});
+                if let Some(e) = effort {
+                    req["reasoning_effort"] = json!(e);
+                }
+                if let Some(t) = thinking {
+                    req["enable_thinking"] = json!(t);
+                }
+                let options = api::chat_options(&req, tokens.kind).unwrap();
+                let prompt = tokens.render(options.messages, options.template).unwrap();
+                let level = match effort {
+                    None if thinking == Some(false) => "off",
+                    None => "high",
+                    Some("none" | "minimal") => "off",
+                    Some("medium") => "high",
+                    Some(e) => e,
+                };
+                assert!(prompt.starts_with(&format!("<|im_start|>system\nReasoning effort is set to {level}.<|im_end|>\n")), "{prompt}");
+                let end = if level == "off" { "<think></think>" } else { "<think>" };
+                assert!(prompt.ends_with(&format!("<|im_start|>assistant\n{end}")), "{prompt}");
+                assert_eq!(tokenizer::Tokens::opens_thinking(&prompt), level != "off");
+            }
+        }
+        // a turn as the template writes it (an answer before the call, or none), one the budget closed, split anywhere
+        let tools = json!([{"type":"function","function":{"name":"get_weather","parameters":{"properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}]);
+        let call = json!([{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":{"city":"Paris","days":2}}}]);
+        let options = json!({"tools":tools,"add_generation_prompt":false}).as_object().unwrap().clone();
+        let prompt = tokens.render(json!([user]), json!({"tools":tools}).as_object().unwrap().clone()).unwrap();
+        let close = api::thinking_close(true, tokens.kind);
+        let closed = format!("Hmm.{close}Checking.");
+        for content in ["Checking.", ""] {
+            let turn = json!({"role":"assistant","reasoning_content":"Paris.","content":content,"tool_calls":call});
+            let history = tokens.render(json!([user, turn]), options.clone()).unwrap();
+            let reply = history.strip_prefix(&prompt).unwrap().strip_suffix("<|im_end|>\n").unwrap();
+            assert_eq!(reply, format!("Paris.</think>{content}{}", &reply[reply.find("<tool_call>").unwrap()..]));
+            for (text, reasoning) in [(reply, "Paris."), (closed.as_str(), &closed[..closed.find("</think>").unwrap()])] {
+                for split in text.char_indices().map(|(i, _)| i) {
+                    let mut detok = text::Detokenizer::new(tokens.clone(), true);
+                    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), tokens.kind);
+                    let (r, c) = detok.route(&text[..split], false);
+                    parser.push(&c, false).unwrap();
+                    let (rest, c) = detok.route(&text[split..], true);
+                    parser.finish(&c, false).unwrap();
+                    assert_eq!(r + &rest, reasoning);
+                    assert_eq!(parser.content, if text == reply { content } else { "Checking." });
+                    assert_eq!(parser.calls.len(), usize::from(text == reply));
+                }
+            }
+        }
+        let end = tokens.tokenizer.token_to_id("</think>").unwrap();
+        assert_eq!(tokens.encode(&close).unwrap().last(), Some(&end));
+    }
+}
+
 #[test]
 fn streamed_tool_arguments_and_indices() {
     let tools = json!([{"type":"function","function":{"name":"write","parameters":{"properties":{
@@ -397,8 +470,8 @@ fn chat_cache_survives_omitted_reasoning() {
             assert_eq!(keep[1] as usize, first.len());
             let n = keep[0] as usize;
             assert_eq!(first[..n], next[..n]);
-            if thinking {
-                assert_ne!(first[..], next[..first.len()]);
+            if thinking && tokens.kind != vision::Kind::Qwen4 {
+                assert_ne!(first[..], next[..first.len()]); // (Qwen4's turn keeps its generation prompt)
             }
         }
     }

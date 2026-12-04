@@ -34,6 +34,7 @@ On Windows, the server is an app that runs in the system tray. The dashboard and
 The following models are supported. Weights are on Hugging Face, with a range of sizes for each model. 
 
 - **Qwen3.8 Flash Next**, a 125B mixture-of-experts model. The experts the GPUs can't hold run on the CPU.
+- **Qwen4 35B A3B**, a 35B mixture-of-experts model of the same design, with 3B active.
 - **DeepSeek V4.1 Flash 1017**, a 552B mixture-of-experts model. Its experts are streamed read from disk through a cache in DRAM.
 - **Qwen3.8 27B** and **Qwen3.5 9B** are dense models that run on GPU only.
 - **Inkling 2 Mini**, a 26B looping mixture-of-experts model, also runs on GPU only.
@@ -71,12 +72,12 @@ This timeline shows one forward pass of QFN 3.8.
 For Windows:
 
 1. Download `Flashbang-Setup-<version>.exe` from the [releases page](https://github.com/StuartRiffle/Flashbang/releases)
-   and run it. It installs for your user account only and doesn't need administrator rights.
-2. Flashbang starts in the system tray. Double-click the icon to open the status window, then use **Model** to open
-   the dashboard's Model page, where you choose, download and load a model.
+   and run it.
+2. Flashbang starts in the system tray. Double-click the icon to open the status window, then click **Model** to open
+   the dashboard's Model page.
 3. Once the model is loaded, point your client at `http://127.0.0.1:11434/v1`. No API key is needed. The model name 'current' always resolves to whichever model is loaded.
 
-Settings, logs and downloaded models live in `%LOCALAPPDATA%\Flashbang`. Models can be kept on another drive (Model page, Storage).
+Settings, logs and downloaded models are stored in `%LOCALAPPDATA%\Flashbang`.
 
 For Linux, build and run the server as described below.
 
