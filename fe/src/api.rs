@@ -94,9 +94,10 @@ pub struct Sampling {
 }
 
 impl Sampling {
-    pub fn parse(req: &Value, vocab: usize) -> Result<Self> {
-        let n = |k, d, l, h| number(req, k, d, l, h, false).map(|v| v as f32);
-        let i = |k, d, l, h| number(req, k, d, l, h, true);
+    // defaults: what a value the request leaves out (absent or null) is, where it names one (recommended)
+    pub fn parse(req: &Value, vocab: usize, defaults: &Value) -> Result<Self> {
+        let n = |k, d, l, h| number(req, k, defaults[k].as_f64().unwrap_or(d), l, h, false).map(|v| v as f32);
+        let i = |k, d, l, h| number(req, k, defaults[k].as_f64().unwrap_or(d), l, h, true);
         let top_p = n("top_p", 0.95, 0., 1.)?;
         if top_p == 0. {
             return Err(ApiError::bad("top_p must be greater than zero", "top_p"));
@@ -147,6 +148,21 @@ impl Sampling {
             repeat_last_n: i("repeat_last_n", 64., -1., 1048576.)? as i32,
             bias,
         })
+    }
+}
+
+// A chat's sampling defaults by model id and whether its prompt opens the reasoning: the model card's recommendation
+// (Qwen3.5 9B's for general tasks; DeepSeek's one set; Inkling's card states none: Sampling's own defaults), without
+// the Qwen cards' presence penalty: one costs the engine its plain sampling path and MTP chains.
+pub fn recommended(model: &str, thinking: bool) -> Value {
+    let qwen = |temperature, top_p| {
+        json!({"temperature":temperature,"top_p":top_p,"top_k":20,"min_p":0.0,"repetition_penalty":1.0})
+    };
+    match (model, thinking) {
+        ("qfn" | "27b" | "35b" | "9b", true) => qwen(1.0, 0.95),
+        ("qfn" | "27b" | "35b" | "9b", false) => qwen(0.7, 0.8),
+        ("dsf", _) => json!({"temperature":1.0,"top_p":1.0}),
+        _ => json!({}),
     }
 }
 
@@ -207,20 +223,23 @@ pub fn reasoning_budget(req: &Value, setting: [&str; 3], effort: &str, maximum: 
     };
     Ok(Some(maximum * share.unwrap_or(AUTO_BUDGET[level]) / 100))
 }
-// auto: percent of the output limit at low, medium and high reasoning effort (the template's low, medium and xhigh)
+// auto: percent of the output limit at low, medium and high reasoning effort (the template's low, medium and xhigh;
+// Qwen4's low, and high or xhigh: a request's medium is its high)
 const AUTO_BUDGET: [usize; 3] = [25, 50, 75];
 
 // In the model's own voice, after the phrase Qwen3 uses for its thinking budget; an agent's turn is told to act now
-// and to grow a large deliverable over later turns, rather than to plan it all again
-pub fn thinking_close(tools: bool) -> &'static str {
-    if tools {
-        "\n\nConsidering the limited time by the user, I have to stop thinking and act on what I have now: \
+// and to grow a large deliverable over later turns, rather than to plan it all again. Qwen4's turn is compact: no
+// newlines around </think>.
+pub fn thinking_close(tools: bool, kind: Kind) -> String {
+    let words = if tools {
+        "Considering the limited time by the user, I have to stop thinking and act on what I have now: \
          the next step, taken directly. For a large deliverable, I'll write a minimal working version first \
-         and extend it in later steps.\n</think>\n\n"
+         and extend it in later steps."
     } else {
-        "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking \
-         directly now.\n</think>\n\n"
-    }
+        "Considering the limited time by the user, I have to give the solution based on the thinking directly now."
+    };
+    let end = if kind == Kind::Qwen4 { "</think>" } else { "\n</think>\n\n" };
+    format!("\n\n{words}{end}")
 }
 
 pub fn stop_strings(req: &Value) -> Result<Vec<String>> {
@@ -451,7 +470,9 @@ pub fn chat_options(req: &Value, kind: Kind) -> Result<ChatOptions> {
     // Inkling's template takes the names (none: 0) and a number 0 - 0.99 as they are, and has no switch for thinking:
     // enable_thinking false is none, its least effort, which still thinks (its model card; kept from a thinking block,
     // or given an empty one, it writes its reasoning as the answer or opens another). The others get Qwen's low,
-    // medium and xhigh (none also turns thinking off).
+    // medium and xhigh (none also turns thinking off). Qwen4's template takes low, high, xhigh and off (also taken
+    // here; none and minimal are off, medium is high) and raises when enable_thinking contradicts the effort, so the
+    // effort sets both; without one, enable_thinking false alone is its off.
     if kind == Kind::Inkling {
         let names = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
         if let Some(effort) = &effort
@@ -468,21 +489,33 @@ pub fn chat_options(req: &Value, kind: Kind) -> Result<ChatOptions> {
         let effort = effort
             .as_str()
             .ok_or_else(|| ApiError::bad("Invalid reasoning_effort", "reasoning_effort"))?;
-        if !["none", "minimal", "low", "medium", "high", "xhigh"].contains(&effort) {
+        if !["none", "minimal", "low", "medium", "high", "xhigh"].contains(&effort)
+            && !(kind == Kind::Qwen4 && effort == "off")
+        {
             return Err(ApiError::bad(
                 "Invalid reasoning_effort",
                 "reasoning_effort",
             ));
         }
-        template.insert("enable_thinking".into(), json!(effort != "none"));
-        template.insert(
-            "reasoning_effort".into(),
-            json!(match effort {
-                "none" | "minimal" => "low",
-                "high" => "xhigh",
+        if kind == Kind::Qwen4 {
+            let effort = match effort {
+                "none" | "minimal" => "off",
+                "medium" => "high",
                 e => e,
-            }),
-        );
+            };
+            template.insert("enable_thinking".into(), json!(effort != "off"));
+            template.insert("reasoning_effort".into(), json!(effort));
+        } else {
+            template.insert("enable_thinking".into(), json!(effort != "none"));
+            template.insert(
+                "reasoning_effort".into(),
+                json!(match effort {
+                    "none" | "minimal" => "low",
+                    "high" => "xhigh",
+                    e => e,
+                }),
+            );
+        }
     }
     template.insert("tools".into(), json!(tools));
     let mut instructions = Vec::new();
@@ -535,7 +568,32 @@ mod tests {
         assert_eq!(budget(json!({"reasoning_budget_tokens": -1}), auto, "low"), Some(25_000)); // -1: the server's
         assert!(reasoning_budget(&json!({"reasoning_budget_tokens": "x"}), auto, "low", 1024).is_err());
         assert!(reasoning_budget(&json!({"reasoning_budget_tokens": -2}), auto, "low", 1024).is_err());
-        assert!(thinking_close(true).ends_with("\n</think>\n\n") && thinking_close(false).ends_with("\n</think>\n\n"));
+        assert_eq!(budget(json!({}), auto, "high"), Some(75_000)); // Qwen4's high (a request's medium or high)
+        let close = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking \
+                     directly now.";
+        assert_eq!(thinking_close(false, Kind::Qwen), format!("{close}\n</think>\n\n"));
+        assert_eq!(thinking_close(false, Kind::Qwen4), format!("{close}</think>"));
+        assert!(thinking_close(true, Kind::DeepSeek).ends_with(" in later steps.\n</think>\n\n"));
+        assert!(thinking_close(true, Kind::Qwen4).ends_with(" in later steps.</think>"));
+    }
+
+    #[test]
+    fn recommended_sampling() {
+        let parse = |req: Value, model, thinking| Sampling::parse(&req, 1000, &recommended(model, thinking)).unwrap();
+        let s = parse(json!({}), "35b", false);
+        assert_eq!((s.temperature, s.top_p, s.top_k, s.min_p, s.presence, s.repetition), (0.7, 0.8, 20, 0., 0., 1.));
+        let s = parse(json!({}), "qfn", true);
+        assert_eq!((s.temperature, s.top_p, s.top_k, s.min_p, s.presence, s.repetition), (1., 0.95, 20, 0., 0., 1.));
+        assert_eq!((parse(json!({}), "9b", true).presence, parse(json!({}), "27b", false).top_p), (0., 0.8));
+        let s = parse(json!({}), "dsf", false);
+        assert_eq!((s.temperature, s.top_p, s.top_k, s.presence), (1., 1., 20, 0.));
+        // the request's values win; null leaves one out
+        let s = parse(json!({"temperature":0.2,"presence_penalty":1.5,"top_p":null,"seed":7}), "35b", false);
+        assert_eq!((s.temperature, s.presence, s.top_p, s.seed), (0.2, 1.5, 0.8, 7));
+        // without a recommendation (Inkling's card, a completion): Sampling's own
+        for s in [parse(json!({}), "ink", false), Sampling::parse(&json!({}), 1000, &Value::Null).unwrap()] {
+            assert_eq!((s.temperature, s.top_p, s.top_k, s.min_p, s.presence, s.repetition), (1., 0.95, 20, 0., 0., 1.));
+        }
     }
 
     #[test]
@@ -559,6 +617,46 @@ mod tests {
         assert_eq!(qwen(json!({"reasoning_effort":"none"})), [Some(json!("low")), Some(json!(false))]);
         assert_eq!(qwen(json!({"reasoning_effort":"high"})), [Some(json!("xhigh")), Some(json!(true))]);
         assert!(options(json!({"reasoning_effort":"max"}), Kind::Qwen).is_err());
+        assert!(options(json!({"reasoning_effort":"off"}), Kind::Qwen).is_err());
         assert!(options(json!({"reasoning_effort":0.5}), Kind::DeepSeek).is_err());
+        // Qwen4's template takes low, high, xhigh and off (its default high) and raises on enable_thinking against the
+        // effort: whatever is taken here, top level or in chat_template_kwargs, is something it renders
+        let renders = |[effort, thinking]: &[Option<Value>; 2]| {
+            let effort = effort.as_ref().map(|e| e.as_str().unwrap());
+            effort.is_none_or(|e| ["low", "high", "xhigh", "off"].contains(&e))
+                && match thinking.as_ref().map(|t| t.as_bool().unwrap()) {
+                    Some(true) => effort != Some("off"),
+                    Some(false) => effort.is_none_or(|e| e == "off"),
+                    None => true,
+                }
+        };
+        let efforts = [None, Some("none"), Some("minimal"), Some("low"), Some("medium"), Some("high"), Some("xhigh"),
+                       Some("off"), Some("max")];
+        for effort in efforts {
+            for thinking in [None, Some(true), Some(false)] {
+                for kwargs in [false, true] {
+                    let mut set = Map::new();
+                    if let Some(e) = effort {
+                        set.insert("reasoning_effort".into(), json!(e));
+                    }
+                    if let Some(t) = thinking {
+                        set.insert("enable_thinking".into(), json!(t));
+                    }
+                    let extra = if kwargs { json!({"chat_template_kwargs":set}) } else { json!(set) };
+                    let Ok(got) = options(extra, Kind::Qwen4) else {
+                        assert_eq!(effort, Some("max"));
+                        continue;
+                    };
+                    assert!(renders(&got), "{effort:?} {thinking:?}: {got:?}");
+                    let want = match effort {
+                        None => [None, thinking.map(|t| json!(t))], // the template's: high, or off
+                        Some("none" | "minimal" | "off") => [Some(json!("off")), Some(json!(false))],
+                        Some("medium") => [Some(json!("high")), Some(json!(true))],
+                        Some(e) => [Some(json!(e)), Some(json!(true))],
+                    };
+                    assert_eq!(got, want);
+                }
+            }
+        }
     }
 }

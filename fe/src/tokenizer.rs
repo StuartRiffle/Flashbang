@@ -14,8 +14,8 @@ pub struct Tokens {
     pub vocab: usize,
     // tokens that end inside a character (alone they decode to U+FFFD), ascending: a reasoning budget waits past them
     pub partial: Vec<u32>,
-    // its chat format (Qwen's <think> and <tool_call> blocks, DeepSeek's DSML tool calls, Inkling's message blocks) and
-    // image plan
+    // its chat format (Qwen's <think> and <tool_call> blocks, Qwen4's compact ones, DeepSeek's DSML tool calls,
+    // Inkling's message blocks) and image plan
     pub kind: crate::vision::Kind,
 }
 
@@ -77,14 +77,19 @@ impl Tokens {
             },
         );
         env.add_filter("tojson", to_json);
+        env.add_template_owned("chat", strip_generation(&template))?;
+        // Qwen4's generation prompt with thinking off closes its reasoning at once: "<think></think>"
+        let off = json!({"messages":[{"role":"user","content":"Hi."}],"add_generation_prompt":true,
+                         "enable_thinking":false});
         let kind = if template.contains("｜DSML｜") {
             crate::vision::Kind::DeepSeek
         } else if template.contains("<|content_image|>") {
             crate::vision::Kind::Inkling
+        } else if env.get_template("chat")?.render(off).is_ok_and(|p| p.ends_with("<think></think>")) {
+            crate::vision::Kind::Qwen4
         } else {
             crate::vision::Kind::Qwen
         };
-        env.add_template_owned("chat", strip_generation(&template))?;
         let vocab = tokenizer.get_vocab_size(true);
         let partial = (0..vocab as u32)
             .filter(|&id| tokenizer.decode(&[id], false).is_ok_and(|t| t.ends_with('\u{fffd}')))
@@ -99,7 +104,7 @@ impl Tokens {
         })
     }
 
-    // the prompt opens the model's reasoning: Qwen's generation prompt ends "<think>\n", DeepSeek's "<think>"
+    // the prompt opens the model's reasoning: its generation prompt ends "<think>\n" (Qwen) or "<think>" (Qwen4, DeepSeek)
     pub fn opens_thinking(prompt: &str) -> bool {
         prompt.ends_with("<think>\n") || prompt.ends_with("<think>")
     }

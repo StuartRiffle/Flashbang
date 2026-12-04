@@ -5,7 +5,7 @@
 // or exchange bundles with DRAM and run on the GPU. File reads use IO workers. The DRAM caches partition experts by
 // CPU domain (e mod domains); preload first-touches them on that domain. Counts are saved back while serving.
 // Full preload (expert_preload_all) replaces the DRAM caches with one immutable copy of every expert.
-// Shaped at compile time by its model's layers, experts, expert FFN width and model width (ExpertCache: QFN's).
+// Shaped at compile time by its model's layers, experts, expert FFN width and model width (ExpertCache: Qwen3.8 Flash Next's).
 #include "../src/std.h"
 #include "tcache.h"
 #include "ops.h"
@@ -793,4 +793,4 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     }
 };
 
-using ExpertCache = ExpertCacheT<qfn::NL, qfn::NE, qfn::FF, qfn::D>;
+using ExpertCache = ExpertCacheT<qfn::Flash::NL, qfn::Flash::NE, qfn::Flash::FF, qfn::Flash::D>;

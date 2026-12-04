@@ -150,8 +150,8 @@ struct Config {
             "DSF: VRAM on the last GPU for the DSpark drafter's hottest experts (the rest compute on the CPU from a DRAM copy of all "
             "of them, 4.2 GiB; -1: every one on the GPU)");
         add("mtp_q8", "0", "restart", "Model and server", "bool", "",
-            "QFN: the MTP layer's bf16 matrices as Q8_0 copies (half their bytes; the drafts may change, the output does not: "
-            "every draft is verified)");
+            "Qwen3.8 Flash Next: its MTP layer's bf16 matrices as Q8_0 copies (half their bytes; the drafts may change, the "
+            "output does not: every draft is verified)");
         add("sample_candidates", "1", "restart", "Model and server", "bool", "",
             "QFN: when every sampled row of a step samples from its best 256 logits with nothing adjusting them (greedy, or top_k "
             "1-256, no penalties or bias), the GPU picks each row's candidates and only those cross PCIe (the same samples)");
@@ -166,8 +166,8 @@ struct Config {
         add("vision_gpu", "-1", "restart", "Model and server", "int", "",
             "the GPU the vision encoder runs on, between that GPU's steps (-1: the one with the most SMs)");
         add("stats", "", "restart", "Model and server", "str", "",
-            "routing statistics for the expert cache (empty: expert-stats.bin next to the model; other models than QFN: "
-            "expert-stats-<id>.bin)");
+            "routing statistics for the expert cache (empty: expert-stats.bin next to the model; other models than Qwen3.8 "
+            "Flash Next: expert-stats-<id>.bin)");
         add("promote", "1", "live", "Model and server", "bool", "",
             "CPU policy: swap hot experts into the GPU cache alongside the steps (off: the same residency every run, for A/B tests)");
         add("expert_policy", "cpu", "restart", "Caches", "choice", "cpu,upload,hybrid",

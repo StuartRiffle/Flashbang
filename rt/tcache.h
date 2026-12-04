@@ -51,8 +51,13 @@ struct TensorCache {
         return out;
     }
 
-    // a dense weight: on a GPU (not an expert or the token embedding)
-    static bool dense(const string& name) { return name.find("_exps") == string::npos && name.find("token_embd") == string::npos; }
+    // a dense weight: on a GPU (not an expert or the token embedding); the experts of the layer nextn names too (an expert
+    // model's nextn MTP layer, which runs them all on the GPU)
+    static inline string nextn;   // "blk.<n>." (empty: none)
+    static bool dense(const string& name) {
+        return (name.find("_exps") == string::npos || (!nextn.empty() && name.rfind(nextn, 0) == 0)) &&
+               name.find("token_embd") == string::npos;
+    }
 
     // each dense tensor to the GPU of its layer (bnd: each GPU's first layer, and the layer count)
     void assign(const vector<int>& bnd) {

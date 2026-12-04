@@ -1,4 +1,5 @@
 #include "../rt/ops.h"
+#include "../model/qwen-3.8-flash-next.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -21,7 +22,8 @@
             exit(1);                                                                                                                       \
         }                                                                                                                                  \
     } while (0)
-constexpr int D = 2560, DR = 4 * D, NE = 512;
+using S = qfn::Flash;   // the shape the QFN ops are checked at
+constexpr int D = S::D, DR = S::DR, NE = S::NE;
 vector<void*> allocations;
 template <class T> T* alloc(size_t n) {
     T* p;
@@ -91,11 +93,11 @@ int main() {
             auto off = alloc<int>(NE + 1), off2 = alloc<int>(NE + 1), rows = alloc<int>(A), rows2 = alloc<int>(A);
             auto pos = alloc<int>(A), pos2 = alloc<int>(A), miss = alloc<int>(1), miss2 = alloc<int>(1);
             auto route_old = [&] {
-                op_topk(lg, T, ids, weights, st);
-                op_moe_plan(ids, slot, T, ng, gs, off, rows, pos, miss, st);
+                op_topk<S>(lg, T, ids, weights, st);
+                op_moe_plan<S>(ids, slot, T, ng, gs, off, rows, pos, miss, st);
             };
 
-            auto route_new = [&] { op_route(lg, T, ids2, weights2, slot, ng2, gs2, off2, rows2, pos2, miss2, st); };
+            auto route_new = [&] { op_route<S>(lg, T, ids2, weights2, slot, ng2, gs2, off2, rows2, pos2, miss2, st); };
             for (int pattern = 0; pattern < 3; pattern++) {
                 vector<int> slots(NE);
                 for (int e = 0; e < NE; e++)
@@ -146,11 +148,11 @@ int main() {
             fill(Rh, T * DR);
             CK(cudaMemcpy(gate, raw, T * 4 * 4, cudaMemcpyDeviceToDevice));
             auto mix_old = [&] {
-                op_gr_mix(G, Rh, y, T, st);
-                op_gr_inject(gate, T, st);
+                op_gr_mix<S>(G, Rh, y, T, st);
+                op_gr_inject<S>(gate, T, st);
             };
 
-            auto mix_new = [&] { op_gr_mix(G, Rh, x, T, st, raw); };
+            auto mix_new = [&] { op_gr_mix<S>(G, Rh, x, T, st, raw); };
             mix_old();
             mix_new();
             CK(cudaStreamSynchronize(st));
@@ -171,19 +173,19 @@ int main() {
                         fill(residual, T * DR);
                         fill(result, T * DR);
                         CK(cudaMemcpy(gate, raw, T * 4 * 4, cudaMemcpyDeviceToDevice));
-                        op_gr_inject(gate, T, st);
-                        op_moe_combine(y, host, format, miss, gpu ? yg : nullptr, ys, shared, T, st);
-                        op_gr_write(residual, gate, y, T, st);
-                        op_moe_combine(nullptr, host, format, miss, gpu ? yg : nullptr, ys, shared, T, st, result, gate);
+                        op_gr_inject<S>(gate, T, st);
+                        op_moe_combine<S>(y, host, format, miss, gpu ? yg : nullptr, ys, shared, T, st);
+                        op_gr_write<S>(residual, gate, y, T, st);
+                        op_moe_combine<S>(nullptr, host, format, miss, gpu ? yg : nullptr, ys, shared, T, st, result, gate);
                         CK(cudaStreamSynchronize(st));
                         equal(residual, result, T * DR);
                     }
             auto combine_old = [&] {
-                op_moe_combine(y, yr, 0, miss, yg, ys, shared, T, st);
-                op_gr_write(residual, gate, y, T, st);
+                op_moe_combine<S>(y, yr, 0, miss, yg, ys, shared, T, st);
+                op_gr_write<S>(residual, gate, y, T, st);
             };
 
-            auto combine_new = [&] { op_moe_combine(nullptr, yr, 0, miss, yg, ys, shared, T, st, result, gate); };
+            auto combine_new = [&] { op_moe_combine<S>(nullptr, yr, 0, miss, yg, ys, shared, T, st, result, gate); };
             float combine_a = time_graph(st, combine_old), combine_b = time_graph(st, combine_new);
             printf("GPU%d T=%3d exact; route %.2f -> %.2f us; mix/inject %.2f -> %.2f us; combine/write %.2f -> %.2f us\n", device, T,
                    route_a, route_b, mix_a, mix_b, combine_a, combine_b);

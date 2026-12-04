@@ -28,6 +28,33 @@
       "source": "unsloth/Qwen3.8-Flash-Next-GGUF Qwen3.8-Flash-Next-UD-Q4_K_XL"
     },
     {
+      "key": "35b-q2",
+      "file": "Qwen-4-35B-A3B-Q2.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Qwen4-35B-A3B-Flashbang/resolve/75564f382f4941424a4fb87750ce2048e9cf93ca/Qwen-4-35B-A3B-Q2.flashbang.zip",
+      "size": 26467064369,
+      "sha256": "3fbdb380494bab9d0fa46eb3d67def037a5ed3d6d9b3bb92e76ffce3b249aff8",
+      "core": 14911871424,
+      "source": "unsloth/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-UD-IQ2_S"
+    },
+    {
+      "key": "35b-q3",
+      "file": "Qwen-4-35B-A3B-Q3.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Qwen4-35B-A3B-Flashbang/resolve/e12d38d19c442d349c571ba6c1fe3b4510412e26/Qwen-4-35B-A3B-Q3.flashbang.zip",
+      "size": 31807736850,
+      "sha256": "a82e8c689327061d5ddd799c7e2077260d614e9d5679bc10bc38e05fab7c66fc",
+      "core": 20252539328,
+      "source": "unsloth/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-UD-Q3_K_XL"
+    },
+    {
+      "key": "35b-q4",
+      "file": "Qwen-4-35B-A3B-Q4.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Qwen4-35B-A3B-Flashbang/resolve/67e54174854963abd6cab2781e407a5f99bde586/Qwen-4-35B-A3B-Q4.flashbang.zip",
+      "size": 37166110400,
+      "sha256": "8098007f5e91c71265d083cbfdec11458d105e5ec4f525141ec33e22cd4b5e38",
+      "core": 25610901952,
+      "source": "unsloth/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-UD-Q4_K_XL"
+    },
+    {
       "key": "27b-q2",
       "file": "Qwen-3.8-27B-Q2.flashbang.zip",
       "url": "https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang/resolve/70fec1a90419480d1a13d107319a2017801b20f4/Qwen-3.8-27B-Q2.flashbang.zip",

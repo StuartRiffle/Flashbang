@@ -533,7 +533,7 @@ impl ToolText {
         match self.kind {
             Kind::DeepSeek => return self.push_dsml(final_piece),
             Kind::Inkling => return self.push_inkling(final_piece),
-            Kind::Qwen => {}
+            Kind::Qwen | Kind::Qwen4 => {}
         }
         let mut content = String::new();
         let mut calls = Vec::new();

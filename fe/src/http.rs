@@ -346,14 +346,17 @@ async fn chat(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response
     let request = body(request)?;
     let stream = request["stream"] == true;
     let include_usage = request["stream_options"]["include_usage"] == true;
-    respond(chat_output(&app, request).await?, stream, include_usage, OutputKind::Chat).await
+    respond(chat_output(&app, request).await?.0, stream, include_usage, OutputKind::Chat).await
 }
 
 async fn responses(State(app): State<Arc<App>>, request: JsonBody) -> Result<Response> {
     let request = body(request)?;
     let chat = responses::to_chat(&request)?;
-    let mut output = chat_output(&app, chat).await.map_err(responses::rename)?;
+    let (mut output, recommended) = chat_output(&app, chat).await.map_err(responses::rename)?;
     let mut encoder = responses::Encoder::new(&request);
+    for key in ["temperature", "top_p"].into_iter().filter(|k| request[k].is_null() && !recommended[k].is_null()) {
+        encoder.response[key] = recommended[key].clone();
+    }
     if request["stream"] != true {
         while let Some(value) = output.next().await {
             encoder.push(&value?);
@@ -381,11 +384,11 @@ async fn responses(State(app): State<Arc<App>>, request: JsonBody) -> Result<Res
         .into_response())
 }
 
-// a chat request's chunks, then its chat.completion (or an error): what /v1/chat/completions and /v1/responses send
-async fn chat_output(app: &App, request: Value) -> Result<Output> {
+// a chat request's chunks, then its chat.completion (or an error): what /v1/chat/completions and /v1/responses send;
+// and the sampling defaults it took (api::recommended)
+async fn chat_output(app: &App, request: Value) -> Result<(Output, Value)> {
     let (session, meta) = app.backend.ready()?;
     let options = api::chat_options(&request, session.tokens.kind)?;
-    let sampling = Sampling::parse(&request, session.tokens.vocab)?;
     let stops = api::stop_strings(&request)?;
     let effort = options.template.get("reasoning_effort").and_then(Value::as_str).unwrap_or("xhigh").to_owned();
     let tokens = session.tokens.clone();
@@ -397,6 +400,9 @@ async fn chat_output(app: &App, request: Value) -> Result<Output> {
     .await
     .map_err(|e| ApiError::bad(e.to_string(), "messages"))?
     .map_err(|e| ApiError::bad(e.to_string(), "messages"))?;
+    // the model card's sampling for what the request leaves out, thinking or not as the template decided
+    let recommended = api::recommended(&session.id, crate::tokenizer::Tokens::opens_thinking(&prompt));
+    let sampling = Sampling::parse(&request, session.tokens.vocab, &recommended)?;
     let mut pictures = pictures(&request, &meta, session.tokens.kind).await?;
     let pad = session.tokens.kind.pad();
     if !pictures.is_empty() {
@@ -447,7 +453,7 @@ async fn chat_output(app: &App, request: Value) -> Result<Output> {
             api::reasoning_budget(&request, setting, &effort, maximum)?.map(|budget| Think {
                 budget: budget as u32,
                 end,
-                close: session.tokens.encode(api::thinking_close(!options.tools.is_empty())).unwrap(),
+                close: session.tokens.encode(&api::thinking_close(!options.tools.is_empty(), session.tokens.kind)).unwrap(),
             })
         }
         _ => None,
@@ -575,7 +581,7 @@ async fn chat_output(app: &App, request: Value) -> Result<Output> {
             "usage":{"prompt_tokens":ids.len(),"completion_tokens":count,"total_tokens":ids.len()+count as usize,
             "completion_tokens_details":{"reasoning_tokens":reasoning_tokens}}});
     });
-    Ok(output)
+    Ok((output, recommended))
 }
 
 // a chat request's images in prompt order, read and planned for the vision encoder
@@ -933,7 +939,7 @@ async fn completions(State(app): State<Arc<App>>, request: JsonBody) -> Result<R
     if request["min_tokens"].is_null() {
         request["min_tokens"] = json!(u32::from(ids.contains(&fim::SUFFIX) && maximum > 0));
     }
-    let sampling = Sampling::parse(&request, session.tokens.vocab)?;
+    let sampling = Sampling::parse(&request, session.tokens.vocab, &Value::Null)?;
     if sampling.min_tokens as usize > maximum {
         return Err(ApiError::bad(
             "min_tokens exceeds the output limit",
@@ -1048,7 +1054,7 @@ async fn infill(State(app): State<Arc<App>>, request: JsonBody) -> Result<Respon
     ] {
         request.as_object_mut().unwrap().entry(key).or_insert(value);
     }
-    let sampling = Sampling::parse(&request, session.tokens.vocab)?;
+    let sampling = Sampling::parse(&request, session.tokens.vocab, &Value::Null)?;
     if sampling.min_tokens as usize > maximum {
         return Err(ApiError::bad(
             "min_tokens exceeds the output limit",
@@ -1239,7 +1245,7 @@ async fn test_query(State(app): State<Arc<App>>) -> Result<Json<Value>> {
                 .map_err(|e| ApiError::bad(e.to_string(), ""))?,
         );
     }
-    let sampling = Sampling::parse(&json!({"temperature":0.8}), session.tokens.vocab)?;
+    let sampling = Sampling::parse(&json!({"temperature":0.8}), session.tokens.vocab, &Value::Null)?;
     let mut generation = app.backend.submit(
         &session,
         Submit {

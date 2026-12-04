@@ -14,6 +14,7 @@ pub const INKLING_IMAGE: u32 = 200054;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Qwen,
+    Qwen4, // Qwen's, its reasoning compact (<think>reasoning</think>answer) and its efforts low, high, xhigh and off
     DeepSeek,
     Inkling,
 }
@@ -21,7 +22,7 @@ pub enum Kind {
 impl Kind {
     pub fn pad(self) -> u32 {
         match self {
-            Kind::Qwen => IMAGE_PAD,
+            Kind::Qwen | Kind::Qwen4 => IMAGE_PAD,
             Kind::DeepSeek => DEEPSEEK_IMAGE,
             Kind::Inkling => INKLING_IMAGE,
         }
@@ -165,7 +166,7 @@ pub async fn prepare(part: &Value, maximum: usize, kind: Kind) -> Result<Picture
         match kind {
             Kind::DeepSeek => return Ok(deepseek_plan(&image, maximum)),
             Kind::Inkling => return Ok(inkling_plan(&image, maximum)),
-            Kind::Qwen => {}
+            Kind::Qwen | Kind::Qwen4 => {}
         }
         let (w, h) = (w as f64, h as f64);
         let (mut wb, mut hb) = (

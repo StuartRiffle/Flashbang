@@ -10,14 +10,14 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SOURCES = json.loads((HERE / "model_sources.json").read_text())
 CATALOG = ROOT / "fe/catalog.json"
-REPOS = {"qfn": "Qwen3.8-Flash-Next-Flashbang", "27b": "Qwen3.8-27B-Flashbang", "9b": "Qwen3.5-9B-Flashbang",
-         "dsf": "DeepSeek-V4.1-Flash-1017-Flashbang", "ink": "Inkling-2-Mini-Flashbang"}
-BASE = {"qfn": "Qwen/Qwen3.8-Flash-Next", "27b": "Qwen/Qwen3.8-27B", "9b": "Qwen/Qwen3.5-9B", "dsf": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-        "ink": "thinkingmachines/Inkling-2-Mini"}
+REPOS = {"qfn": "Qwen3.8-Flash-Next-Flashbang", "35b": "Qwen4-35B-A3B-Flashbang", "27b": "Qwen3.8-27B-Flashbang",
+         "9b": "Qwen3.5-9B-Flashbang", "dsf": "DeepSeek-V4.1-Flash-1017-Flashbang", "ink": "Inkling-2-Mini-Flashbang"}
+BASE = {"qfn": "Qwen/Qwen3.8-Flash-Next", "35b": "Qwen/Qwen4-35B-A3B", "27b": "Qwen/Qwen3.8-27B", "9b": "Qwen/Qwen3.5-9B",
+        "dsf": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "ink": "thinkingmachines/Inkling-2-Mini"}
 PIECE = 16 << 20   # torrent piece length
 
 
-def core(path):   # tensor bytes that want RAM or VRAM: every tensor but QFN's n-gram table
+def core(path):   # tensor bytes that want RAM or VRAM: every tensor but the Qwen MoE models' n-gram table
     with zipfile.ZipFile(path) as z:
         names = {l.split()[-1] for m in ("manifest.txt", "vision.manifest.txt", "mtp.manifest.txt") if m in z.namelist()
                  for l in z.read(m).decode().splitlines() if l.startswith("t ") and not l.startswith("t per_layer_token_embd")}

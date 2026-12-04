@@ -25,7 +25,8 @@ pub enum Token {
 pub struct Session {
     pub memory: SharedMemory,
     pub tokens: Arc<Tokens>,
-    pub model: String,
+    pub model: String, // the package's name
+    pub id: String,    // its model's id (qfn)
     stopped: AtomicBool,
 }
 
@@ -117,11 +118,13 @@ impl Backend {
         memory: SharedMemory,
         tokens: Arc<Tokens>,
         model: String,
+        id: String,
     ) -> Arc<Session> {
         let session = Arc::new(Session {
             memory,
             tokens,
             model,
+            id,
             stopped: AtomicBool::new(false),
         });
         self.lock().session = Some(session.clone());
@@ -616,6 +619,7 @@ mod tests {
             memory: SharedMemory::create().unwrap(),
             tokens: Arc::new(Tokens::load(&model).unwrap()),
             model: "qfn".into(),
+            id: "qfn".into(),
             stopped: AtomicBool::new(false),
         });
         let backend = Backend::default();
