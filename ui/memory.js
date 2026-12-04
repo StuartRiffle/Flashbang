@@ -136,9 +136,9 @@ export function memory() {
       download.disabled = true;
       $("heap-results").replaceChildren();
     },
-    // at most once a second: the stats come every 250 ms
+    // at most once a second (the stats come every 250 ms); a new memory report at once
     render() {
-      if (performance.now() - drawn < 1000) return;
+      if (last === st.mem && performance.now() - drawn < 1000) return;
       drawn = performance.now();
       $("memory-readout").textContent = st.sys ? `${bytes(st.sys.proc_rss || 0)} engine RAM · ${bytes(st.sys.ram_total - st.sys.ram_used)} free system RAM` : "";
       const caches = st.stats?.caches;

@@ -676,12 +676,14 @@ tokens.
   time): timeline of every lane, the experts' marks and the KV store's copies and files, load strip (right-click: the
   pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;
   "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars, budgets
-  and DRAM caches; redrawn once a second), Model (a row per model with a cell per package: size colored by fit,
-  installed, loaded or a download's progress; the selected package's details and actions: download, cancel,
-  resume, load, unload, delete; folders; updates), Chat (below), Tensors (tensor viewer), Settings (with the front
-  end's Server card: port, model alias, chat history and its folder). During startup the conductor keeps the telemetry going while a helper thread runs the
-  long phases (`expert_preload_all`'s reads, a span per expert on the IO rows; building the stages), so the timeline
-  moves. Telemetry arrives batched over `/ws?batch=1`.
+  and DRAM caches; redrawn once a second, and when a memory report arrives), Model (a row per model with a cell per
+  package: size colored by fit, installed, loaded or a download's progress; the selected package's details and
+  actions: download, cancel, resume, load, unload, delete; folders; updates), Chat (below), Tensors (tensor viewer),
+  Settings (with the front end's Server card: port, model alias, chat history and its folder). During startup the
+  conductor keeps the telemetry going while a helper thread runs the long phases (`expert_preload_all`'s reads, a
+  span per expert on the IO rows; building the stages), so the timeline moves. Telemetry arrives batched over
+  `/ws?batch=1`; a browser that connects gets the latest machine metrics, hello, memory report, stats and settings,
+  in that order (the metrics are sampled only while a browser watches, so they can be the oldest).
 - **Chat page** (`ui/chat.js`, `ui/markdown.js`): a conversation with the loaded model over `/v1/chat/completions`
   (streamed; Stop drops the request, which cancels it), for quick questions and to see that a model works. Each chat
   has its own system prompt, reasoning effort and temperature. Attachments, by the button, pasting or dropping: PNG,
