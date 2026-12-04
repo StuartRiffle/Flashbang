@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-03
+
 ### Added
 
 - Qwen4 35B A3B: a 35B mixture-of-experts model with 3B active, in Q2, Q3 and Q4 packages with its vision encoder
