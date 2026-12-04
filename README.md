@@ -65,7 +65,7 @@ This timeline shows one forward pass of QFN 3.8.
 
 - The 48 layers are split across two GPUs, and you can see when processing moves from the first to the second.
 - N-grams are too large to fit in memory, so they are loaded from disk at the start of every step.
-- The most commonly used experts are kept in VRAM, but others must be handled by the CPU, which you can see in red below. In the meantime, the GPU is stalled.
+- The most commonly used experts are kept in VRAM, but others must be handled by the CPU, which you can see in red above. In the meantime, the GPU is stalled.
 - Hot DRAM experts are promoted to the cache over time, asynchronously.
 
 ## Getting started
