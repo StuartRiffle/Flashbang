@@ -423,7 +423,9 @@ impl Backend {
 
     pub fn subscribe(&self) -> Subscription {
         let mut state = self.lock();
-        let mut replay = [ipc::HELLO, ipc::MEM, ipc::STATS, ipc::SYS, ipc::CONFIG]
+        // SYS first: sampled only while a browser watches, it can predate the engine's frames (a backend still loading
+        // when the last browser left), and the UI drops the memory report on a backend that is down
+        let mut replay = [ipc::SYS, ipc::HELLO, ipc::MEM, ipc::STATS, ipc::CONFIG]
             .iter()
             .filter_map(|kind| state.frames.get(kind).map(Record::frame))
             .collect::<Vec<_>>();

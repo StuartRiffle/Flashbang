@@ -6,6 +6,14 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Fixed
+
+- The Memory page could lose every GPU allocation, the whole bar shown as other usage, until the engine restarted:
+  the front end samples the machine metrics only while a browser watches, and a tab coming back after an engine
+  restart it missed was sent the stale "backend not ready" after the engine's memory report, which it then dropped.
+  The metrics now come first. The page also redraws as soon as a memory report arrives (it had waited up to a second,
+  so the bars showed empty for a moment whenever the tab came back).
+
 ## [0.7.0] - 2026-12-03
 
 ### Added
