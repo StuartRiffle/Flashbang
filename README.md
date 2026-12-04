@@ -4,13 +4,30 @@ Flashbang is a local AI model server with built-in profiling tools. It's optimiz
 
 ![Inference timeline](./misc/timeline-busy2.gif)
 
-Flashbang runs large language models on your own PC and serves them to other programs through an OpenAI-compatible
-API. It is built for a workstation with one or more NVIDIA GPUs: models that fit go entirely on the GPUs, and
-mixture-of-experts models that don't can keep part of their weights in system RAM and run them on the CPU.
+On Windows, the server is an app that runs in the system tray. The dashboard and settings can be found at `http://127.0.0.1:11434` by default. The server is OpenAI-compatible and works with standard coding harnesses.
 
-It comes as a Windows tray app. You pick a model, it downloads it, and from then on any tool that can talk to an
-OpenAI endpoint (a chat client, a coding assistant, your own scripts) can use it at `http://127.0.0.1:11434/v1`. A
-dashboard in the browser shows what the engine is doing while it works.
+## Features
+
+- Realtime scheduling dashboard
+- Expert cache monitor/telemetry
+- Paged KV cache
+- Automatic prompt caching
+- Splits layers across multiple GPUs
+- Concurrency limited only by DRAM
+- Speculative decoding, multiple steps
+- Vision support
+- Long context (up to 1M) for supported models
+- SIMD kernel variants for multiple intruction sets
+- All common block compression formats
+- N-gram streaming and caching
+- Demand-loading of experts
+- Can run models larger than memory
+
+## Limitations
+
+- Only specific packaged models are supported (list below)
+- Only one model can be loaded/served per instance of Flashbang
+- Not well tested, there are sure to be bugs
 
 ## Models
 
@@ -23,7 +40,7 @@ The following models are supported. Weights are on Hugging Face, with a range of
 
 ## Performance
 
-Flashbang on a 128GB workstation with a 4090 and a 3090 (at 280W) runs:
+Flashbang on a 128GB workstation with a 4090 and a 3090 (at 280W) was measured running:
 - Qwen 27B Q4 at **84 tok/s**
 - Qwen 3.8 Flash Next Q3 at **119 tok/s**
 - Inkling 2 Mini Q4 at **164 tok/s**
@@ -32,54 +49,34 @@ Flashbang on a 128GB workstation with a 4090 and a 3090 (at 280W) runs:
 
 ## Window into VRAM
 
+The Memory page of the UI shows what is taking up space in VRAM.
+
 ![Inference timeline](./misc/memory-view.png)
 
 ## One step of Qwen 3.8 Flash Next
 
-This is a timeline for one forward pass of QFN 3.8, all 48 layers.
+This timeline shows one forward pass of QFN 3.8. 
 
 ![Inference timeline](./misc/annotated-step.png)
 
-
+- The 48 layers are split across two GPUs, and you can see when processing moves from the first to the second.
+- N-grams are too large to fit in memory, so they are loaded from disk at the start of every step.
+- The most commonly used experts are kept in VRAM, but others must be handled by the CPU, which you can see in red below. In the meantime, the GPU is stalled.
+- Hot DRAM experts are promoted to the cache over time, asynchronously.
 
 ## Getting started
 
-You need Windows 10 or 11 and a CUDA-compatible GPU.
+For Windows:
 
 1. Download `Flashbang-Setup-<version>.exe` from the [releases page](https://github.com/StuartRiffle/Flashbang/releases)
    and run it. It installs for your user account only and doesn't need administrator rights.
 2. Flashbang starts in the system tray. Double-click the icon to open the status window, then use **Model** to open
-   the dashboard's Model page, where you choose, download and load a model. Models that have loaded once are offered
-   in the tray's menu and under **Model** from then on.
-3. Once the model is loaded, point your client at `http://127.0.0.1:11434/v1`. Any API key works. Use `current` as the
-   model name, and it will keep working when you switch models.
+   the dashboard's Model page, where you choose, download and load a model.
+3. Once the model is loaded, point your client at `http://127.0.0.1:11434/v1`. No API key is needed. The model name 'current' always resolves to whichever model is loaded.
 
-Settings, logs and downloaded models live in `%LOCALAPPDATA%\Flashbang`. Models can be kept on another drive (Model
-page, Storage). The app updates itself when a new release comes out.
+Settings, logs and downloaded models live in `%LOCALAPPDATA%\Flashbang`. Models can be kept on another drive (Model page, Storage).
 
-## Using the API
-
-These endpoints are available:
-
-- `/v1/chat/completions` 
-- `/v1/responses`
-- `/v1/completions` for plain completion, including fill-in-the-middle for code (`suffix`). llama.cpp's `/infill`
-  works too.
-- `/v1/models`
-- `/health`
-
-## What it does
-
-- Splits a model's layers across several GPUs when one isn't enough, and keeps mixture-of-experts weights that don't
-  fit in RAM, computing them on the CPU. It learns which experts get used most and keeps those on the GPUs.
-- Serves many requests at once, adding new ones to the batch as others finish.
-- Speculative decoding: each model's small draft head guesses a few tokens ahead and the full model checks them in
-  one pass, which speeds up a single conversation without changing its output.
-- Saves the model's state for prompts it has seen, in RAM and on disk. A long chat or an agent loop that resends its
-  history doesn't have to process it again.
-- Long contexts, up to a million tokens on models that support it.
-- A dashboard with a live timeline of every GPU and CPU thread, memory use, the KV cache, live views of each
-  conversation, a speed test, and every engine setting.
+For Linux, build and run the server as described below.
 
 ## The code
 
@@ -95,6 +92,8 @@ These endpoints are available:
 | `installer/` | The Windows installer script. |
 
 ## Building
+
+The easiest way to build the code is to have a coding agent do it.
 
 On Windows you need CUDA 11.2 with the Visual Studio 2019 compiler, Visual Studio 2022 for the C++ code, and Rust.
 
