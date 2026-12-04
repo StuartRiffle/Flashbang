@@ -42,13 +42,14 @@ The following models are supported. Weights are on Hugging Face, with a range of
 ## Performance
 
 Flashbang on a 128GB workstation with a 4090 and a 3090 (at 280W), using 44GB VRAM, was measured running:
-- Qwen 27B Q4 at **84 tok/s**
-- Qwen 3.8 Flash Next Q3 at **119 tok/s**
-- Inkling 2 Mini Q4 at **164 tok/s**
+- Qwen 27B (Q4) at **84 tok/s**
+- Qwen 3.8 Flash Next (Q3) at **119 tok/s**
+- Qwen 4 35B A3B (Q4) at **159 tok/s**
+- Inkling 2 Mini (Q4) at **164 tok/s**
 
 ![Model timings](./misc/timing-charts.png)
 
-DeepSeek V4.1 Flash 1017 (Q2) also runs on this workstation at maybe 10-15 tok/s decoding, while loading about 100MB/s from SSD. It's not really usable. The DeepSeek Q4 build was also tested on a cloud machine with 4x 5090, for 128GB total VRAM (chart above). There Flashbang was able to run 32 concurrent streams at 44 tok/s each.
+DeepSeek V4.1 Flash 1017 (Q2) also runs on this workstation at maybe 10-15 tok/s decoding, while loading about 100MB/s from SSD. It's pretty painful. The DeepSeek Q4 build was also tested on a cloud machine with 4x 5090, for 128GB total VRAM (chart above). There Flashbang was able to run 32 concurrent streams at 44 tok/s each.
 
 ## Window into VRAM
 
