@@ -6,6 +6,24 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- Qwen4 35B A3B: DFlash2 drafts (`dflash`), RadixArk's 5-layer block drafter over the model's hidden states, bundled
+  in the 35B packages as Q8_0 (514 MiB more VRAM on the last GPU). It drafts a block of 7 tokens a step, and a step
+  verifies as many as their calibrated chances to stand pay for (up to `mtp_depth`, now 0 for auto: MTP 1, DFlash2 7).
+  Writing code greedily (with `mtp_min_p 0.2`), one stream runs 13 - 47% faster than with MTP drafts; with thinking on
+  and the model card's sampling, as an agent's requests run, and on prose, MTP is faster, so it stays the default
+  (TUNING.md).
+- `tool/dflash_ref.py`: a numpy reference of the DFlash2 drafter over the engine's dumps (`FB_DFLASH_DUMP`): how
+  often the engine's drafts are its own, and how many of each block the sequence keeps.
+
+### Changed
+
+- `tool/model_zip.py` stores a tensor over 4 GiB in parts of whole rows, each its own ZIP entry (the n-gram tables
+  of the 35B, Flash Next and DSF), since the Hugging Face Hub's scanner flags a member over 10 GB as unsafe;
+  `--split-parts` rewrites a built package so. The 35B packages are republished in parts, which needs this engine;
+  packages with the table in one entry still load.
+
 ### Fixed
 
 - The Memory page could lose every GPU allocation, the whole bar shown as other usage, until the engine restarted:

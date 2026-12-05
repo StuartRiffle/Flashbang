@@ -178,6 +178,13 @@
           "size": 902822144
         }
       ],
+      "dflash": {
+        "name": "qwen4-35b-a3b-dflash2-q8.gguf",
+        "source": "dflash2_35b",
+        "sha256": "644851a9ddd57419d86ea942560bf0b7c0c8d33e5f0887c703148c63740377f3",
+        "size": 539371648,
+        "quant": "q8_0"
+      },
       "assets": [
         {
           "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c06f0c19d9411aba77f8d5948f69ae825c7161cb/tokenizer-compat/tokenizer.json",
@@ -237,6 +244,13 @@
           "size": 902822144
         }
       ],
+      "dflash": {
+        "name": "qwen4-35b-a3b-dflash2-q8.gguf",
+        "source": "dflash2_35b",
+        "sha256": "644851a9ddd57419d86ea942560bf0b7c0c8d33e5f0887c703148c63740377f3",
+        "size": 539371648,
+        "quant": "q8_0"
+      },
       "assets": [
         {
           "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c06f0c19d9411aba77f8d5948f69ae825c7161cb/tokenizer-compat/tokenizer.json",
@@ -296,6 +310,13 @@
           "size": 902822144
         }
       ],
+      "dflash": {
+        "name": "qwen4-35b-a3b-dflash2-q8.gguf",
+        "source": "dflash2_35b",
+        "sha256": "644851a9ddd57419d86ea942560bf0b7c0c8d33e5f0887c703148c63740377f3",
+        "size": 539371648,
+        "quant": "q8_0"
+      },
       "assets": [
         {
           "url": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c06f0c19d9411aba77f8d5948f69ae825c7161cb/tokenizer-compat/tokenizer.json",
@@ -1437,5 +1458,21 @@
         "sha256": "b933b44559879449b1baf2af8385c5c237347307e3fd452394870cb53e6eab6d"
       }
     ]
+  },
+  "dflash2_35b": {
+    "repo": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7/",
+    "files": [
+      {
+        "name": "model.safetensors",
+        "sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+        "size": 790326352
+      },
+      {
+        "name": "config.json",
+        "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+        "size": 2072
+      }
+    ],
+    "license": "none declared by RadixArk"
   }
 }

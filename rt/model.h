@@ -35,13 +35,51 @@ struct Tensor {
     size_t size = 0, offset = 0;      // bytes, start in the backing file
     shared_ptr<fio::File> f;
     shared_ptr<const uint8_t> mapping;
+    // a tensor stored as several archive entries (whole rows each, as tool/model_zip.py splits those over 4 GiB):
+    // each part's start in the file and bytes (offset: the first's); mapped, base is the archive's mapping and data null
+    vector<pair<size_t, size_t>> parts;
+    const uint8_t* base = nullptr;
 
-    bool read(size_t off, size_t n, void* dst) const { return off <= size && n <= size - off && f->read(offset + off, n, dst); }
+    // where byte off of the tensor is in the file (a row never spans two parts)
+    size_t pos(size_t off) const {
+        for (auto& [o, n] : parts) {
+            if (off < n)
+                return o + off;
+            off -= n;
+        }
+        return offset + off;
+    }
+
+    bool read(size_t off, size_t n, void* dst) const {
+        if (off > size || n > size - off)
+            return false;
+
+        if (parts.empty())
+            return f->read(offset + off, n, dst);
+
+        for (auto& [o, k] : parts) {   // each part's share of the range
+            if (off >= k) {
+                off -= k;
+                continue;
+            }
+
+            const size_t m = std::min(n, k - off);
+            if (!f->read(o + off, m, dst))
+                return false;
+
+            dst = (uint8_t*)dst + m;
+            n -= m;
+            off = 0;
+            if (!n)
+                break;
+        }
+        return true;
+    }
 
     // bytes per row
     size_t nb1() const { return (size_t)(ne[0] / fb::kTypes[type].block) * fb::kTypes[type].bytes; }
 
-    const uint8_t* row(int64_t i) const { return data + i * nb1(); }
+    const uint8_t* row(int64_t i) const { return data ? data + i * nb1() : base + pos(i * nb1()); }
 
     const float* f32() const {
         if (type != fb::T_F32) {
@@ -273,7 +311,7 @@ struct Model {
             } else if (kind == "hp") {
                 for (string v; s >> v;)
                     hp[key].push_back(v);
-            } else if (kind == "t") {   // t <name> <type> <ne ...> <file>
+            } else if (kind == "t") {   // t <name> <type> <ne ...> <file> (a tensor in parts: <file>+<file>+..)
                 Tensor x;
                 x.name = key;
                 vector<string> f;
@@ -287,15 +325,23 @@ struct Model {
                     x.ne[i - 1] = std::stoll(f[i]);
                 x.path = root + (zip ? "#" : "/") + f.back();
                 if (zip) {
-                    auto it = zip->entries.find(f.back());
-                    if (it == zip->entries.end())
-                        return false;
+                    std::istringstream names(f.back());
+                    for (string e; std::getline(names, e, '+');) {
+                        auto it = zip->entries.find(e);
+                        if (it == zip->entries.end())
+                            return false;
 
+                        x.parts.push_back({ it->second.off, it->second.size });
+                        x.size += it->second.size;
+                    }
                     x.f = zip->file;
-                    x.size = it->second.size;
-                    x.offset = it->second.off;
-                    if (map)
+                    x.offset = x.parts[0].first;
+                    if (x.parts.size() == 1)
+                        x.parts.clear();
+                    if (map && x.parts.empty())
                         x.data = zip->data.get() + x.offset;
+                    else if (map)
+                        x.base = zip->data.get();
                 } else {
                     x.f = make_shared<fio::File>();
                     if (map ? !(x.data = map_file(x.path, x.size)) : !x.f->init(x.path, direct)) {
@@ -325,6 +371,10 @@ struct Model {
 
                 if (x.ne[0] <= 0 || x.ne[0] % fb::kTypes[x.type].block || expected != x.size)
                     return false;
+
+                for (auto& [o, n] : x.parts)
+                    if (n % x.nb1())
+                        return false;
 
                 t[key] = x;
             }

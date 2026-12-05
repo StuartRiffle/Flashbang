@@ -154,6 +154,30 @@ python tool\load.py --n 16                                        the same throu
   stream ran 29 - 34 tok/s without drafts at the default `mtp_expert_mib 1024` (292 of its 384 experts on the CPU,
   the draft pass too dear for the gate) and 43 - 49 tok/s with `mtp_expert_mib -1` once drafting turned on (about
   34 drafts a second, half standing). Under load the gate keeps drafts off either way.
+- **DFlash2** (the 35B, `dflash`): `tool/dflash_ref.py` over a dump of one greedy coding prompt (Q2, 128 blocks): the
+  engine's drafts are the reference's up to the first difference in 99% of blocks for the first and 88% for all seven
+  (their probabilities within 0.008 on average), and the sequence keeps 3.7 of each block's 7, the same with the bf16
+  drafter as with the packages' Q8_0. A draft pass costs about 1.1 ms on a 4090 (Nsight: the lm head's candidates
+  0.38, the block attention 26 us a layer). One stream through the front end on a 4090 (6 coding prompts x 512
+  greedy tokens after 3 warm-up requests, `expert_preload_all`; `vram_limit_mib` the footprint less 780 MiB, the GPU's
+  use then 30 - 90 MiB under the footprint; 8 GB: context 16K, 4 slots, no vision; 10: 32K, 4, none; 12: 32K, 8,
+  none; 16: 64K, 8, vision; 20: 128K, 16, vision), DFlash2 at `mtp_min_p 0.2` against MTP's best of depth 1 and 2, tok/s:
+
+  | VRAM | Q2 | Q3 | Q4 |
+  |---|---|---|---|
+  | 8 GB | 124 / 96 | 84 / 70 | 68 / 60 |
+  | 10 GB | 158 / 113 | 110 / 85 | 85 / 72 |
+  | 12 GB | 183 / 136 | 127 / 97 | 98 / 81 |
+  | 16 GB | 239 / 162 | 159 / 114 | 123 / 96 |
+  | 20 GB | 259 / 197 | 180 / 130 | 139 / 107 |
+
+  (DFlash2 the mean of two runs; a run varies about 4%.) `mtp_min_p` 0.3 was within that, 0.1 and 0.5 8% slower
+  (10 GB Q2), and `mtp_depth 4` no faster than 7. Prose is another matter (`bench`, Q2 on the 4090 alone, 6 stories x
+  512 tokens): MTP depth 1 187 tok/s, depth 2 180, DFlash2 at `mtp_min_p` 0.1 / 0.2 / 0.3 / 0.5 174 / 174 / 164 / 154.
+  So is sampling: with thinking on and the card's sampling (temperature 1.0; the same front-end runs, up to 4096
+  tokens, about three quarters of them thinking) MTP depth 1 was faster overall, 56.1 / 94.5 / 169.7 tok/s against
+  DFlash2's 54.2 / 87.4 / 137.0 (8 GB Q4, 12 GB Q3, 20 GB Q2); DFlash2 still led on the answers (code), 58.3 / 98.0 /
+  202.6 against 56.9 / 95.0 / 181.2.
 - **Prefill**: a chunk touches nearly every expert of a layer, so single-stream prefill is bound by the CPU experts
   under the cpu policy. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to hurt.
 - **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own

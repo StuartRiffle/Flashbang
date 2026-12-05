@@ -19,8 +19,9 @@ PIECE = 16 << 20   # torrent piece length
 
 def core(path):   # tensor bytes that want RAM or VRAM: every tensor but the Qwen MoE models' n-gram table
     with zipfile.ZipFile(path) as z:
-        names = {l.split()[-1] for m in ("manifest.txt", "vision.manifest.txt", "mtp.manifest.txt") if m in z.namelist()
-                 for l in z.read(m).decode().splitlines() if l.startswith("t ") and not l.startswith("t per_layer_token_embd")}
+        names = {e for m in ("manifest.txt", "vision.manifest.txt", "mtp.manifest.txt") if m in z.namelist()
+                 for l in z.read(m).decode().splitlines() if l.startswith("t ") and not l.startswith("t per_layer_token_embd")
+                 for e in l.split()[-1].split("+")}
         return sum(z.getinfo(n).file_size for n in names)
 
 
@@ -55,6 +56,12 @@ def card(model, recipes, ns):
     lic = {"qfn": "license: other\nlicense_name: qwen-community-1.0\nlicense_link: LICENSE", "dsf": "license: mit"}.get(model, "license: apache-2.0")
     link = lambda r: "[{0}](https://huggingface.co/{0}) {1}".format(*source(r).split(" ", 1))
     rows = "\n".join(f"| {r['quant']} | `{r['name']}.flashbang.zip` | {link(r)} |" for r in recipes)
+    drafter = ""   # a DFlash2 drafter's credit (RadixArk's, for the 35B)
+    if "dflash" in recipes[0]:
+        repo, rev = SOURCES[recipes[0]["dflash"]["source"]]["repo"].split("huggingface.co/")[1].rstrip("/").split("/resolve/")
+        drafter = (f"\nThe packages also carry the DFlash2 drafter of [{repo}](https://huggingface.co/{repo}) (revision "
+                   f"`{rev[:8]}`), its matrices converted to Q8_0; Flashbang drafts with it when `dflash` is on (MTP stays the default). Its repository "
+                   "declares no license of its own.\n")
     return f"""---
 {lic}
 base_model: {BASE[model]}
@@ -72,7 +79,7 @@ downloads them; a `.torrent` beside each uses this repository as its web seed.
 {rows}
 
 The weights are those of the quantized GGUFs named above, under the license of the base model (LICENSE here).
-"""
+{drafter}"""
 
 
 def main():
