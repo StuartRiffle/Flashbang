@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
 ### Added
 
 - Qwen4 35B A3B: DFlash2 drafts (`dflash`), RadixArk's 5-layer block drafter over the model's hidden states, bundled
