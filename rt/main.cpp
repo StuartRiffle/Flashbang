@@ -1061,7 +1061,24 @@ int main(int argc, char** argv) {
         has_mtp = tc.model.load(mp, false, direct) && tc.model.hp.count("dflash.target_layers");
         printf("DSpark: %s\n", has_mtp ? mp.c_str() : ("no manifest at " + mp + ", drafts off").c_str());
     }
-    if (cfg.b("mtp") && mode != "kbench" && A::qfn) {
+    // the DFlash2 drafter (Qwen4 35B A3B's): its manifest joins the model's (on the last GPU, beside the head), in place
+    // of the MTP layer; its shape must be the one rt/dflash.cu's kernels are for
+    bool has_df = false;
+    if (A::qfn && !dense && cfg.b("mtp") && cfg.b("dflash") && mode != "kbench") {
+        const string dp = fbr::model_part(manifest, "dflash");
+        const bool got = tc.model.load(dp, false, direct);
+        auto is = [&](const char* k, int64_t v) { return tc.model.hp.count(k) && tc.model.hpi(k) == v; };
+        has_df = got && A::D == dfl::D && is("dflash2.width", dfl::D) && is("dflash2.layers", dfl::NL) && is("dflash2.heads", dfl::NH) &&
+                 is("dflash2.kv_heads", dfl::NKV) && is("dflash2.head_dim", dfl::HD) && is("dflash2.ffn", dfl::FF) &&
+                 is("dflash2.block_size", dfl::BS) && is("dflash2.window", dfl::WIN) && is("dflash2.conv_kernel", 2) &&
+                 is("dflash2.conv_group", dfl::CG) && is("dflash2.selector_rank", dfl::RANK) && is("dflash2.selector_top_k", dfl::TOPK) &&
+                 is("dflash2.vocab", A::NV) && tc.model.hp["dflash2.target_layers"].size() == dfl::NT;
+        if (got && !has_df)   // not this drafter: its tensors leave the model
+            for (auto it = tc.model.t.begin(); it != tc.model.t.end();)
+                it = it->first.rfind("dflash.", 0) == 0 ? tc.model.t.erase(it) : std::next(it);
+        printf("DFlash2: %s\n", has_df ? dp.c_str() : got ? "not a drafter for this model, MTP instead" : ("no manifest at " + dp + ", MTP instead").c_str());
+    }
+    if (cfg.b("mtp") && mode != "kbench" && A::qfn && !has_df) {
         const string nx = "blk." + to_string(dense ? dn::NL : A::NL);
         if (dense || tc.model.find(nx + ".nextn.eh_proj.weight")) {   // the model's own nextn layer
             has_mtp = tc.model.find(nx + ".nextn.eh_proj.weight") != nullptr;
@@ -1089,7 +1106,9 @@ int main(int argc, char** argv) {
     }
 
     // the MTP chain (QFN and dense models): its drafts' embeddings are the draft vocabulary's rows
-    qfn::mtp_depth = has_mtp && !dvoc.empty() ? std::clamp(cfg.i("mtp_depth"), 1, 4) : 1;
+    const int depth = cfg.i("mtp_depth");   // (0: auto)
+    qfn::mtp_depth = has_mtp && !dvoc.empty() ? std::clamp(depth, 1, 4) : has_df ? depth > 0 ? std::min(depth, dfl::BS - 1) : dfl::BS - 1 : 1;
+    qfn::dflash = has_df;
     qfn::mtp_min_p = (float)atof(cfg.s("mtp_min_p").c_str());
     auto set_chain = [&] { qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? 16 : 4; };
     set_chain();
@@ -1098,7 +1117,10 @@ int main(int argc, char** argv) {
         qfn::mtp_head_q4 = cfg.b("mtp_head_q4") && !dvoc.empty();
         qfn::sample_cands = cfg.b("sample_candidates");
     }
-    if (qfn::mtp_depth > 1)
+    if (has_df)
+        printf("DFlash2 drafts: up to %d a step, each while the chance that it and every one before it stand is %.2f or more\n",
+               qfn::mtp_depth, qfn::mtp_min_p);
+    else if (qfn::mtp_depth > 1)
         printf("MTP chain: up to %d drafts a step, each after the first at a draft-head probability of %.2f or more\n",
                qfn::mtp_depth, qfn::mtp_min_p);
     const int nbuf = qfn::mtp_depth + 1;   // a chain slot's recurrent-state buffers
@@ -1166,7 +1188,7 @@ int main(int argc, char** argv) {
     int n2 = 0;   // slots with a second state buffer: the ones that may draft (set once the slot count is known)
     const int mtp_auto_n = dense || info->arch == Arch::INK ? 64 : 8;   // mtp_streams 0 (auto): 8; a dense model, Inkling 64
     auto mtp_streams = [&] { return cfg.i("mtp_streams") > 0 ? cfg.i("mtp_streams") : mtp_auto_n; };
-    auto set_n2 = [&] { n2 = has_mtp ? A::qfn ? std::min(slots, mtp_streams()) : slots : 0; };   // (DSF: no state buffers)
+    auto set_n2 = [&] { n2 = has_mtp || has_df ? A::qfn ? std::min(slots, mtp_streams()) : slots : 0; };   // (DSF: no state buffers)
 
     // At least one full context, including when sizing the slots and expert cache.
     auto pages_per = [&](int ns) { return std::max(cfg.i("kv_pages") > 0 ? cfg.i("kv_pages") : 12 * ns, (context_tokens + KP - 1) / KP); };
@@ -1919,7 +1941,7 @@ int main(int argc, char** argv) {
                              ",\"kv_token_bytes\":" + to_string(kvtb) + ",\"kv_format\":\"" + kv_name(kvt) +
                              "\",\"state_bytes\":" + to_string(st) + ",\"gpus\":" + to_string(ndev) + ",\"bounds\":[" + bounds + "]" +
                              ",\"vision\":" + to_string(vis_bytes ? venc.max_tok : 0) +
-                             ",\"mtp_streams\":" + to_string(has_mtp ? mtp_streams() : 0) + ",\"model\":\"" +
+                             ",\"mtp_streams\":" + to_string(has_mtp || has_df ? mtp_streams() : 0) + ",\"model\":\"" +
                              std::filesystem::absolute(manifest).generic_string() + "\"";
         string j = hello_json(mode, extra + memory_info + tensor_info);
         return frame(F_HELLO, j.data(), j.size());
@@ -2037,7 +2059,7 @@ int main(int argc, char** argv) {
             const fbr::Tensor* tab = &tc.model.get("per_layer_token_embd.weight");
             auto next = make_shared<atomic<size_t>>(0);
             for (auto& t : spawn(8, wcpus, bg, [&tc, tab, next](int) {
-                     while (tc.ngram.load_flat(*tab->f, (*next)++, tab->offset)) {
+                     while (tc.ngram.load_flat((*next)++, [tab](size_t o, size_t n, void* d) { return tab->read(o, n, d); })) {
                      }
                  }))
                 pre.push_back(std::move(t));
@@ -2143,6 +2165,9 @@ int main(int argc, char** argv) {
         const size_t sb = sfmt ? 2 : 4, ng = M::gdn_before(M::NLAY);
         const size_t oC = ng * M::SW * sb;       // the offsets of the conv tails, the n-gram history
         const size_t oP = oC + ng * M::CW * 4;
+        size_t rb = 0;                           // after them, a drafting slot's DFlash2 context ring
+        if constexpr (requires(M * x) { x->dring; })
+            rb = qfn::dflash ? (size_t)dfl::NL * dfl::RING * 2 * dfl::KVW * 2 : 0;
         for (M* m : st0) {
             if (!ps)
                 continue;
@@ -2159,9 +2184,12 @@ int main(int argc, char** argv) {
             if constexpr (M::PB > 0)
                 if (m->sP)
                     ps->push_back({ dev, (uint8_t*)(m->phist + b * m->sP), m->sP * 4, h + oP });
+            if constexpr (requires(M * x) { x->dring; })
+                if (m->dring && slot < m->n2)
+                    ps->push_back({ dev, (uint8_t*)m->dring + slot * rb, rb, h + oP + M::PB });
         }
 
-        return oP + M::PB;
+        return oP + M::PB + rb;
         }
     };
 
@@ -2201,7 +2229,7 @@ int main(int argc, char** argv) {
 
     auto kv_fp = [&] {   // what a snapshot must match: the model, the state and KV formats, the MTP layer, the layout
         const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : A::dsf ? "dsf+tails4" : "ink+rings16") + "|" + kv_name(kvt) + "|" + cfg.s("state_format") +
-                         "|" + (has_mtp ? "mtp-prefill" : "") + "|yarn:" + to_string(yarn_factor) + ":" + to_string(yarn_original) +
+                         "|" + (has_mtp ? "mtp-prefill" : "") + (has_df ? "|dflash2-ring" : "") + "|yarn:" + to_string(yarn_factor) + ":" + to_string(yarn_original) +
                          "|pages";
         uint64_t h = 1469598103934665603ull;
         for (unsigned char c : s)
@@ -2351,8 +2379,9 @@ int main(int argc, char** argv) {
         double g = 1, k = 1, d = 0;
         uint64_t off = 0;
     } sgate;
+    static const bool df_dump = getenv("FB_DFLASH_DUMP");   // (its writes would turn the drafts off)
     auto spark_pays = [&](int n) {
-        if (!(A::dsf || A::ink) || !n)
+        if (!(A::dsf || A::ink || has_df) || !n || df_dump)
             return true;
         const double a = vcost.a(), b = vcost.b();
         if (n * (1 + sgate.g) / (a + b * n * (1 + sgate.k) + sgate.d) > n / (a + b * n)) {
@@ -2388,15 +2417,16 @@ int main(int argc, char** argv) {
         // DSpark's drafts (each with its chance to stand): the wave's, in order of that chance, each while it raises the
         // expected tokens a second of a step that costs a + b rows (vcost)
         std::unordered_map<const qfn::Seq*, int> verify;
-        if (sample && (A::dsf || A::ink)) {
+        if (sample && (A::dsf || A::ink || has_df)) {
             vector<pair<float, const qfn::Seq*>> cand;
             double tok = 0;
             for (const qfn::Seq* q : act)
                 if (decodes(q)) {
                     tok++;
+                    const size_t cap = A::qfn && !chains(q, act.size()) ? 1 : q->stand.size();   // (QFN: its state buffers)
                     if (q->draft >= 0)
-                        for (float p : q->stand)
-                            cand.push_back({ p, q });
+                        for (size_t i = 0; i < std::min(cap, q->stand.size()); i++)
+                            cand.push_back({ q->stand[i], q });
                 }
             std::stable_sort(cand.begin(), cand.end(), [](auto& x, auto& y) { return x.first > y.first; });
             const double a = vcost.a(), b = vcost.b(), n = tok;
@@ -2423,7 +2453,9 @@ int main(int argc, char** argv) {
                 continue;
 
             const int nmore = chains(q, act.size()) ? (int)q->more.size() : 0;   // drafts to verify
-            const int nv = q->stand.empty() ? 1 + nmore : verify.count(q) ? verify[q] : 0;
+            int nv = q->stand.empty() ? 1 + nmore : verify.count(q) ? verify[q] : 0;
+            if (A::qfn)   // (DFlash2's: no more than its state buffers hold)
+                nv = std::min(nv, 1 + nmore);
             const bool draft = sample && q->draft >= 0 && nv > 0 && q->mtp_ok && q->slot < n2 && (int)act.size() <= mtp_streams() &&
                                q->toks.size() + 3 <= (size_t)qfn::CTX && q->toks.size() + 2 <= room;
             if (draft) {
@@ -2490,15 +2522,15 @@ int main(int argc, char** argv) {
         }
 
         // the MTP pass only while drafting pays (light load); a QFN sequence that misses one never drafts again (DSF's
-        // window latents run in every step)
+        // window latents and DFlash2's context run in every step; DFlash2: a sequence outside the drafting slots, whose
+        // rows reach no ring, never drafts again, nor do its snapshots)
         int ndec = 0;
         for (auto& g : *segs)
             ndec += g.sample && !g.prompt;
-        const bool mtp = has_mtp && pump.active <= mtp_streams() && spark_pays(ndec);
-        if (!mtp && A::qfn) {
-            for (auto& g : *segs)
+        const bool mtp = (has_mtp || has_df) && pump.active <= mtp_streams() && spark_pays(ndec);
+        for (auto& g : *segs)
+            if (A::qfn && (has_df ? g.sq->slot >= n2 : !mtp))
                 g.sq->mtp_ok = false;
-        }
 
         Step* s = fl[w].s = dense ? dpipes[w].plan(segs, next_id++, mtp) : pipes[w].plan(segs, next_id++, mtp, after, sig);
         fl[w].segs = segs;

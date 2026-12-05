@@ -513,14 +513,15 @@ struct RowLru {
         flat_n = table;
     }
 
-    // chunk c of the table from its file (the threads loading a table take chunks in turn); false when there are no more
-    bool load_flat(const File& f, size_t c, size_t offset = 0) {
+    // chunk c of the table, by read(table offset, bytes, dst) (the threads loading a table take chunks in turn); false
+    // when there are no more
+    bool load_flat(size_t c, const function<bool(size_t, size_t, void*)>& read) {
         if (c * FC >= flat_n)
             return false;
 
         const size_t n = std::min(FC, flat_n - c * FC);
-        if (!f.read(offset + c * FC, n, flat.p + c * FC)) {
-            fprintf(stderr, "cannot read %s\n", f.path.c_str());
+        if (!read(c * FC, n, flat.p + c * FC)) {
+            fprintf(stderr, "cannot read chunk %zu of a table\n", c);
             exit(1);
         }
 

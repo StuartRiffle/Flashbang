@@ -129,23 +129,29 @@ struct Config {
         add("mtp", "1", "restart", "Model and server", "bool", "",
             "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth) or its DSpark drafter (a block of "
             "up to 5 a step for DeepSeek, 7 for Inkling), verified in the next step");
+        add("dflash", "0", "restart", "Model and server", "bool", "",
+            "Qwen4 35B A3B: draft with the package's DFlash2 drafter (RadixArk's: 5 layers over the model's hidden states, a "
+            "block of 7 drafts a step, 514 MiB on the last GPU and an 11 MiB context ring per drafting slot) instead of its MTP "
+            "layer; a step verifies those whose chance to stand (and every one before them) pays for its rows, up to mtp_depth "
+            "(best with mtp_min_p 0.2; faster than MTP writing code greedily, slower thinking or sampling: TUNING.md)");
         add("mtp_streams", "0", "drain", "Model and server", "int", "",
             "drafts only while at most this many streams run (QFN's and DeepSeek's drafts pay at light load; under load their GPUs are "
             "better used without), and that many slots keep a second state buffer (DSF: every slot may draft; 0: auto: 8, a dense "
             "model and Inkling 64, every load)");
-        add("mtp_depth", "1", "restart", "Model and server", "int", "",
+        add("mtp_depth", "0", "restart", "Model and server", "int", "",
             "MTP drafts a step at most (QFN and the dense models, with a draft vocabulary; up to 4): the MTP layer runs again on its "
             "own output for each further draft, which runs while the draft head is at least mtp_min_p sure of it; a chain slot "
             "(mtp_chain_streams) keeps a state buffer more per draft, the last GPU the draft vocabulary's embeddings (545 MiB "
-            "for QFN, twice that for the 27B)");
+            "for QFN, twice that for the 27B). With dflash: the DFlash2 drafts a step verifies at most (up to 7). 0: auto, MTP 1, "
+            "DFlash2 7");
         add("mtp_chain_streams", "0", "drain", "Model and server", "int", "",
             "verify chained MTP drafts (mtp_depth above 1) only while at most this many streams run, and only in the first this "
             "many slots, which keep a state buffer per draft (the other drafting slots two); otherwise a step verifies a "
             "stream's first draft alone (the chain's extra rows pay at light load; 0: auto, QFN 4, a dense model 16)");
         add("mtp_min_p", "0.5", "restart", "Model and server", "str", "",
-            "the draft head's probability a chained MTP draft needs to run (mtp_depth above 1); DSF and Inkling: the chance "
-            "that a draft and every one before it stand, for it to run (DeepSeek's by DSpark's confidence head, Inkling's by "
-            "how often drafts of its probability stood; Inkling's default 0.3)");
+            "the draft head's probability a chained MTP draft needs to run (mtp_depth above 1); DSF, Inkling and dflash: the "
+            "chance that a draft and every one before it stand, for it to run (DeepSeek's by DSpark's confidence head, Inkling's "
+            "and DFlash2's by how often drafts of its probability stood; Inkling's default 0.3)");
         add("mtp_expert_mib", "1024", "restart", "Model and server", "int", "",
             "DSF: VRAM on the last GPU for the DSpark drafter's hottest experts (the rest compute on the CPU from a DRAM copy of all "
             "of them, 4.2 GiB; -1: every one on the GPU)");

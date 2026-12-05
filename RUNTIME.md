@@ -101,6 +101,31 @@ the text manifest (llama.cpp's `graph_mtp`): `R'_c = W_eh [RMSNorm(E[next]; enor
 branch, the same two sublayers with blk.40's weights (its experts, gate and up apart, placed with the dense weights on
 the last GPU while it drafts: `TensorCache::nextn`), the mixer `nextn.hc_head_*`.
 
+DFlash2 (the 35B's, in place of its MTP layer with `dflash`; the package's `dflash.manifest.txt`, RadixArk's
+`Qwen4-35B-A3B-Dflash2` as `tool/dflash_pack.py --quant q8_0` converts it: its matrices Q8_0, the selector's codebooks
+bf16; `ModelT::df_*`, `rt/dflash.cu`): 5 layers of 2048 (16 q heads over 2 KV heads of 128, RoPE 1e7 NeoX on all 128
+dims, a window of 2048 positions, SwiGLU 6144, plain RMSNorm, eps 1e-6) draft a block of 8 rows a pass:
+
+```
+every row of every step: taps x_20, x_24, x_28, x_32, x_36 (those layers' mixer inputs: their GR reads)
+  c = RMSNorm(W_fc [taps]; hidden_norm); per layer K = rope(RMSNorm_head(W_k c)), V = W_v c into the slot's ring
+  (2048 + 256 positions: a step's rejected rows land outside the window until rows of later steps replace them)
+after sampling, for each sampled segment (P: the position after its last kept token, t: the token sampled there):
+  r = [E[t], E[mask] x 7] at P .. P+7 (mask: token 248077; the model's embedding rows as they are)
+  per layer: a = RMSNorm(r); D = W_dyn a: [side][tap][group of 16 channels]
+             Conv_s(X)_i = (base_s,0 + D_i,s,0) X_i + (base_s,1 + D_i,s,1) X_i-1      (no X_-1: the block's row 0)
+             r += Conv_1(W_o Attn(q, k, v of Conv_0(a)))   row i over the context P+i-2047 .. P-1 and block rows 0 .. i
+             m = RMSNorm(r); D' = W_dyn' m; r += Conv'_1(W_down SwiGLU(W_gate|up Conv'_0(m)))
+  h = RMSNorm(r); for i in 1..7: C_i = the best 16 of u_i = W_out h_i (the model's lm head); g_i = W_sel h_i (256)
+     d_i = C_i[argmax_c u_i[C_i[c]] + Σ_r A[d_i-1][r] g_i[r] B[C_i[c]][r]], d_0 = t     (A, B: [vocab][256] codebooks)
+```
+
+A draft's chance to stand comes from its softmax probability over the 16 as Inkling's (`ModelT::Calib`, section 2.4),
+and the conductor verifies drafts as DSF's (section 5): up to `mtp_depth` (auto 7) in a chain slot, one in another
+drafting slot. Taps of layers on earlier stages cross to the last one beside the residual. `FB_DFLASH_DUMP` writes the
+rows and drafts for `tool/dflash_ref.py`, a numpy reference of the drafter that checks the engine's drafts against its own
+and measures acceptance offline.
+
 Sizes that drive the design: dense weights 3.4 GiB; routed experts 46.8 GiB (1.4-2.5 MiB per expert per layer, one
 format per layer); n-gram table 26.8 GiB (90 B rows, 16 a token); GDN state 113 MiB a sequence in f32 (57 in bf16),
 fixed; KV 24 KiB a token in f16. Experts do not fit two 24 GB GPUs; the hottest half take 95%+ of routings.
@@ -247,9 +272,12 @@ token, 2-D rotary embedding, GELU), a 2 x 2 merge and a GELU MLP to 2304.
 
 One stored (uncompressed) ZIP64 per model and quant, `<stem>-<Q2|Q3|Q4>.flashbang.zip`, built by
 `tool/model_zip.py` from pinned GGUFs (`tool/model_sources.json`, a recipe per model and quant): `manifest.txt` (one
-line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte boundaries, `mtp.manifest.txt` (Flash
+line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte boundaries (a tensor over 4 GiB in entries
+of whole rows named `<entry>.0+<entry>.1+..` on its line, since Hub scanners flag members over 10 GB; `--split-parts`
+rewrites an older package so), `mtp.manifest.txt` (Flash
 Next; DSF's DSpark drafter with its tensors under `mtp.`; the dense models' and the 35B's MTP layer is the text's nextn
-layer), `vision.manifest.txt`, `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
+layer), `dflash.manifest.txt` (the 35B's DFlash2 drafter, converted from RadixArk's pinned safetensors by
+`tool/dflash_pack.py`), `vision.manifest.txt`, `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
 config (a recipe may bring its own assets), the base model's `LICENSE`, provenance. Each model's quants share its
 vision encoder and MTP layer; Flash Next's and the 35B's each share their n-gram table (the GGUFs' second shard). A
 GGUF's first shard also loads directly (`--model <name>-00001-of-0000N.gguf`, development only: no MTP, vision or front
@@ -403,10 +431,11 @@ loop:
   slots) `mtp_depth` + 1: the kernels also write the state after each drafted step's tokens but its last to the next
   buffers in turn, and a step that keeps acc of its n tokens continues from buffer (sbuf + acc) % that count, so a rejected draft falls back to the state before it. Sampling each
   row normally and keeping its draft only if it comes out is exact for any sampling.
-- **DSpark** (DSF): every slot may draft, and the drafter's window latents run in every step, so a sequence never
-  loses drafting. Its drafts come with their chances to stand (the confidence head's products; below `mtp_min_p` none
-  is made). A wave's step verifies them in order of that chance across its sequences, each while it raises the
-  expected tokens a second of a step that costs a + b rows: with t tokens expected and r rows so far, a draft of chance
+- **DSpark** (DSF; Inkling's and the 35B's DFlash2 the same way): every slot may draft (DFlash2: the drafting slots),
+  and the drafter's window latents (DFlash2: its context) run in every step, so a sequence never loses drafting. Its
+  drafts come with their chances to stand (the confidence head's products; Inkling's and DFlash2's calibrated; below
+  `mtp_min_p` none is made). DFlash2 verifies no more drafts than a slot's state buffers hold. A wave's step verifies
+  them in order of that chance across its sequences, each while it raises the expected tokens a second of a step that costs a + b rows: with t tokens expected and r rows so far, a draft of chance
   p joins while p (a + b r) > b t. a and b are a least-squares fit of decode steps' latency (plan to finish) over the
   last hundred or so; until the rows have varied, b is a fifth of a row's share, so drafts get tried and measured.
   Cheap rows (latency-bound steps) verify long blocks, dear ones (CPU experts reading DRAM) short or none. The draft
@@ -498,7 +527,8 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
 
 - **Slots** (`slots`, 0: auto): per stage the GDN states and conv tails of its layers, the n-gram history (QFN).
   Slot s's first buffer: `s < nc ? nb s : s < n2 ? 2 s + nc (nb - 2) : s + n2 + nc (nb - 2)` (ops.h `sbuf_first`;
-  n2 drafting slots, the first nc of them chain slots with nb = `mtp_depth` + 1, the rest 2).
+  n2 drafting slots, the first nc of them chain slots with nb = `mtp_depth` + 1, the rest 2). With DFlash2 the last
+  stage also keeps each drafting slot's context ring (11.25 MiB, bf16).
 - **KV pages** (`kv_pages`, 0: 12 a slot, at least one full `context`): 128 tokens, the same page numbers on every
   stage; a page holds that stage's attention layers' K/V rows, the MTP layer's rows, and QFN's indexer keys
   (`IPAGE` floats a layer). A sequence's page table travels in `Meta`. A free page that held tokens keeps its page
@@ -532,7 +562,7 @@ of a prompt (streams of at least `kv_min_tokens`; not a prompt's end 16 tokens o
 chat's generation prompt is). A full KV page is a function of the tokens up to its end, so it is stored once, keyed by
 their hash (its page key, which also says whether its MTP rows are whole), and shared by every snapshot that starts
 with those tokens. Keys are 128 bits, two independent hashes of the tokens (FNV-1a and a multiply-xorshift), and name
-the files (32 hex digits); a file's header holds its key, which a load checks. A snapshot's record holds its tokens, the slot's state (GDN states, conv tails, n-gram history) and
+the files (32 hex digits); a file's header holds its key, which a load checks. A snapshot's record holds its tokens, the slot's state (GDN states, conv tails, n-gram history, DFlash2's ring) and
 its last, partial page; a page holds every attention layer's K/V rows, the MTP layer's and QFN's indexer page; both in
 layer order (restores under any split). A save copies only the pages not stored yet and a restore only those not still
 in VRAM (section 6.4), so a tool loop's turn moves the slot state (59 MiB for QFN) and its new pages, not the whole
@@ -565,6 +595,12 @@ tokens.
   attention projections run side by side (decode rows, the GEMV paths), as do its message mix and attention mix, the
   routing and the experts' input quantization, and the drafter's projections. The drafter's attention splits its
   context over blocks as decode attention does.
+- `rt/dflash.cu`: the DFlash2 drafter's ops: the taps, the context's K and V into the rings, the dynamic
+  convolutions, q and k norms and rotation, the block attention (its context split over blocks, 2 key tiles each at
+  least, and merged by the last, as Inkling's drafter's), the selector's walk over op_sample_cand's candidates (its top
+  16 picked in shared memory). Its GEMMs are `Model::gemm`'s (the package's Q8_0 matrices through fbcu).
+  `FB_DFLASH_DUMP=<file>` appends every step's rows' taps to the file and each block's drafts to `<file>.drafts`
+  (drafting stays on while it does) for `tool/dflash_ref.py`.
 - `src/` (fbop): the CPU experts through its int8 kernels (`rt/cpugemm.h`), highest ISA by default (`FB_CPU_ISA`
   caps it; `FB_CPU_DISPATCH=rows` prefers AVX2 for small calls on VNNI CPUs). `rt/glue.cpp` (baseline and AVX2):
   sampling scans, SwiGLU, axpy, activation quantization.

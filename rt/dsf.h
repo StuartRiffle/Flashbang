@@ -1076,7 +1076,7 @@ struct Model {
                     idx[k] = i;
                     where[k] = k;
                     if (!tc.ngram.get(i, r))
-                        miss.push_back({ tab.f.get(), tab.offset + (size_t)i * rb, rb, r });
+                        miss.push_back({ tab.f.get(), tab.pos((size_t)i * rb), rb, r });
                 }
             }
         }

@@ -1,4 +1,4 @@
-import argparse, json, os, shutil, struct, subprocess, sys, tempfile, urllib.request, zipfile
+import argparse, hashlib, json, math, os, shutil, struct, subprocess, sys, tempfile, urllib.request, zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from export_gguf import digest_range, inspect_file
@@ -8,6 +8,9 @@ HERE = Path(__file__).resolve().parent
 SOURCES = json.loads((HERE / "model_sources.json").read_text())
 MODELS = Path(os.environ.get("FLASHBANG_MODEL_PATH") or Path.home() / ".cache/flashbang/models")   # as the app
 CHUNK = 8 << 20
+# a tensor over PART bytes goes in entries of whole rows of at most PART (archive scanners, the Hub's among them, flag
+# members over 10 GB as unsafe), <entry>.0, <entry>.1 .., its manifest line naming them <entry>.0+<entry>.1+..
+PART = 4 << 30
 
 
 def matches(path, source):
@@ -74,6 +77,24 @@ def mtp_gguf(dest, recipe):
     return dest
 
 
+def dflash_gguf(dest, recipe):   # a DFlash2 drafter, converted from its pinned safetensors by tool/dflash_pack.py
+    if matches(dest, recipe):
+        return dest
+    src = dest.parent / "dflash-source"
+    s = SOURCES[recipe["source"]]
+    for f in s["files"]:
+        download(dict(url=s["repo"] + f["name"], size=f["size"], sha256=f["sha256"]), src / f["name"])
+    subprocess.run([sys.executable, "-I", str(HERE / "dflash_pack.py"), "--src", str(src), "--out", str(dest), "--quant", recipe.get("quant", "bf16")],
+                   check=True)
+    if not matches(dest, recipe):
+        raise ValueError("converted drafter differs from the known-good GGUF")
+    return dest
+
+
+def group_gguf(path, source, group):   # a group's GGUF that is built rather than downloaded as it is
+    return mtp_gguf(path, source) if group == "mtp" else dflash_gguf(path, source)
+
+
 def entry(z, name, size):
     info = zipfile.ZipInfo(name)
     info.compress_type = zipfile.ZIP_STORED
@@ -82,6 +103,12 @@ def entry(z, name, size):
     pad = -(z.fp.tell() + 30 + len(name.encode("utf-8")) + 20 + 4) % 4096
     info.extra = struct.pack("<HH", 0xFB01, pad) + bytes(pad)
     return z.open(info, "w", force_zip64=True)
+
+
+def spans(size, shape):   # a tensor's entries: (start, bytes), whole rows of at most PART bytes (one when it fits)
+    row = size // math.prod(shape[1:]) if len(shape) > 1 else size
+    step = max(1, PART // row) * row
+    return [(a, min(step, size - a)) for a in range(0, size, step)]
 
 
 def add_group(z, paths, group, hashes, prefix="", borrowed=()):
@@ -108,9 +135,12 @@ def add_group(z, paths, group, hashes, prefix="", borrowed=()):
             if tn in names:
                 raise ValueError(f"duplicate tensor: {tn}")
             names.add(tn)
-            with entry(z, name, t["size_bytes"]) as out:
-                hashes[name] = digest_range(path, t["source_offset"], t["size_bytes"], out)
-            lines.append(f"t {tn} {t['extension']} {' '.join(map(str, t['shape']))} {name}")
+            parts = spans(t["size_bytes"], t["shape"])
+            files = [name if len(parts) == 1 else f"{name}.{k}" for k in range(len(parts))]
+            for f, (at, n) in zip(files, parts):
+                with entry(z, f, n) as out:
+                    hashes[f] = digest_range(path, t["source_offset"] + at, n, out)
+            lines.append(f"t {tn} {t['extension']} {' '.join(map(str, t['shape']))} {'+'.join(files)}")
         if stamp != (path.stat().st_size, path.stat().st_mtime_ns):
             raise ValueError(f"GGUF changed while packing: {path}")
     dense = any(n.endswith(".ffn_down.weight") for n in names)   # (the MoE models' experts are *_exps)
@@ -143,21 +173,24 @@ def provenance(recipe):
     p = dict(model=recipe, assets=recipe.get("assets", SOURCES["assets"]))
     if recipe["model"] == "qfn":
         p["qfn_mtp"] = SOURCES["qfn_mtp"]
+    if "dflash" in recipe:
+        p["dflash"] = SOURCES[recipe["dflash"]["source"]]
     return json.dumps(p, indent=2) + "\n"
 
 
-def update_mtp(key, args):
-    # an existing package's MTP group swapped for its recipe's in place: the entries before it stay where they are,
-    # the ones after it (vision, assets, histograms) move up behind the new group
+def update_group(key, args, group):
+    # an existing package's MTP or drafter group swapped for its recipe's in place (or added before its assets): the
+    # entries before it stay where they are, the ones after it (vision, assets, histograms) move up behind the new group
     recipe = SOURCES["models"][key]
     out = args.out / (recipe["name"] + ".flashbang.zip")
-    gguf = find_local(recipe["mtp"], args.gguf_dir) or mtp_gguf(args.out / ".downloads" / key / recipe["mtp"]["name"], recipe["mtp"])
+    gguf = find_local(recipe[group], args.gguf_dir) or group_gguf(args.out / ".downloads" / key / recipe[group]["name"], recipe[group], group)
     with zipfile.ZipFile(out) as z:
         infos = z.infolist()
-        cut = min(i.header_offset for i in infos if i.filename.startswith("mtp/"))
+        hashes = {k: v for k, v in json.loads(z.read("sha256sums.json")).items() if not k.startswith(group + "/")}
+        mine = [i.header_offset for i in infos if i.filename.startswith(group + "/")]
+        cut = min(mine) if mine else min(i.header_offset for i in infos if i.filename not in hashes and not i.filename.endswith("manifest.txt"))
         keep = [i for i in infos if i.header_offset < cut]
-        tail = [(i.filename, z.read(i)) for i in infos if i.header_offset > cut and not i.filename.startswith("mtp")]
-        hashes = {k: v for k, v in json.loads(z.read("sha256sums.json")).items() if not k.startswith("mtp/")}
+        tail = [(i.filename, z.read(i)) for i in infos if i.header_offset >= cut and not i.filename.startswith(group)]
     old = out.with_name(out.name + ".tail")   # the bytes from the cut on, put back if this fails
     with out.open("rb") as f, old.open("wb") as b:
         f.seek(cut)
@@ -168,7 +201,7 @@ def update_mtp(key, args):
             f.truncate()
             with zipfile.ZipFile(f, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
                 z.filelist, z.NameToInfo = keep, {i.filename: i for i in keep}
-                add_group(z, [gguf], "mtp", hashes, recipe["mtp"].get("prefix", ""))
+                add_group(z, [gguf], group, hashes, recipe[group].get("prefix", ""))
                 for name, b in tail:
                     if name in hashes:   # a tensor: aligned as packed
                         with entry(z, name, len(b)) as o:
@@ -176,7 +209,7 @@ def update_mtp(key, args):
                     else:
                         z.writestr(name, provenance(recipe) if name == "sources.json" else
                                    json.dumps(hashes, indent=2) + "\n" if name == "sha256sums.json" else b)
-        verify(out, ["manifest.txt", "mtp.manifest.txt", "sha256sums.json"])
+        verify(out, ["manifest.txt", group + ".manifest.txt", "sha256sums.json"])
     except BaseException:
         with out.open("r+b") as f, old.open("rb") as b:
             f.seek(cut)
@@ -188,6 +221,83 @@ def update_mtp(key, args):
     print(f"ready {out} ({out.stat().st_size / 1e9:.2f} GB)", flush=True)
 
 
+def split_parts(key, args):
+    # an existing package's tensors over PART rewritten as parts (their manifest lines, hashes and histograms renamed to
+    # match), every other entry copied as it is and in order, so a Hub upload finds nearly all of its chunks again;
+    # each tensor copied is checked against its SHA-256 on the way
+    out = args.out / (SOURCES["models"][key]["name"] + ".flashbang.zip")
+    with zipfile.ZipFile(out) as z:
+        infos = z.infolist()
+        hashes = json.loads(z.read("sha256sums.json"))
+        mans = {i.filename: z.read(i).decode() for i in infos if i.filename.endswith("manifest.txt")}
+    size = {i.filename: i.file_size for i in infos}
+    split = {}   # entry -> its parts: (name, start, bytes)
+    for man, text in mans.items():
+        lines = []
+        for line in text.splitlines():
+            p = line.split()
+            if p[:1] == ["t"] and "+" not in p[-1] and size[p[-1]] > PART:
+                parts = spans(size[p[-1]], [int(v) for v in p[3:-1]])
+                split[p[-1]] = [(f"{p[-1]}.{k}", a, n) for k, (a, n) in enumerate(parts)]
+                line = " ".join(p[:-1] + ["+".join(s[0] for s in split[p[-1]])])
+            lines.append(line)
+        mans[man] = "\n".join(lines) + "\n"
+    if not split:
+        print(f"{out}: no tensor over {PART} bytes", flush=True)
+        return
+    temp = out.with_name(out.name + ".split.zip")
+    try:
+        with zipfile.ZipFile(out) as src, out.open("rb") as raw, \
+                zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
+            done = {}   # the new hashes, in the old order
+            for i in infos:
+                n = i.filename
+                raw.seek(i.header_offset + 26)
+                start = i.header_offset + 30 + sum(struct.unpack("<HH", raw.read(4)))
+                if n in hashes:   # a tensor (or its parts), aligned as packed
+                    whole = hashlib.sha256()
+                    for f, a, k in split.get(n, [(n, 0, i.file_size)]):
+                        part = hashlib.sha256()
+                        with entry(z, f, k) as o:
+                            copy_range(raw, start + a, k, o, part, whole)
+                        done[f] = part.hexdigest()
+                    if whole.hexdigest() != hashes[n]:
+                        raise ValueError(f"{n}: SHA-256 differs from sha256sums.json")
+                    continue
+                info = zipfile.ZipInfo(n, i.date_time)
+                info.external_attr = i.external_attr
+                if n in mans:
+                    b = mans[n].encode()
+                elif n == "sha256sums.json":   # (after every tensor)
+                    new = {}
+                    for k, v in hashes.items():
+                        for f in [s[0] for s in split[k]] if k in split else [k]:
+                            new[f] = done[f]
+                    b = (json.dumps(new, indent=2) + "\n").encode()
+                else:
+                    b = src.read(i)
+                    if n.endswith(".png") and n[:-4] in split:   # a histogram: named after its tensor's entries
+                        info.filename = "+".join(s[0] for s in split[n[:-4]]) + ".png"
+                z.writestr(info, b)
+        verify(temp, ["manifest.txt", "sha256sums.json"])
+        temp.replace(out)
+    finally:
+        temp.unlink(missing_ok=True)
+    print(f"split {', '.join(split)} in {out} ({out.stat().st_size / 1e9:.2f} GB)", flush=True)
+
+
+def copy_range(raw, start, n, out, *hashes):   # bytes start .. start + n of an open file into out, through each hash
+    raw.seek(start)
+    while n:
+        b = raw.read(min(n, CHUNK))
+        if not b:
+            raise ValueError("unexpected end of the archive")
+        for h in hashes:
+            h.update(b)
+        out.write(b)
+        n -= len(b)
+
+
 def build(key, args):
     recipe = SOURCES["models"][key]
     out = args.out / (recipe["name"] + ".flashbang.zip")
@@ -197,17 +307,18 @@ def build(key, args):
     work.mkdir(parents=True, exist_ok=True)
     groups = {}
     borrowed = set()
-    for group in ("text", "mtp", "vision"):
+    for group in ("text", "mtp", "dflash", "vision"):
         if group not in recipe:
             continue
-        sources = recipe[group] if group != "mtp" else [recipe[group]]
+        built = group in ("mtp", "dflash")
+        sources = [recipe[group]] if built else recipe[group]
         groups[group] = []
         with ThreadPoolExecutor(8) as ex:   # each local GGUF's check is a whole SHA-256 read: the shards in parallel
             local = list(ex.map(lambda s: find_local(s, args.gguf_dir), sources))
         for source, path in zip(sources, local):
             if path is None:
                 dest = work / source["name"]
-                path = mtp_gguf(dest, source) if group == "mtp" else download(source, dest)
+                path = group_gguf(dest, source, group) if built else download(source, dest)
             groups[group].append(path)
             if "replaces" in source:
                 borrowed.add(path)
@@ -250,17 +361,24 @@ def build(key, args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build one stored ZIP per model, including MTP, vision and frontend assets.")
+    ap = argparse.ArgumentParser(description="Build one stored ZIP per model, including MTP, DFlash2, vision and frontend assets.")
     models = sorted({r["model"] for r in SOURCES["models"].values()})
     ap.add_argument("model", choices=[*SOURCES["models"], *models, "all"], help="a recipe (<model>-q2 / -q3 / -q4), a model (its quants) or all")
     ap.add_argument("--out", type=Path, default=MODELS, help=f"where the packages go (default {MODELS})")
     ap.add_argument("--gguf-dir", type=Path, action="append", default=[], help="reuse matching local GGUFs (searched recursively, never deleted)")
     ap.add_argument("--keep-gguf", action="store_true", help="keep downloaded GGUFs and MTP intermediates after successful verification")
     ap.add_argument("--update-mtp", action="store_true", help="swap an existing package's MTP group for the recipe's, in place")
+    ap.add_argument("--update-dflash", action="store_true", help="add or swap an existing package's DFlash2 drafter group, in place")
+    ap.add_argument("--split-parts", action="store_true", help=f"rewrite an existing package's tensors over {PART >> 30} GiB as parts")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     for key in [k for k, r in SOURCES["models"].items() if args.model in (k, r["model"], "all")]:
-        (update_mtp if args.update_mtp else build)(key, args)
+        if args.split_parts:
+            split_parts(key, args)
+        elif args.update_mtp or args.update_dflash:
+            update_group(key, args, "mtp" if args.update_mtp else "dflash")
+        else:
+            build(key, args)
 
 
 if __name__ == "__main__":
