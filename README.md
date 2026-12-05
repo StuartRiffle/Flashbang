@@ -27,16 +27,16 @@ On Windows, the server is an app that runs in the system tray. The dashboard and
 
 - Only specific packaged models are supported (list below)
 - Only one model can be loaded/served per instance of Flashbang
-- Not well tested, there are sure to be bugs
+- Not widely tested, there are sure to be bugs
 
 ## Models
 
 The following models are supported. Weights are on Hugging Face, with a range of sizes for each model. 
 
-- **Qwen3.8 Flash Next**, a 125B mixture-of-experts model. The experts the GPUs can't hold run on the CPU.
-- **Qwen4 35B A3B**, a 35B mixture-of-experts model of the same design, with 3B active.
+- **Qwen 3.8 Flash Next**, a 125B mixture-of-experts model. The experts the GPUs can't hold run on the CPU.
+- **Qwen 4 35B A3B**, a 35B mixture-of-experts model of the same design, with 3B active.
 - **DeepSeek V4.1 Flash 1017**, a 552B mixture-of-experts model. Its experts are streamed read from disk through a cache in DRAM.
-- **Qwen3.8 27B** and **Qwen3.5 9B** are dense models that run on GPU only.
+- **Qwen 3.8 27B** and **Qwen 3.5 9B** are dense models that run on GPU only.
 - **Inkling 2 Mini**, a 26B looping mixture-of-experts model, also runs on GPU only.
 
 ## Performance
