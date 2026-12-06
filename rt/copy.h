@@ -2,7 +2,8 @@
 // Copied drafts (copy_drafts): a sequence's own context as a drafter. Where the last three tokens occurred before,
 // the occurrence whose match reaches furthest back, and the tokens that followed it, as the next step's drafts. Each
 // draft's chance to stand is learned per bin (how far the match reaches, whether the first agrees with the model's
-// draft) and draft index, as the share of those verified that stood (RUNTIME.md 2.1).
+// draft) and draft index, as the share that stood (or would have: verified or not) of those recent steps' samples
+// reached (RUNTIME.md 2.1).
 #include "../src/std.h"
 #include <algorithm>
 #include <array>
@@ -70,27 +71,33 @@ inline int copy_bin(int len, bool agree) {
     return (len < 4 ? 0 : len < 6 ? 1 : len < 10 ? 2 : len < 18 ? 3 : len < 34 ? 4 : 5) + (agree ? 6 : 0);
 }
 
-// a copied draft's chance to stand, given the ones before it stood: by bin and index, from a prior over four by how far
-// the match reaches (about what edits of code measured: short matches stand 50 - 60%, the longest 99%)
+// a copied draft's chance to stand, given the ones before it stood: by bin and index, from a prior worth four by how far
+// the match reaches (about what edits of code measured: short matches stand 50 - 60%, the longest 99%). Each decode
+// step every count gives up 1% to the prior, so the last hundred or so steps decide a bin and index, and one not
+// reached for a few hundred steps is back near its prior
 struct CopyCal {
+    static constexpr double P[6] = { 0.6, 0.6, 0.6, 0.9, 0.95, 0.98 }, W = 4;
     double stood[CBINS][CMAX], seen[CBINS][CMAX];
 
     CopyCal() {
-        const double p[6] = { 0.6, 0.6, 0.6, 0.9, 0.95, 0.98 };
         for (int b = 0; b < CBINS; b++)
             for (int i = 0; i < CMAX; i++)
-                stood[b][i] = 4 * p[b % 6], seen[b][i] = 4;
+                stood[b][i] = W * P[b % 6], seen[b][i] = W;
     }
 
     double at(int b, int i) const { return stood[b][i] / seen[b][i]; }
 
     void add(int b, int i, bool ok) {
-        if (seen[b][i] >= 1000) {
-            stood[b][i] /= 2;
-            seen[b][i] /= 2;
-        }
         stood[b][i] += ok;
         seen[b][i]++;
+    }
+
+    void age() {   // a decode step
+        for (int b = 0; b < CBINS; b++)
+            for (int i = 0; i < CMAX; i++) {
+                stood[b][i] = 0.99 * stood[b][i] + 0.01 * W * P[b % 6];
+                seen[b][i] = 0.99 * seen[b][i] + 0.01 * W;
+            }
     }
 };
 

@@ -2361,7 +2361,8 @@ int main(int argc, char** argv) {
 
     // ---- planning and launching steps
 
-    // decode steps' latency (plan to finish) as a + b rows: least squares over the last hundred or so (decayed); until the
+    // decode steps' latency (plan to finish) as a + b rows: least squares over the last hundred or so (decayed), a step
+    // counting three times the fit's prediction at most (one held up by something else moves it little); until the
     // rows have varied, b is a fifth of a row's share (drafts get tried, and measured)
     struct Fit {
         double n = 0, x = 0, y = 0, xx = 0, xy = 0;
@@ -2404,13 +2405,14 @@ int main(int argc, char** argv) {
     // copied drafts (rt/copy.h) in place of a sequence's drafter's where they are expected to bring more tokens a
     // millisecond, in a step of m sequences like it that costs a + b rows (vcost): (1 + the chances of the drafts it
     // verifies) / (a / m + b (1 + drafts)), with as many copied drafts as pay best (one at least) and the planner's
-    // choice of DFlash2's; MTP's all verified, each at how often its first stood (macc). Only the first copied draft in
-    // a slot that is not a chain slot or with a chain's limits (a reasoning budget, penalties)
+    // choice of DFlash2's; MTP's all verified, each at how often its first would stand (macc). Only the first copied
+    // draft where no chain runs (not a chain slot, more than mtp_chain_streams of the nact streams) or with a chain's
+    // limits (a reasoning budget, penalties)
     qfn::CopyCal ccal;
     double macc = 0.7;
-    auto copy_drafts = [&](qfn::Seq* q, int m) {
-        thread_local vector<int> cd;
-        const bool chain = q->slot < std::min(n2, qfn::mtp_chain) && q->think < 0 && q->close.empty() && !q->smp.presence && !q->smp.frequency;
+    auto copy_drafts = [&](qfn::Seq* q, int m, size_t nact) {
+        vector<int>& cd = q->found;
+        const bool chain = chains(q, nact) && q->think < 0 && q->close.empty() && !q->smp.presence && !q->smp.frequency;
         const int len = q->cidx.find(q->toks, q->next, chain ? qfn::copy_depth : 1, cd);
         if (!len)
             return;
@@ -2424,7 +2426,7 @@ int main(int argc, char** argv) {
             }
             return best;
         };
-        const int b = qfn::copy_bin(len, cd[0] == q->draft);
+        const int b = q->fbin = qfn::copy_bin(len, cd[0] == q->draft);
         vector<float> st;
         double s = 1;
         for (int i = 0; i < (int)cd.size(); i++)
@@ -2648,10 +2650,23 @@ int main(int argc, char** argv) {
     // fl[w].segs until the caller is done with them)
     Step* pstep = nullptr;     // the expert promotions in flight
     uint32_t promo_fence = 0;  // their freed slots wait for the steps up to this id
+    auto kept = [](const qfn::Seg& g) {   // the kept rows' samples (a dense model's step: out, out2)
+        vector<int> o = g.outs;
+        if (o.empty()) {
+            o.push_back(g.out);
+            if (g.acc == 2)
+                o.push_back(g.out2);
+        }
+        return o;
+    };
     auto finish = [&](Step* s, bool defer = false) {
         const int w = s->wave;
-        if (!s->prefill && s->tokens > 0)
-            vcost.add(s->tokens, (now_ns() - s->t0 - s->mtp_ns) / 1e6);
+        if (!s->prefill && s->tokens > 0) {
+            const double t = (now_ns() - s->t0 - s->mtp_ns) / 1e6;
+            vcost.add(s->tokens, vcost.n >= 10 ? std::min(t, 3 * (vcost.a() + vcost.b() * s->tokens)) : t);
+            if (qfn::copy_depth)
+                ccal.age();
+        }
         if (s->mtp_ns)
             sgate.d = sgate.d ? 0.9 * sgate.d + 0.1 * s->mtp_ns / 1e6 : s->mtp_ns / 1e6;
         pump.account(s);
@@ -2675,16 +2690,27 @@ int main(int argc, char** argv) {
                 pump.n_accept += g.acc - 1;
                 pump.all_draft += nd;
                 pump.all_accept += g.acc - 1;
-                if (g.cbin >= 0) {   // copied: each draft reached, whether it stood
-                    for (int k = 1; k <= nd && k <= g.acc; k++)
-                        ccal.add(g.cbin, k - 1, k < g.acc);
+                if (g.cbin >= 0) {   // copied
                     pump.all_copy += nd;
                     pump.all_copy_acc += g.acc - 1;
-                } else {
-                    macc = 0.99 * macc + 0.01 * (g.acc >= 2);
                 }
                 if (g.acc <= nd)   // the state after its last kept token
                     g.sq->sbuf = (g.sq->sbuf + g.acc) % sbuf_count(g.sq->slot, n2, std::min(n2, qfn::mtp_chain), nbuf);
+            }
+
+            // calibration, from the kept rows' samples: a draft reached (every one before it equal to its row's sample)
+            // stands where it equals its own row's sample, so the drafter's first draft and the copied drafts found count
+            // whether verified or not
+            const qfn::Seq* q = g.sq;
+            if (g.sample && !g.prompt && (q->own >= 0 || !q->found.empty())) {
+                const vector<int> o = kept(g);
+                if (q->own >= 0 && o[0] >= 0)
+                    macc = 0.99 * macc + 0.01 * (o[0] == q->own);
+                for (size_t k = 0; k < std::min(q->found.size(), o.size()) && o[k] >= 0; k++) {
+                    ccal.add(q->fbin, (int)k, q->found[k] == o[k]);
+                    if (q->found[k] != o[k])
+                        break;
+                }
             }
         }
 
@@ -3903,14 +3929,7 @@ int main(int argc, char** argv) {
                     if (q->think >= 0 && q->gen >= q->think && !std::binary_search(q->partial.begin(), q->partial.end(), q->next))
                         q->think = -1;
                 };
-                vector<int> outs = g.outs;   // the kept rows' samples (a dense model's step: out, out2)
-                if (outs.empty()) {
-                    outs.push_back(g.out);
-                    if (g.acc == 2)
-                        outs.push_back(g.out2);
-                }
-
-                for (int t : outs) {
+                for (int t : kept(g)) {
                     if (t < 0 || done)
                         continue;
 
@@ -3946,9 +3965,11 @@ int main(int argc, char** argv) {
                     if (q->draft >= 0 && q->think < 0 && q->close.empty() && !q->smp.presence && !q->smp.frequency)
                         q->more = g.mmore;
                     q->stand.assign(g.mstand.begin(), g.mstand.begin() + std::min(g.mstand.size(), 1 + q->more.size()));
-                    q->cbin = -1;
+                    q->cbin = q->fbin = -1;
+                    q->own = q->draft;
+                    q->found.clear();
                     if (qfn::copy_depth && q->draft >= 0)
-                        copy_drafts(q, nsmp);
+                        copy_drafts(q, nsmp, act.size());
                 }
                 // the end of its prompt, unless a cache point is a few tokens before it (a chat's generation prompt:
                 // running them again costs a step, a snapshot another copy of the slot's state)
