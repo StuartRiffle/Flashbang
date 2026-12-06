@@ -1,5 +1,6 @@
 # Coding requests for load tests and benchmarks: request i pairs a 4000-character excerpt of one of this repository's
-# files (at a fixed commit, so the prompts stay the same) with a task; about 1.2K prompt tokens each, long answers.
+# files (at a fixed commit, so the prompts stay the same) with a task (edit: an edit, whose answer is the excerpt
+# again, changed); about 1.2K prompt tokens each, long answers.
 import subprocess
 from pathlib import Path
 
@@ -16,6 +17,12 @@ TASKS = ["Write thorough unit tests for the code above, in the usual test framew
          "Explain step by step what the code above does, then write a usage example for each function in it.",
          "Port the code above to TypeScript, keeping its behavior. Show the complete port.",
          "Write developer documentation in Markdown for the code above: its purpose, its API, and examples."]
+# edits, as a coding agent makes them: the excerpt back with changes (what copied drafts are for)
+EDITS = ["Add a one-line comment above each function in the code above. Reply with the complete updated code.",
+         "Rename the short local variables in the code above to descriptive names. Reply with the complete updated code.",
+         "Find a bug or a weakness in the code above and fix it. Reply with the complete updated code, then one sentence on the fix.",
+         "Add error handling where the code above lacks it. Reply with the complete updated code.",
+         "Reformat the code above so that no line is longer than 100 characters. Reply with the complete updated code."]
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -27,7 +34,9 @@ def excerpt(path, chars=4000):
     return text[start:end if end > start else start + chars]
 
 
-def coding_prompt(i, tag=""):   # tag leads, so different runs share no prefix a cache could reuse
+def coding_prompt(i, tag="", edit=False):   # tag leads, so different runs share no prefix a cache could reuse
     path = FILES[i % len(FILES)]
     head = f"[{tag}] " if tag else ""
-    return f"{head}Here is part of `{path}`:\n\n```\n{excerpt(path)}\n```\n\n{TASKS[i % len(TASKS)]}"
+    tasks = EDITS if edit else TASKS
+    task = tasks[i % len(tasks)]
+    return f"{head}Here is part of `{path}`:\n\n```\n{excerpt(path)}\n```\n\n{task}"

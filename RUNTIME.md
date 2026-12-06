@@ -126,6 +126,21 @@ drafting slot. Taps of layers on earlier stages cross to the last one beside the
 rows and drafts for `tool/dflash_ref.py`, a numpy reference of the drafter that checks the engine's drafts against its own
 and measures acceptance offline.
 
+Copied drafts (`copy_drafts`, with MTP or DFlash2; `rt/copy.h`): a sequence's own context drafts too, for text that
+repeats what came before (code being edited, quoted tool output). Each trigram of its tokens keeps the latest 4
+positions it ends at. After sampling next, the trigram of the last two tokens and next finds earlier occurrences; the
+one whose match reaches furthest back (up to 64 tokens) wins, and the tokens that followed it (running on into the copy
+itself, so periodic text repeats) are up to `copy_drafts` drafts in a chain slot, one in another drafting slot (with
+MTP depth 1 the auto `mtp_chain_streams` is 1: a chain slot's buffers cost resident experts, and the copies pay only
+at light load). Their chances to stand are learned per bin (the match's length: 3, 4-5, 6-9, 10-17, 18-33, 34+
+tokens; whether the first copied draft is the drafter's) and draft index, as the share of those verified that stood,
+from a prior worth four verifications (60% for matches under 10 tokens, then 90, 95, 98%). They replace the drafter's
+where they are expected
+to bring more tokens a millisecond under the planner's step cost a + b rows (section 5), in a step of m sequences like
+this one: (1 + the chances of the drafts verified) / (a / m + b (1 + drafts)), at the best number of copied drafts (one
+at least) against the drafter's (MTP's all verified, each standing as often as its first has; DFlash2's best prefix).
+The conductor verifies them as DFlash2's.
+
 Sizes that drive the design: dense weights 3.4 GiB; routed experts 46.8 GiB (1.4-2.5 MiB per expert per layer, one
 format per layer); n-gram table 26.8 GiB (90 B rows, 16 a token); GDN state 113 MiB a sequence in f32 (57 in bf16),
 fixed; KV 24 KiB a token in f16. Experts do not fit two 24 GB GPUs; the hottest half take 95%+ of routings.
@@ -428,13 +443,14 @@ loop:
 - **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model and Inkling 64, every load). A
   sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). Drafting
   slots (the first `mtp_streams`) keep two recurrent-state buffers, the first `mtp_chain_streams` of them (chain
-  slots) `mtp_depth` + 1: the kernels also write the state after each drafted step's tokens but its last to the next
+  slots) the larger of `mtp_depth` and `copy_drafts` (QFN) + 1: the kernels also write the state after each drafted step's tokens but its last to the next
   buffers in turn, and a step that keeps acc of its n tokens continues from buffer (sbuf + acc) % that count, so a rejected draft falls back to the state before it. Sampling each
   row normally and keeping its draft only if it comes out is exact for any sampling.
-- **DSpark** (DSF; Inkling's and the 35B's DFlash2 the same way): every slot may draft (DFlash2: the drafting slots),
-  and the drafter's window latents (DFlash2: its context) run in every step, so a sequence never loses drafting. Its
-  drafts come with their chances to stand (the confidence head's products; Inkling's and DFlash2's calibrated; below
-  `mtp_min_p` none is made). DFlash2 verifies no more drafts than a slot's state buffers hold. A wave's step verifies
+- **DSpark** (DSF; Inkling's and the 35B's DFlash2 the same way, and copied drafts, section 2.1): every slot may draft
+  (DFlash2: the drafting slots), and the drafter's window latents (DFlash2: its context) run in every step, so a
+  sequence never loses drafting. Its drafts come with their chances to stand (the confidence head's products;
+  Inkling's, DFlash2's and copied drafts' calibrated; below `mtp_min_p` none is made). DFlash2 and copied drafts verify
+  no more drafts than a slot's state buffers hold. A wave's step verifies
   them in order of that chance across its sequences, each while it raises the expected tokens a second of a step that costs a + b rows: with t tokens expected and r rows so far, a draft of chance
   p joins while p (a + b r) > b t. a and b are a least-squares fit of decode steps' latency (plan to finish) over the
   last hundred or so; until the rows have varied, b is a fifth of a row's share, so drafts get tried and measured.
@@ -527,8 +543,8 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
 
 - **Slots** (`slots`, 0: auto): per stage the GDN states and conv tails of its layers, the n-gram history (QFN).
   Slot s's first buffer: `s < nc ? nb s : s < n2 ? 2 s + nc (nb - 2) : s + n2 + nc (nb - 2)` (ops.h `sbuf_first`;
-  n2 drafting slots, the first nc of them chain slots with nb = `mtp_depth` + 1, the rest 2). With DFlash2 the last
-  stage also keeps each drafting slot's context ring (11.25 MiB, bf16).
+  n2 drafting slots, the first nc of them chain slots with nb = max(`mtp_depth`, `copy_drafts`) + 1, the rest 2).
+  With DFlash2 the last stage also keeps each drafting slot's context ring (11.25 MiB, bf16).
 - **KV pages** (`kv_pages`, 0: 12 a slot, at least one full `context`): 128 tokens, the same page numbers on every
   stage; a page holds that stage's attention layers' K/V rows, the MTP layer's rows, and QFN's indexer keys
   (`IPAGE` floats a layer). A sequence's page table travels in `Meta`. A free page that held tokens keeps its page

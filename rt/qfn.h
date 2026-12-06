@@ -16,6 +16,7 @@
 #include "kvstore.h"
 #include "ops.h"
 #include "dflash_ops.h"
+#include "copy.h"
 #include "cpugemm.h"
 #include "glue.h"
 #include "vision.h"
@@ -200,15 +201,18 @@ struct Seq {
     std::mt19937 rng;
     bool cancel = false;                // cancelled by the front end
     bool fresh = true;                  // the slot's state is reset by the next step
-    int draft = -1;                     // the MTP draft for the token after next (-1: none)
-    vector<int> more;                   // further drafts after it, from the MTP chain (mtp_depth > 1)
-    vector<float> stand;                // DSpark: the chance draft, more[0] .. each stand with every one before it
+    int draft = -1;                     // the draft for the token after next, the drafter's or copied (-1: none)
+    vector<int> more;                   // further drafts after it (the MTP chain, DFlash2's block, copied)
+    vector<float> stand;                // the chance draft, more[0] .. each stand with every one before it (DSpark,
+                                        // DFlash2, copied; empty: verify them all)
     int sbuf = 0;                       // the current recurrent-state buffer (of a drafting slot)
     vector<int> pages;                  // its KV pages, in order (rt/ops.h: KP tokens each)
     bool admitted = false;              // it has had a slot (the front end knows it)
     shared_ptr<vector<uint8_t>> blob;   // parked: its state, in host memory until it gets a slot again
     bool mtp_ok = true;                 // the MTP layer saw every position so far (its KV cache is whole; DFlash2: its ring): may draft
     shared_ptr<kvs::Task> kv;           // a snapshot copy of this sequence's state in flight (rt/kvstore.h): it waits
+    CopyIndex cidx;                     // its context, for copied drafts (rt/copy.h)
+    int cbin = -1;                      // draft and more are copied, with this calibration bin (-1: the model's)
 
     // its images: each in place of its pad tokens from position p0, a grid of nx x ny embeddings (the task's)
     struct Image {
@@ -359,6 +363,7 @@ struct Seg {
     vector<float> mstand;  // DSpark: its drafts' chances (as Seq::stand)
     int mchain = 0;        // its chain levels whose positions its pages hold
     bool chain_ok = false;   // its MTP chain's drafts may be verified (a chain slot while few streams run): the chain runs
+    int cbin = -1;           // its drafts are copied, with this calibration bin (-1: the model's)
 };
 
 // One wave's view of one pipeline stage: layers l0 .. l1 - 1 on one GPU (the first stage also embeds, the last runs
@@ -501,7 +506,7 @@ template <class Sh> struct ModelT {
     int sfmt = 0;                        // GDN state format: 0 f32, 1 f16, 2 bf16
     int kvt = KV_F16;                    // KV cache format (ops.h KV_*)
     int n2 = 0;                          // slots with more than one recurrent-state buffer (those that may draft)
-    int nbuf = mtp_depth + 1;            // a chain slot's buffers: one more than the drafts a step (other drafting slots: 2)
+    int nbuf = std::max(mtp_depth, copy_depth) + 1;   // a chain slot's buffers: one more than the drafts a step (others: 2)
     int nc() const { return std::min(n2, mtp_chain); }   // the chain slots: the first drafting ones
     size_t sS = 0, sC = 0, sP = 0;       // per recurrent-state buffer: GDN state, conv tail, n-gram history
     size_t sKV = 0;                      // per page: one layer's K (or V) elements
