@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-05
+
 ### Changed
 
 - The Qwen3.8 Flash Next packages are republished with their n-gram table in parts, as the 35B's were in 0.8.0, so the
