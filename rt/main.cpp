@@ -265,6 +265,7 @@ struct Pump {
     double sum_step = 0;                      // step ms
     double sum_gc = 0, sum_cg = 0;            // hop us
     uint64_t all_draft = 0, all_accept = 0;   // MTP drafts over the whole run
+    uint64_t all_copy = 0, all_copy_acc = 0;  // of them, copied ones (rt/copy.h)
     uint64_t was_miss = 0, was_promo = 0;     // the expert cache's misses and promotions at the last stats record
 
     FILE* trace = nullptr;   // --trace: every span of the run, plus the JSON records, as CSV
@@ -1110,7 +1111,7 @@ int main(int argc, char** argv) {
     qfn::mtp_depth = has_mtp && !dvoc.empty() ? std::clamp(depth, 1, 4) : has_df ? depth > 0 ? std::min(depth, dfl::BS - 1) : dfl::BS - 1 : 1;
     qfn::dflash = has_df;
     qfn::mtp_min_p = (float)atof(cfg.s("mtp_min_p").c_str());
-    auto set_chain = [&] { qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? 16 : 4; };
+    auto set_chain = [&] { qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? 16 : qfn::mtp_depth > 1 ? 4 : 1; };
     set_chain();
     if (!dense) {
         qfn::mtp_q8 = cfg.b("mtp_q8");
@@ -1123,7 +1124,12 @@ int main(int argc, char** argv) {
     else if (qfn::mtp_depth > 1)
         printf("MTP chain: up to %d drafts a step, each after the first at a draft-head probability of %.2f or more\n",
                qfn::mtp_depth, qfn::mtp_min_p);
-    const int nbuf = qfn::mtp_depth + 1;   // a chain slot's recurrent-state buffers
+    // copied drafts (QFN, while it drafts): from the sequence's own context (rt/copy.h)
+    qfn::copy_depth = A::qfn && !dense && (has_mtp || has_df) ? std::clamp(cfg.i("copy_drafts"), 0, qfn::CMAX) : 0;
+    if (qfn::copy_depth)
+        printf("copied drafts: up to %d a step, from the sequence's own context where they bring more tokens a second than the %s\n",
+               qfn::copy_depth, has_df ? "DFlash2 drafter's" : "MTP layer's");
+    const int nbuf = std::max(qfn::mtp_depth, qfn::copy_depth) + 1;   // a chain slot's recurrent-state buffers
 
     // The vision encoder in the archive (or beside a loose manifest); its projection must match the model's width.
     typename A::Vision venc;
@@ -2395,6 +2401,45 @@ int main(int argc, char** argv) {
     // the nact streams run
     auto chains = [&](const qfn::Seq* q, size_t nact) { return (int)nact <= qfn::mtp_chain && q->slot < std::min(n2, qfn::mtp_chain); };
 
+    // copied drafts (rt/copy.h) in place of a sequence's drafter's where they are expected to bring more tokens a
+    // millisecond, in a step of m sequences like it that costs a + b rows (vcost): (1 + the chances of the drafts it
+    // verifies) / (a / m + b (1 + drafts)), with as many copied drafts as pay best (one at least) and the planner's
+    // choice of DFlash2's; MTP's all verified, each at how often its first stood (macc). Only the first copied draft in
+    // a slot that is not a chain slot or with a chain's limits (a reasoning budget, penalties)
+    qfn::CopyCal ccal;
+    double macc = 0.7;
+    auto copy_drafts = [&](qfn::Seq* q, int m) {
+        thread_local vector<int> cd;
+        const bool chain = q->slot < std::min(n2, qfn::mtp_chain) && q->think < 0 && q->close.empty() && !q->smp.presence && !q->smp.frequency;
+        const int len = q->cidx.find(q->toks, q->next, chain ? qfn::copy_depth : 1, cd);
+        if (!len)
+            return;
+        const double a = vcost.a() / std::max(m, 1), c = vcost.b();
+        auto rate = [&](auto&& p, int n, int lo) {   // tokens a ms of the best of its first lo .. n drafts (p(i): the i-th's chance)
+            double best = 0, s = 1;
+            for (int k = 0; k <= n; k++) {
+                s += k ? p(k - 1) : 0;
+                if (k >= lo)
+                    best = std::max(best, s / (a + c * (k + 1)));
+            }
+            return best;
+        };
+        const int b = qfn::copy_bin(len, cd[0] == q->draft);
+        vector<float> st;
+        double s = 1;
+        for (int i = 0; i < (int)cd.size(); i++)
+            st.push_back((float)(s *= ccal.at(b, i)));
+        const int nm = q->stand.empty() ? 1 + (int)q->more.size() : (int)q->stand.size();
+        const double model = q->stand.empty() ? rate([&](int i) { return std::pow(macc, i + 1); }, nm, nm)
+                                              : rate([&](int i) { return (double)q->stand[i]; }, nm, 0);
+        if (rate([&](int i) { return (double)st[i]; }, (int)st.size(), 1) <= model)
+            return;
+        q->draft = cd[0];
+        q->more.assign(cd.begin() + 1, cd.end());
+        q->stand = std::move(st);
+        q->cbin = b;
+    };
+
     // the next step of wave w: one token per decoding sequence, then prompt chunks, up to TMAX tokens; with decoding
     // sequences in the step, at most prefill_budget prompt tokens (a long prompt then does not stall them, nor through
     // the stage-0 gate the other wave). Only positions its KV pages hold: a sequence with its pages full is at a page
@@ -2414,10 +2459,10 @@ int main(int argc, char** argv) {
             return q->wave == w && !q->fly && !q->kv && !q->vis_wait() && q->pending.empty() && q->next >= 0;
         };
 
-        // DSpark's drafts (each with its chance to stand): the wave's, in order of that chance, each while it raises the
-        // expected tokens a second of a step that costs a + b rows (vcost)
+        // drafts with their chances to stand (DSpark's, DFlash2's, copied): the wave's, in order of that chance, each
+        // while it raises the expected tokens a second of a step that costs a + b rows (vcost)
         std::unordered_map<const qfn::Seq*, int> verify;
-        if (sample && (A::dsf || A::ink || has_df)) {
+        if (sample && (A::dsf || A::ink || has_df || qfn::copy_depth)) {
             vector<pair<float, const qfn::Seq*>> cand;
             double tok = 0;
             for (const qfn::Seq* q : act)
@@ -2472,6 +2517,7 @@ int main(int argc, char** argv) {
                 const int n = (int)tk.size();
                 add(q, std::move(tk), n, false);
                 segs->back().draft = q->draft;
+                segs->back().cbin = q->cbin;
             } else {
                 add(q, { q->next }, 1, false);
             }
@@ -2629,6 +2675,14 @@ int main(int argc, char** argv) {
                 pump.n_accept += g.acc - 1;
                 pump.all_draft += nd;
                 pump.all_accept += g.acc - 1;
+                if (g.cbin >= 0) {   // copied: each draft reached, whether it stood
+                    for (int k = 1; k <= nd && k <= g.acc; k++)
+                        ccal.add(g.cbin, k - 1, k < g.acc);
+                    pump.all_copy += nd;
+                    pump.all_copy_acc += g.acc - 1;
+                } else {
+                    macc = 0.99 * macc + 0.01 * (g.acc >= 2);
+                }
                 if (g.acc <= nd)   // the state after its last kept token
                     g.sq->sbuf = (g.sq->sbuf + g.acc) % sbuf_count(g.sq->slot, n2, std::min(n2, qfn::mtp_chain), nbuf);
             }
@@ -3387,6 +3441,10 @@ int main(int argc, char** argv) {
                 printf("bench: MTP drafts %llu, accepted %.1f%% (warm-up included)\n", (unsigned long long)pump.all_draft,
                        100.0 * pump.all_accept / pump.all_draft);
             }
+            if (pump.all_copy)
+                printf("bench: of them copied %llu, accepted %.1f%%\n", (unsigned long long)pump.all_copy,
+                       100.0 * pump.all_copy_acc / pump.all_copy);
+            printf("bench: decode steps %.1f ms + %.2f ms a row (the planner's fit)\n", vcost.a(), vcost.b());
             if (n_park)
                 printf("bench: %llu parks (warm-up included), their unparks took back %llu of %llu pages still in VRAM\n",
                        (unsigned long long)n_park, (unsigned long long)n_kept, (unsigned long long)n_back);
@@ -3824,6 +3882,7 @@ int main(int argc, char** argv) {
             }
 
             const int w = finish(s, true);
+            const int nsmp = (int)std::count_if(fl[w].segs->begin(), fl[w].segs->end(), [](const qfn::Seg& g) { return g.sample; });
             for (auto& g : *fl[w].segs) {
                 if (!g.sample) {   // a prompt chunk that ends at a cache point: a snapshot there (the sequence waits for its copy)
                     qfn::Seq* q = g.sq;
@@ -3887,6 +3946,9 @@ int main(int argc, char** argv) {
                     if (q->draft >= 0 && q->think < 0 && q->close.empty() && !q->smp.presence && !q->smp.frequency)
                         q->more = g.mmore;
                     q->stand.assign(g.mstand.begin(), g.mstand.begin() + std::min(g.mstand.size(), 1 + q->more.size()));
+                    q->cbin = -1;
+                    if (qfn::copy_depth && q->draft >= 0)
+                        copy_drafts(q, nsmp);
                 }
                 // the end of its prompt, unless a cache point is a few tokens before it (a chat's generation prompt:
                 // running them again costs a step, a snapshot another copy of the slot's state)

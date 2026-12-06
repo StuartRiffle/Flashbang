@@ -178,6 +178,27 @@ python tool\load.py --n 16                                        the same throu
   tokens, about three quarters of them thinking) MTP depth 1 was faster overall, 56.1 / 94.5 / 169.7 tok/s against
   DFlash2's 54.2 / 87.4 / 137.0 (8 GB Q4, 12 GB Q3, 20 GB Q2); DFlash2 still led on the answers (code), 58.3 / 98.0 /
   202.6 against 56.9 / 95.0 / 181.2.
+- **Copied drafts** (`copy_drafts`, Flash Next and the 35B, with MTP): one stream, `bench --streams 1 --gen 512
+  --preload wait --promote 0` (greedy, thinking off) over 6 prompts of about 1.3K tokens (`tool/coding_prompts.py`: a
+  source excerpt and a task, either the complete updated code, edits, or new code beside it), each prompt with
+  `copy_drafts` 0 then 7 on an idle machine; the mean decode rate, tok/s:
+
+  | | edits | new code |
+  |---|---|---|
+  | 35B Q4, 4090, `--expert-mib 7000` | 41.1 / 66.1 | 39.8 / 39.9 |
+  | 35B Q2, 4090, every expert resident | 207 / 383 | 198 / 210 |
+  | 35B Q4, 4090 + 3090, every expert resident | 167 / 320 | 161 / 168 |
+  | Flash Next Q3, 4090 + 3090 | 51.7 / 75.2 | 62.8 / 60.4 |
+
+  On edits 78 - 100% of the copied drafts stood (most runs over 90%); on new code few are copied. While copies
+  replaced MTP's draft whenever their chances summed higher, the CPU-bound 35B lost 1% on new code (39.4) and gained
+  less on edits (63.1): rows that cost 12 ms on top of a 24 ms step made a 90% MTP draft worth more than three weaker
+  copies, hence the choice by tokens a millisecond. At 8 streams (the 35B Q4 on both GPUs, `--streams 8 --gen 256`) copies replace MTP's drafts one for
+  one and gain little (code 49.0 / 51.4 / 51.4 / 51.9, edits 51.5 / 51.8 / 52.8 / 53.4 tok/s a stream, copy 0 / 7
+  twice). Each chain slot's buffers cost resident experts: Flash Next with four (`mtp_chain_streams 4`, 1.37 GiB, 723
+  fewer experts, 87.9% of routings on the GPUs against 89.6%) wrote new code at 56.1 tok/s and edits at 68.3, and
+  `copy_drafts 0` capped to the same VRAM ran 56.6; hence one chain slot by default with MTP depth 1 (the table's
+  Flash Next row).
 - **Prefill**: a chunk touches nearly every expert of a layer, so single-stream prefill is bound by the CPU experts
   under the cpu policy. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to hurt.
 - **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own

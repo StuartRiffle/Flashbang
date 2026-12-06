@@ -145,13 +145,20 @@ struct Config {
             "for QFN, twice that for the 27B). With dflash: the DFlash2 drafts a step verifies at most (up to 7). 0: auto, MTP 1, "
             "DFlash2 7");
         add("mtp_chain_streams", "0", "drain", "Model and server", "int", "",
-            "verify chained MTP drafts (mtp_depth above 1) only while at most this many streams run, and only in the first this "
-            "many slots, which keep a state buffer per draft (the other drafting slots two); otherwise a step verifies a "
-            "stream's first draft alone (the chain's extra rows pay at light load; 0: auto, QFN 4, a dense model 16)");
+            "verify more than a stream's first draft (chained MTP drafts with mtp_depth above 1, DFlash2's, copied ones) only "
+            "while at most this many streams run, and only in the first this many slots, which keep a state buffer per draft "
+            "(the other drafting slots two); otherwise a step verifies a stream's first draft alone (the extra rows pay at "
+            "light load; 0: auto: QFN 4 with mtp_depth above 1 or dflash, else 1; a dense model 16)");
         add("mtp_min_p", "0.5", "restart", "Model and server", "str", "",
             "the draft head's probability a chained MTP draft needs to run (mtp_depth above 1); DSF, Inkling and dflash: the "
             "chance that a draft and every one before it stand, for it to run (DeepSeek's by DSpark's confidence head, Inkling's "
             "and DFlash2's by how often drafts of its probability stood; Inkling's default 0.3)");
+        add("copy_drafts", "7", "restart", "Model and server", "int", "",
+            "Qwen3.8 Flash Next and Qwen4 35B A3B: up to this many drafts a step copied from the stream's own context (the "
+            "prompt and its output so far: what followed the longest earlier match of its last tokens), in place of the "
+            "drafter's where they are expected to bring more tokens a second; a step verifies those whose chance pays for its "
+            "rows (one stream editing code: 1.5 - 1.9 times as fast; new code: -4% to +6%: TUNING.md). A chain slot "
+            "(mtp_chain_streams) keeps a state buffer per draft (Flash Next 57 MiB in bf16, the 35B 32 MiB; 0: off)");
         add("mtp_expert_mib", "1024", "restart", "Model and server", "int", "",
             "DSF: VRAM on the last GPU for the DSpark drafter's hottest experts (the rest compute on the CPU from a DRAM copy of all "
             "of them, 4.2 GiB; -1: every one on the GPU)");
