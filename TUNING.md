@@ -199,6 +199,18 @@ python tool\load.py --n 16                                        the same throu
   fewer experts, 87.9% of routings on the GPUs against 89.6%) wrote new code at 56.1 tok/s and edits at 68.3, and
   `copy_drafts 0` capped to the same VRAM ran 56.6; hence one chain slot by default with MTP depth 1 (the table's
   Flash Next row).
+
+  The table's copies were calibrated from verified drafts alone. Calibrating from every step's samples (the drafter's
+  first draft and the copies found, verified or not), each count fading 1% a step toward the prior, ran within noise
+  of it, 0.8.2 / 0.8.3 interleaved in one session: the CPU-bound 35B edits 65.7 / 66.1, new code 39.8 / 40.0 (238
+  copies, 52% standing, against 374 and 70%); Flash Next edits 76.3 / 75.8, new code 60.3 / 59.7; two streams, the
+  35B on both GPUs editing 140 / 143 (four runs; single runs varied 5 - 8%), the CPU-bound 35B 33.4 / 33.0 (edits)
+  and 31.7 / 32.0 (new code). Single runs of the CPU-bound configurations vary up to 10%: repeat any that stands
+  out. Started wrong on purpose, every bin and index as if 104 verifications (the most a count holds) had said 5%,
+  edits ran 43.2 tok/s over 512 tokens (MTP alone 41, calibrated 66.4) and 49.1 over 1024 (72.2), the second 512 at
+  53 - 61; said 99%, new code ran 36.8 against 40.0, its copies standing 26%. With counts halving past 200 instead of
+  fading, a 5% start (from 200) was still at MTP's rate after 512 tokens (40 - 46 tok/s): a count no step updates
+  never changed.
 - **Prefill**: a chunk touches nearly every expert of a layer, so single-stream prefill is bound by the CPU experts
   under the cpu policy. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to hurt.
 - **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own

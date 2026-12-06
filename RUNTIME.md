@@ -130,16 +130,20 @@ Copied drafts (`copy_drafts`, with MTP or DFlash2; `rt/copy.h`): a sequence's ow
 repeats what came before (code being edited, quoted tool output). Each trigram of its tokens keeps the latest 4
 positions it ends at. After sampling next, the trigram of the last two tokens and next finds earlier occurrences; the
 one whose match reaches furthest back (up to 64 tokens) wins, and the tokens that followed it (running on into the copy
-itself, so periodic text repeats) are up to `copy_drafts` drafts in a chain slot, one in another drafting slot (with
-MTP depth 1 the auto `mtp_chain_streams` is 1: a chain slot's buffers cost resident experts, and the copies pay only
-at light load). Their chances to stand are learned per bin (the match's length: 3, 4-5, 6-9, 10-17, 18-33, 34+
-tokens; whether the first copied draft is the drafter's) and draft index, as the share of those verified that stood,
-from a prior worth four verifications (60% for matches under 10 tokens, then 90, 95, 98%). They replace the drafter's
-where they are expected
+itself, so periodic text repeats) are up to `copy_drafts` drafts in a chain slot while chains run (at most
+`mtp_chain_streams` streams), else one (with MTP depth 1 the auto `mtp_chain_streams` is 1: a chain slot's buffers
+cost resident experts, and the copies pay only at light load). Their chances to stand are learned per bin (the
+match's length: 3, 4-5, 6-9, 10-17, 18-33, 34+ tokens; whether the first copied draft is the drafter's) and draft
+index, as the share that stood of those a step's samples reached, verified or not: a draft reached (every one before
+it equal to its row's sample) stands where it equals its own row's sample, so copies not chosen are measured too and a
+bin that looks poor can recover. The prior is worth four (60% for matches under 10 tokens, then 90, 95, 98%), and
+each decode step every count gives up 1% to it: the last hundred or so steps decide a bin and index, and one not
+reached for a few hundred steps is back near its prior, so no calibration outlives the work that made it. They
+replace the drafter's where they are expected
 to bring more tokens a millisecond under the planner's step cost a + b rows (section 5), in a step of m sequences like
 this one: (1 + the chances of the drafts verified) / (a / m + b (1 + drafts)), at the best number of copied drafts (one
-at least) against the drafter's (MTP's all verified, each standing as often as its first has; DFlash2's best prefix).
-The conductor verifies them as DFlash2's.
+at least) against the drafter's (MTP's all verified, each standing as often as its first would, which every step's
+first sample tells; DFlash2's best prefix). The conductor verifies them as DFlash2's.
 
 Sizes that drive the design: dense weights 3.4 GiB; routed experts 46.8 GiB (1.4-2.5 MiB per expert per layer, one
 format per layer); n-gram table 26.8 GiB (90 B rows, 16 a token); GDN state 113 MiB a sequence in f32 (57 in bf16),
@@ -453,7 +457,8 @@ loop:
   no more drafts than a slot's state buffers hold. A wave's step verifies
   them in order of that chance across its sequences, each while it raises the expected tokens a second of a step that costs a + b rows: with t tokens expected and r rows so far, a draft of chance
   p joins while p (a + b r) > b t. a and b are a least-squares fit of decode steps' latency (plan to finish) over the
-  last hundred or so; until the rows have varied, b is a fifth of a row's share, so drafts get tried and measured.
+  last hundred or so, a step counting three times the fit's prediction at most (one held up by something else moves it
+  little); until the rows have varied, b is a fifth of a row's share, so drafts get tried and measured.
   Cheap rows (latency-bound steps) verify long blocks, dear ones (CPU experts reading DRAM) short or none. The draft
   pass itself costs d (its time is measured and kept out of the fit): a wave of n decoding sequences runs it while
   n (1 + g) / (a + b n (1 + k) + d) > n / (a + b n), with g the chance-weighted drafts a step verifies per sequence

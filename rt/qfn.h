@@ -213,6 +213,8 @@ struct Seq {
     shared_ptr<kvs::Task> kv;           // a snapshot copy of this sequence's state in flight (rt/kvstore.h): it waits
     CopyIndex cidx;                     // its context, for copied drafts (rt/copy.h)
     int cbin = -1;                      // draft and more are copied, with this calibration bin (-1: the model's)
+    vector<int> found;                  // calibration, verified or not: the drafts copied for the next step, their
+    int fbin = -1, own = -1;            // bin (-1: none) and the drafter's first draft (-1: none)
 
     // its images: each in place of its pad tokens from position p0, a grid of nx x ny embeddings (the task's)
     struct Image {
