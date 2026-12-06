@@ -56,6 +56,7 @@ def card(model, recipes, ns):
     lic = {"qfn": "license: other\nlicense_name: qwen-community-1.0\nlicense_link: LICENSE", "dsf": "license: mit"}.get(model, "license: apache-2.0")
     link = lambda r: "[{0}](https://huggingface.co/{0}) {1}".format(*source(r).split(" ", 1))
     rows = "\n".join(f"| {r['quant']} | `{r['name']}.flashbang.zip` | {link(r)} |" for r in recipes)
+    mtp = {"dsf": " (a Q2_K DSpark drafter)", "ink": " (its Q8_0 DSpark drafter)"}.get(model, "")
     drafter = ""   # a DFlash2 drafter's credit (RadixArk's, for the 35B)
     if "dflash" in recipes[0]:
         repo, rev = SOURCES[recipes[0]["dflash"]["source"]]["repo"].split("huggingface.co/")[1].rstrip("/").split("/resolve/")
@@ -70,9 +71,8 @@ tags: [flashbang]
 # {REPOS[model].removesuffix('-Flashbang')} for Flashbang
 
 Packages of [{BASE[model]}](https://huggingface.co/{BASE[model]}) for the Flashbang inference engine: each is one
-uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer (DeepSeek's: a Q2_K DSpark drafter;
-Inkling's: its Q8_0 DSpark drafter), the vision encoder, the tokenizer and the chat template. The Flashbang app
-downloads them; a `.torrent` beside each uses this repository as its web seed.
+uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer{mtp}, the vision encoder, the tokenizer
+and the chat template. The Flashbang app downloads them; a `.torrent` beside each uses this repository as its web seed.
 
 | quant | package | repackages |
 |---|---|---|
