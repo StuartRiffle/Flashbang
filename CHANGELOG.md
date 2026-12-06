@@ -6,6 +6,24 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-06
+
+### Fixed
+
+- Copied drafts with more than `mtp_chain_streams` streams running: the first slot weighed its copies as if a step
+  would verify all of them, where it verifies one, and could pick a copy over a likelier MTP draft.
+
+### Changed
+
+- Copied drafts' calibration learns from every step: the chance that MTP's first draft stands, and each copied draft's
+  (verified or not), from the samples the step kept, so a bin whose copies looked poor is still measured. It also
+  fades: each decode step every count gives up 1% to the prior (counts used to halve past 1000 verifications, and
+  never changed where no copy was verified), so the last hundred or so steps decide, and a wrong calibration, too
+  hopeful or too doubtful, fades over a few hundred. The copied-drafts benchmarks ran within noise of 0.8.2
+  (TUNING.md).
+- The planner's step cost fit (a + b rows) counts a step as three times its prediction at most: a step held up by
+  other work on the machine no longer skews which drafts it verifies.
+
 ## [0.8.2] - 2026-12-05
 
 ### Added
