@@ -6,6 +6,25 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-05
+
+### Added
+
+- Qwen4 35B A3B Q6 (53.7 GB): Unsloth's UD-Q6_K_XL GGUF repackaged (Q6_K experts, its own Q8_0 n-gram table), with
+  the vision encoder, MTP layer and DFlash2 drafter like the other quants.
+- Copied drafts (`copy_drafts`, default 7) for Qwen3.8 Flash Next and Qwen4 35B A3B: a stream also drafts from its own
+  context, up to 7 tokens a step that followed the longest earlier match of its last tokens. They take the place of
+  MTP's or DFlash2's drafts where they are expected to bring more tokens a second, and every draft is verified, so the
+  output is the model's. One stream editing code (a reply that repeats much of its prompt) ran 1.5 - 1.9 times as
+  fast; writing new code, from 4% slower (Flash Next) to 6% faster (TUNING.md).
+- `tool/coding_prompts.py`: edit tasks (`coding_prompt(i, tag, edit=True)`), whose answers repeat the excerpt.
+
+### Changed
+
+- `mtp_chain_streams` 0 (auto) is 1 with MTP depth 1, the default, instead of 4: the chain slots keep a recurrent-state
+  buffer per copied draft (the 35B 32 MiB each, Flash Next 57), VRAM the expert cache would use, and copies pay only at
+  light load. With `mtp_depth` above 1 or `dflash` it stays 4.
+
 ## [0.8.1] - 2026-12-05
 
 ### Changed
