@@ -55,6 +55,15 @@
       "source": "unsloth/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-UD-Q4_K_XL"
     },
     {
+      "key": "35b-q6",
+      "file": "Qwen-4-35B-A3B-Q6.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Qwen4-35B-A3B-Flashbang/resolve/9019fb7c8b566b2c74e50e37b4ea7920fde36900/Qwen-4-35B-A3B-Q6.flashbang.zip",
+      "size": 53678139818,
+      "sha256": "fe92aac33b4db7923c41b3f101e8fa77c964e13bb4cd3e04ad28e37dfcb5a760",
+      "core": 31342795200,
+      "source": "unsloth/Qwen4-35B-A3B-GGUF Qwen4-35B-A3B-UD-Q6_K_XL"
+    },
+    {
       "key": "27b-q2",
       "file": "Qwen-3.8-27B-Q2.flashbang.zip",
       "url": "https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang/resolve/70fec1a90419480d1a13d107319a2017801b20f4/Qwen-3.8-27B-Q2.flashbang.zip",

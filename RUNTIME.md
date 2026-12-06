@@ -270,7 +270,7 @@ token, 2-D rotary embedding, GELU), a 2 x 2 merge and a GELU MLP to 2304.
 
 ### 2.5 Packages
 
-One stored (uncompressed) ZIP64 per model and quant, `<stem>-<Q2|Q3|Q4>.flashbang.zip`, built by
+One stored (uncompressed) ZIP64 per model and quant, `<stem>-<Q2|Q3|Q4|Q6|Q8>.flashbang.zip`, built by
 `tool/model_zip.py` from pinned GGUFs (`tool/model_sources.json`, a recipe per model and quant): `manifest.txt` (one
 line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte boundaries (a tensor over 4 GiB in entries
 of whole rows named `<entry>.0+<entry>.1+..` on its line, since Hub scanners flag members over 10 GB; `--split-parts`
@@ -279,9 +279,9 @@ Next; DSF's DSpark drafter with its tensors under `mtp.`; the dense models' and 
 layer), `dflash.manifest.txt` (the 35B's DFlash2 drafter, converted from RadixArk's pinned safetensors by
 `tool/dflash_pack.py`), `vision.manifest.txt`, `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
 config (a recipe may bring its own assets), the base model's `LICENSE`, provenance. Each model's quants share its
-vision encoder and MTP layer; Flash Next's and the 35B's each share their n-gram table (the GGUFs' second shard). A
-GGUF's first shard also loads directly (`--model <name>-00001-of-0000N.gguf`, development only: no MTP, vision or front
-end assets).
+vision encoder and MTP layer; Flash Next's and the 35B's Q2 - Q4 each share their n-gram table (the GGUFs' second
+shard; the 35B's Q6 has its own, Q8_0). A GGUF's first shard also loads directly (`--model
+<name>-00001-of-0000N.gguf`, development only: no MTP, vision or front end assets).
 `tool/model_publish.py` puts them in the app's catalog (`fe/catalog.json`: URL at a pinned revision, size, SHA-256,
 the bytes that want RAM or VRAM) and onto the Hugging Face Hub, a public repository per model with a `.torrent` per
 package whose web seed is the Hub. The engine reads tensor ranges in place (`rt/zip.h`, `rt/model.h`), never extracts.

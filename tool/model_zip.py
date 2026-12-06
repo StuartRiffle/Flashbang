@@ -363,7 +363,7 @@ def build(key, args):
 def main():
     ap = argparse.ArgumentParser(description="Build one stored ZIP per model, including MTP, DFlash2, vision and frontend assets.")
     models = sorted({r["model"] for r in SOURCES["models"].values()})
-    ap.add_argument("model", choices=[*SOURCES["models"], *models, "all"], help="a recipe (<model>-q2 / -q3 / -q4), a model (its quants) or all")
+    ap.add_argument("model", choices=[*SOURCES["models"], *models, "all"], help="a recipe (<model>-<quant>, e.g. 35b-q4), a model (its quants) or all")
     ap.add_argument("--out", type=Path, default=MODELS, help=f"where the packages go (default {MODELS})")
     ap.add_argument("--gguf-dir", type=Path, action="append", default=[], help="reuse matching local GGUFs (searched recursively, never deleted)")
     ap.add_argument("--keep-gguf", action="store_true", help="keep downloaded GGUFs and MTP intermediates after successful verification")
