@@ -13,7 +13,8 @@
 //   x = W_eh [RMSNorm(E[next]; enorm) | RMSNorm(RMSNorm(x_L; output_norm); hnorm)];  one attention layer with its FFN;
 //   draft = argmax W_out RMSNorm(x; shared_head_norm)
 // and chained (mtp_depth > 1) as QFN's, each further draft from the layer again with RMSNorm(x; shared_head_norm) in
-// place of RMSNorm(x_L; output_norm) and the previous draft as next, one position on.
+// place of RMSNorm(x_L; output_norm) and the previous draft as next, one position on. Or by the 27B's DFlash2 drafter
+// (dflash; qfn.h's Dflash), which taps the residual ahead of its target layers.
 #include "../src/std.h"
 #include "qfn.h"
 
@@ -106,6 +107,11 @@ struct Model {
     float *fg, *fu;        // FFN gate / up rows (SwiGLU into fg)
     float* Xg = nullptr;   // the head: the residual rows with logits
     float* logits = nullptr;
+    // sampling candidates, as qfn::Model's
+    static constexpr int CAND_K = qfn::Model::CAND_K, CCAP = qfn::Model::CCAP;
+    uint32_t *chist = nullptr, *csel = nullptr;
+    float *cval = nullptr, *hcval = nullptr;
+    int *cidx = nullptr, *ccnt = nullptr, *hcidx = nullptr, *hccnt = nullptr;
     Meta* md;      // the step's metadata
     CuAct act{};   // fbcu's quantized activations
 
@@ -116,10 +122,11 @@ struct Model {
     void *Kc = nullptr, *Vc = nullptr;   // KV cache pages, format kvt
     int kvt = KV_F16;                    // KV cache format (ops.h KV_*)
     int sfmt = 2;                        // GDN state format: 0 f32, 1 f16, 2 bf16
-    int n2 = 0;                          // slots with more than one recurrent-state buffer (those that may draft)
-    int nbuf = qfn::mtp_depth + 1;       // a chain slot's buffers: one more than the drafts a step (other drafting slots: 2)
-    int nc() const { return std::min(n2, qfn::mtp_chain); }   // the chain slots: the first drafting ones
-    size_t sS = 0, sC = 0;               // per recurrent-state buffer: GDN state, conv tail
+    int n2 = 0;                          // slots that may draft: those with an undo log
+    int nlog = std::max(qfn::mtp_depth, qfn::copy_depth);   // the log's rows: the drafts a step
+    size_t sS = 0, sC = 0;               // per slot: GDN state, conv tail
+    UndoLog ulog;                        // the drafts' rows (ops.h), of this stage's first GDN layer
+    Meta* mset = nullptr;                // settle's metadata
     size_t sKV = 0;                      // per page: one layer's K (or V) elements
 
     // ---- pinned host staging
@@ -161,6 +168,10 @@ struct Model {
     Meta *mc = nullptr, *hmc = nullptr;          // a Meta per level after the first, and its host staging
     float *dprob = nullptr, *hdprob = nullptr;   // the draft head's probability of each draft (dids' layout)
 
+    using Df = qfn::Dflash<dfl::D27>;
+    Df df;                                                   // the DFlash2 drafter
+    bool df_on() const { return qfn::dflash && l1 == NL; }   // this stage runs it
+
     // CUDA graphs of the layer jobs, as qfn::Model's
     int graph_max = 16;
     GraphCache graphs;
@@ -193,16 +204,19 @@ struct Model {
         sS = ngdn * GV * GD * GD;
         sC = ngdn * 3 * QKV;
         sKV = (size_t)KP * AKV * AD;
+        ulog.row = 2 * QKV + 2 * GV;
+        ulog.stride = ngdn * nlog * ulog.row;
     }
 
-    // the sequence state of nslot slots, n2 of them with 2 recurrent-state buffers or (chain slots) nbuf, and npage KV
-    // pages; dv(floats, label) allocates
+    // the sequence state of nslot slots, n2 of them with an undo log, and npage KV pages; dv(floats, label) allocates
     template <class F> void state_buffers(F dv) {
         sizes();
-        const size_t nb = sbuf_first(nslot, n2, nc(), nbuf);   // recurrent-state buffers
         const size_t na = att_before(l1) - att_before(l0);   // attention layers
-        S = dv(sS * nb * sbytes() / 4, "GDN recurrent state");
-        ctail = dv(sC * nb, "Convolution tails");
+        S = dv(sS * nslot * sbytes() / 4, "GDN recurrent state");
+        ctail = dv(sC * nslot, "Convolution tails");
+        if (n2)
+            ulog.p = dv(ulog.stride * n2, "Draft undo log");
+        mset = (Meta*)dv(offsetof(Meta, page) / 4, "Draft undo log");   // (no pages)
         Kc = dv(na * npage * sKV * kv_bytes(kvt) / 4, "KV cache: keys");
         Vc = dv(na * npage * sKV * kv_bytes(kvt) / 4, "KV cache: values");
         sKm = has_mtp ? (size_t)KP * AKV * AD : 0;
@@ -213,25 +227,24 @@ struct Model {
             trash = depth > 1 ? npage : -1;
         }
 
-        if (has_mtp && depth > 1) {   // the chain's draft embeddings: the subset's rows of token_embd in bf16
-            embT = (uint16_t*)dv((dvoc.size() * D + 1) / 2, "MTP chain embeddings");
+        if (has_mtp && depth > 1) {   // the chain's draft embeddings: the subset's rows of token_embd in bf16, in pinned host memory (a
+            // draft reads one row of 10 KB; 1.04 GiB for the 27B)
             einv = (int*)dv(NV, "MTP chain embeddings");
             if (einv) {   // not state_bytes' sizing
                 const fbr::Tensor& te = tc.model.get("token_embd.weight");
                 vector<int> inv(NV, -1);
-                vector<uint16_t> tab(dvoc.size() * D);
                 vector<float> row(D);
+                CK(cudaHostAlloc((void**)&embT, dvoc.size() * D * 2, cudaHostAllocPortable | cudaHostAllocMapped));
                 for (size_t i = 0; i < dvoc.size(); i++) {
                     inv[dvoc[i]] = (int)i;
                     qfn::deq(te.type, te.row(dvoc[i]), D, row.data());
                     for (int k = 0; k < D; k++) {   // round to nearest even
                         uint32_t u;
                         memcpy(&u, &row[k], 4);
-                        tab[i * D + k] = (uint16_t)((u + 0x7fff + ((u >> 16) & 1)) >> 16);
+                        embT[i * D + k] = (uint16_t)((u + 0x7fff + ((u >> 16) & 1)) >> 16);
                     }
                 }
 
-                CK(cudaMemcpy(embT, tab.data(), tab.size() * 2, cudaMemcpyHostToDevice));
                 CK(cudaMemcpy(einv, inv.data(), (size_t)NV * 4, cudaMemcpyHostToDevice));
             }
         }
@@ -241,6 +254,9 @@ struct Model {
             dhead.p = (const uint8_t*)dv((dvoc.size() * ld + 3) / 4, "MTP draft head");
             dvmap = (int*)dv(dvoc.size(), "MTP draft head");
         }
+
+        if (df_on())
+            df.state_buffers(dv, n2);
     }
 
     // wave 0's sequence state
@@ -251,7 +267,7 @@ struct Model {
         kvt = w0.kvt;
         sfmt = w0.sfmt;
         n2 = w0.n2;
-        nbuf = w0.nbuf;
+        ulog = w0.ulog;
         S = w0.S;
         ctail = w0.ctail;
         Kc = w0.Kc;
@@ -264,6 +280,7 @@ struct Model {
         embT = w0.embT;
         einv = w0.einv;
         trash = w0.trash;
+        df.ring = w0.df.ring;
     }
 
     // what state_buffers allocates (with each allocation's alignment), and 1 MiB
@@ -300,12 +317,27 @@ struct Model {
         if (l1 == NL) {
             logits = dv((LMAX + 2) * (size_t)NV, "Logits");
             Xg = dv(LMAX * (size_t)D, "workspace: Xg");
+            chist = (uint32_t*)dv(LMAX * CAND_BINS, "Sampling candidates");
+            csel = (uint32_t*)dv(LMAX * 3, "Sampling candidates");
+            cval = dv(LMAX * CCAP, "Sampling candidates");
+            cidx = (int*)dv(LMAX * CCAP, "Sampling candidates");
+            ccnt = (int*)dv(LMAX, "Sampling candidates");
+            if (chist) {   // zero once: the kernels leave it zero
+                int d0 = 0;
+                CK(cudaGetDevice(&d0));
+                CK(cudaSetDevice(g->device));
+                CK(cudaMemset(chist, 0, (size_t)LMAX * CAND_BINS * 4));
+                CK(cudaSetDevice(d0));
+            }
         }
 
-        act.q = (int8_t*)dv(T2 * FF / 4, "workspace: act.q");
-        act.s = dv(T2 * FF / 32, "workspace: act.s");
-        act.m = dv(T2 * FF / 16, "workspace: act.m");
+        const size_t aw = std::max(FF, df_on() ? dfl::NT * D : 0);   // the widest activations a token (DFlash2: its taps')
+        act.q = (int8_t*)dv(T2 * aw / 4, "workspace: act.q");
+        act.s = dv(T2 * aw / 32, "workspace: act.s");
+        act.m = dv(T2 * aw / 16, "workspace: act.m");
         md = (Meta*)dv(sizeof(Meta) / 4, "workspace: md");
+        if (qfn::dflash)
+            df.buffers(dv, l1 == NL);
         if (has_mtp) {
             xm = dv(T2 * D, "MTP workspace: xm");
             cat = dv(T2 * 2 * D, "MTP workspace: cat");
@@ -335,8 +367,9 @@ struct Model {
     // the pinned staging of one stage (last: the last stage, with the logits and the MTP pass's)
     static size_t pinned_bytes(bool last) {
         const int dp = qfn::mtp_depth;
-        const size_t head = last ? (LMAX + 2) * (size_t)NV + (TMAX + 2) * (size_t)(D + 1) + 2 * LMAX * dp : 0;
-        return ((TMAX + 2) * (size_t)D + head) * 4 + (last ? dp + 1 : 2) * sizeof(Meta) + (4u << 20);
+        const size_t head = last ? (LMAX + 2) * (size_t)NV + (TMAX + 2) * (size_t)(D + 1) + 2 * LMAX * dp + LMAX * (2 * CCAP + 1) : 0;
+        return ((TMAX + 2) * (size_t)D + head) * 4 + (last ? dp + 1 : 2) * sizeof(Meta) + (4u << 20) +
+               (qfn::dflash ? Df::pinned_bytes(last) : 0);
     }
 
     // workspace from vram; the sequence state (KV cache included) from sspace, or shared with wave 0's Model
@@ -400,6 +433,9 @@ struct Model {
             mtp.ffn_down = w(b + "ffn_down.weight");
         }
 
+        if (qfn::dflash)
+            df.init(*this, l1 == NL);
+
         // device buffers
         buffers(qfn::Model::space_dv(vram));
         if (share)
@@ -419,8 +455,12 @@ struct Model {
         };
 
         hX = hp((TMAX + 2) * (size_t)D, "staging: hX");
-        if (l1 == NL)
+        if (l1 == NL) {
             hlogits = hp((LMAX + 2) * (size_t)NV, "staging: hlogits");
+            hcval = hp(LMAX * CCAP, "staging: sampling candidates");
+            hcidx = (int*)hp(LMAX * CCAP, "staging: sampling candidates");
+            hccnt = (int*)hp(LMAX, "staging: sampling candidates");
+        }
         hm = (Meta*)hp(sizeof(Meta) / 4, "staging: hm");
 
         // the draft head: the subset's rows of the lm head, gathered from its file
@@ -447,15 +487,40 @@ struct Model {
                 hmc = (Meta*)hp(sizeof(Meta) / 4 * (depth - 1), "staging: hmc");
             }
         }
+
+        if (df_on())
+            df.staging(hp, l0 == 0);
     }
 
-    // zero a slot's recurrent state, every buffer of a drafting slot (slot < n2)
+    // zero a slot's recurrent state
     void reset(int slot, cudaStream_t st) {
-        const size_t b = sbuf_first(slot, n2, nc(), nbuf);   // its first buffer
-        const size_t n = sbuf_count(slot, n2, nc(), nbuf);
-        CK(cudaMemsetAsync((uint8_t*)S + b * sS * sbytes(), 0, n * sS * sbytes(), st));
-        CK(cudaMemsetAsync(ctail + b * sC, 0, n * sC * 4, st));
+        CK(cudaMemsetAsync((uint8_t*)S + slot * sS * sbytes(), 0, sS * sbytes(), st));
+        CK(cudaMemsetAsync(ctail + slot * sC, 0, sC * 4, st));
     }
+
+    UndoLog undo(int gi) const { return { ulog.p + (size_t)gi * nlog * ulog.row, ulog.stride, ulog.row }; }   // of this stage's GDN layer gi
+
+    // run the n rows of a slot's log that stood into its state, ahead of a copy of it (one segment without rows)
+    void settle(int slot, int n, cudaStream_t st) {
+        auto hm = make_unique<Meta>();   // (2 MiB: not on the stack)
+        Meta& M = *hm;
+        meta_init(M);
+        M.T = M.nlog = M.n2 = M.nc = M.s0[0] = M.sn[0] = 0;
+        M.nseg = 1;
+        M.sslot[0] = slot;
+        M.sbuf[0] = n;
+        M.ckpt[0] = -1;
+        CK(cudaMemcpyAsync(mset, &M, meta_bytes(M), cudaMemcpyHostToDevice, st));
+        for (int l = l0; l < l1; l++) {
+            if (attn(l))
+                continue;
+            const int gi = gdn_before(l) - gdn_before(l0);
+            const Layer& lw = L[l];
+            op_conv_silu(nullptr, ctail + (size_t)gi * 3 * QKV, sC, (const float*)lw.conv.p, 1, QKV, undo(gi), mset, st);
+            op_gdn(nullptr, nullptr, nullptr, (const float*)lw.A.p, (const float*)lw.dtb.p, state(gi), sfmt, sS, nullptr, GV, 1, undo(gi), mset, st);
+        }
+    }
+    void* state(int gi) const { return (uint8_t*)S + (size_t)gi * GV * GD * GD * sbytes(); }
 
     // ---- CUDA graphs
 
@@ -486,8 +551,12 @@ struct Model {
             if (l1 != NL)
                 continue;
 
-            if (!path && T <= LMAX)
+            if (!path && T <= LMAX) {
                 run(NL, T, st, [&](cudaStream_t q) { head(T, q); });
+                run(NL + 1, T, st, [&](cudaStream_t q) { head_cand(T, q); });
+            }
+            if (df_on() && !path)
+                df.prepare_graphs(*this, T, NL + 2, st);
             if (has_mtp) {
                 mtp_rows = T;
                 for (mtp_levels = depth; mtp_levels >= 1; mtp_levels = mtp_levels > 1 ? 1 : 0)   // with the chain, without
@@ -524,6 +593,8 @@ struct Model {
     // layer l: the mixer (GDN, or attention every 4th layer) and the FFN, each a pre-norm residual sublayer
     void layer(int l, int T, cudaStream_t st) {
         Layer& lw = L[l];
+        if (qfn::dflash)
+            df.tap(X, l, T, st);
         op_rms(X, D, H, D, (const float*)lw.attn_norm.p, 1, T, D, eps, st);
         if (attn(l)) {
             const size_t ko = (size_t)(att_before(l) - att_before(l0)) * npage * sKV * kv_bytes(kvt);
@@ -541,15 +612,16 @@ struct Model {
             gemm(lw.o, att, y, T, st);
         } else {
             const int gi = gdn_before(l) - gdn_before(l0);   // this stage's GDN layer
-            float* tail = ctail + (size_t)gi * 3 * QKV;
-            void* Sl = (uint8_t*)S + (size_t)gi * GV * GD * GD * sbytes();
+            const UndoLog u = undo(gi);
             gemm(lw.qkv, H, qkvb, T, st);
             gemm(lw.gate, H, z, T, st);
             gemm(lw.beta, H, bb, T, st);
             gemm(lw.alpha, H, aa, T, st);
-            op_conv_silu(qkvb, tail, sC, (const float*)lw.conv.p, T, QKV, md, st);
+            op_conv_silu(qkvb, ctail + (size_t)gi * 3 * QKV, sC, (const float*)lw.conv.p, T, QKV, u, md, st);
             op_l2heads(qkvb, T, QKV, 32, GD, st);
-            op_gdn(qkvb, bb, aa, (const float*)lw.A.p, (const float*)lw.dtb.p, Sl, sfmt, sS, yb, GV, T, md, st);
+            op_gdn(qkvb, bb, aa, (const float*)lw.A.p, (const float*)lw.dtb.p, state(gi), sfmt, sS, yb, GV, T, u, md, st);
+            if (n2 && T > 1)
+                op_undo_log(qkvb, bb, aa, GV, T, u, md, st);
             op_rms(yb, GD, yb, GD, (const float*)lw.ssm_norm.p, 1, T * GV, GD, eps, st);
             op_silumul(yb, z, (size_t)T * GV * GD, st);
             gemm(lw.ssm_out, yb, y, T, st);
@@ -570,6 +642,27 @@ struct Model {
         op_gather_rows(X, D, nlog, Xg, md, st);
         op_rms(Xg, D, Xg, D, (const float*)out_norm.p, 1, nlog, D, eps, st);
         gemm(out, Xg, logits, nlog, st);
+    }
+
+    // the head, then each row's sampling candidates
+    void head_cand(int nlog, cudaStream_t st) {
+        head(nlog, st);
+        op_sample_cand(logits, nlog, NV, CAND_K, chist, csel, CCAP, cval, cidx, ccnt, st);
+    }
+
+    // logit row r's sample from its candidates, as qfn::Model's (a row whose candidates did not fit is read itself)
+    int sample_cand(int r, const qfn::Sampling& sp, std::mt19937& rng) {
+        const int n = hccnt[r];
+        if (n >= 1 && n <= CCAP)
+            return qfn::Model::pick(hcval + (size_t)r * CCAP, hcidx + (size_t)r * CCAP, n, sp, rng);
+
+        thread_local vector<float> row(NV);
+        int d0 = 0;
+        CK(cudaGetDevice(&d0));
+        CK(cudaSetDevice(g->device));
+        CK(cudaMemcpy(row.data(), logits + (size_t)r * NV, (size_t)NV * 4, cudaMemcpyDeviceToHost));
+        CK(cudaSetDevice(d0));
+        return qfn::Model::sample(row.data(), sp, rng);
     }
 
     // the MTP layer over the step's mtp_rows rows (mm: their slots and positions, mrow: their rows of X, me: the
@@ -686,9 +779,7 @@ struct Pipe {
         auto img = make_shared<vector<const float*>>();   // and its image embedding (null: text)
         M.nseg = (int)sg.size();
         M.nlog = 0;
-        M.n2 = stages[0]->n2;
-        M.nc = stages[0]->nc();
-        M.nb = stages[0]->nbuf;
+        M.n2 = M.nc = 0;
         for (int i = 0; i < M.nseg; i++) {
             Seg& g = sg[i];
             const int n = (int)g.tok.size(), p0 = (int)g.sq->toks.size();
@@ -697,7 +788,7 @@ struct Pipe {
             M.sn[i] = n;
             M.sslot[i] = g.sq->slot;
             M.sbuf[i] = g.sq->sbuf;
-            M.ckpt[i] = g.draft >= 0 ? 0 : -1;   // with drafts: the state after each token but the last too
+            M.ckpt[i] = g.draft >= 0 ? 0 : -1;   // with drafts: the state after its first token, the drafts' rows in the log
             for (int k = 0; k < n; k++) {
                 M.pos[T + k] = p0 + k;
                 M.slot[T + k] = g.sq->slot;
@@ -773,6 +864,7 @@ struct Pipe {
         edge(emb, prev);
 
         size_t k = 0;
+        vector<Job*> fups;   // the DFlash2 taps of earlier stages, uploaded to the last
         for (int l = 0; l < NL; l++) {
             Model* m = &at(l);
 
@@ -780,6 +872,8 @@ struct Pipe {
             // H scratch and unpacked from the receiving stage's
             if (l == m->l0 && l > 0) {
                 Model& src = at(l - 1);
+                if (m->df_on())
+                    Model::Df::carry(s, *this, l, T, prev, fups);
                 const int rf = residual;
                 const size_t rb = (size_t)T * D * (rf ? 2 : 4);
                 if (rf) {
@@ -827,13 +921,45 @@ struct Pipe {
             prev = lj;
         }
 
-        // the head and its logits to the CPU
+        // the head and its logits to the CPU: only each row's sampling candidates when every sampled row samples from its
+        // best CAND_K, nothing adjusting its logits
         Model* h = &last();
+        bool cand = qfn::sample_cands && nsample > 0;
+        for (Seg& g : sg)
+            cand &= !g.sample || g.sq->plain(Model::CAND_K);
+
+        Job* seed = nullptr;   // the DFlash2 drafter's context, behind the head
+        auto df_seed = [&](Job* after) {
+            if (h->df_on())
+                seed = Model::Df::seed_job(s, h, stages[0]->cpu, tok, T, NL + 2, after, fups);
+        };
+
+        if (!nlog)
+            df_seed(prev);
         if (nlog) {
-            Job* hd = gpu(*h, K_HEAD, -1, [h, nlog](cudaStream_t q) { h->run(NL, nlog, q, [=](cudaStream_t sq) { h->head(nlog, sq); }); });
+            Job* hd = gpu(*h, K_HEAD, -1, [h, nlog, cand](cudaStream_t q) {
+                if (cand)
+                    h->run(NL + 1, nlog, q, [=](cudaStream_t sq) { h->head_cand(nlog, sq); });
+                else
+                    h->run(NL, nlog, q, [=](cudaStream_t sq) { h->head(nlog, sq); });
+            });
             edge(prev, hd);
-            Job* logits_d2h = copy(*h, C_LOGITS, -1, 2, h->hlogits, h->logits, (size_t)nlog * NV * 4);
+            Job* logits_d2h;
+            if (cand) {
+                logits_d2h = add_job(s, h->g, K_COPY, -1, 2);
+                logits_d2h->what = C_LOGITS;
+                logits_d2h->aux = (uint32_t)(nlog * (2 * Model::CCAP + 1) * 4);
+                logits_d2h->gpu = [h, nlog](Job&, void* q) {
+                    const size_t n = (size_t)nlog * Model::CCAP * 4;
+                    CK(cudaMemcpyAsync(h->hccnt, h->ccnt, (size_t)nlog * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+                    CK(cudaMemcpyAsync(h->hcval, h->cval, n, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+                    CK(cudaMemcpyAsync(h->hcidx, h->cidx, n, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+                };
+            } else {
+                logits_d2h = copy(*h, C_LOGITS, -1, 2, h->hlogits, h->logits, (size_t)nlog * NV * 4);
+            }
             edge(hd, logits_d2h);
+            df_seed(hd);
             if (!nsample)
                 return s;
 
@@ -847,7 +973,7 @@ struct Pipe {
                 idx->push_back(i);
         Job* smp = add_job(s, stages[0]->cpu, K_HEAD, -1);
         smp->items = nsample;
-        smp->cpu = [h, segs, idx](Job&, int i) {
+        smp->cpu = [h, segs, idx, cand](Job&, int i) {
             Seg& g = (*segs)[(*idx)[i]];
             thread_local vector<float> row(NV);
             auto at = [&](int k) { return h->hlogits + (size_t)(g.lrow0 + k) * NV; };   // logits row lrow0 + k
@@ -855,20 +981,28 @@ struct Pipe {
                 return g.sq->adjust(lo, row, g.tok, g.draft >= 0 ? k + 1 : (int)g.tok.size(), k, g.out);
             };
 
+            auto draw = [&](int r, int k) {   // row r's sample, the k-th after the last one kept
+                return cand ? h->sample_cand(g.lrow0 + r, g.sq->smp, g.sq->rng) : qfn::Model::sample(ban(at(r), k), g.sq->smp, g.sq->rng);
+            };
+
             if (g.draft >= 0) {   // speculative: sampling each row as usual and keeping its draft only if it comes out is exact
-                g.out = qfn::Model::sample(ban(at(0), 0), g.sq->smp, g.sq->rng);
+                g.out = draw(0, 0);
                 g.outs.assign(1, g.out);
                 for (int k = 1; k < (int)g.tok.size() && g.outs[k - 1] == g.tok[k]; k++)
-                    g.outs.push_back(qfn::Model::sample(ban(at(k), k), g.sq->smp, g.sq->rng));
+                    g.outs.push_back(draw(k, k));
                 g.acc = (int)g.outs.size();
                 if (g.acc >= 2)
                     g.out2 = g.outs[1];
+                if (h->df_on() && g.cbin < 0)
+                    h->df.stood(g);
             } else {
-                g.out = qfn::Model::sample(ban(at(g.nlog - 1), 0), g.sq->smp, g.sq->rng);
+                g.out = draw(g.nlog - 1, 0);
             }
         };
 
         edge(prev, smp);
+        if (h->df_on() && fmtp)
+            Model::Df::draft_jobs(s, h, stages[0]->cpu, segs, NL + 2, smp, seed);
         if (!h->has_mtp || !fmtp)
             return s;
 

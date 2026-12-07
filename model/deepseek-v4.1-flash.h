@@ -37,7 +37,5 @@ inline constexpr ModelInfo deepseek41_flash = {
     .arch = Arch::DSF,
     .shape = { dsf::D, dsf::NL, dsf::FF, 0, dsf::AH, 1, dsf::NV },
     .image_pad = 129264,
-    // its experts (134 GB at Q2) never fit in RAM: a DRAM cache sized to the machine; a larger Engram row cache; room for
-    // its CUDA graphs (about 400 MiB a GPU) beside the expert cache on the GPUs after the first
-    .defaults = "expert_preload_all 0; expert_dram_mib -1; ngram_dram_mib 8192; reserve_mib 2048,1024",
+    .defaults = "ngram_dram_mib 8192",   // a larger Engram row cache
 };

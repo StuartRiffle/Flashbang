@@ -105,13 +105,13 @@ packages were in `FLASHBANG_MODEL_PATH=/w/models`.
 
 ```
 # Qwen Q4, one stream
-flashbang-desktop --no-tray --model qfn-q4 -- --gpus 4 --mtp_depth 3
+flashbang-desktop --no-tray --model qfn-q4 -- --gpus 0,1,2,3 --mtp_depth 3
 # Qwen Q4, 8 and 32 streams (defaults)
-flashbang-desktop --no-tray --model qfn-q4 -- --gpus 4
+flashbang-desktop --no-tray --model qfn-q4 -- --gpus 0,1,2,3
 # DeepSeek Q3, one stream
-flashbang-desktop --no-tray --model dsf-q3 -- --gpus 4 --mtp_expert_mib -1
+flashbang-desktop --no-tray --model dsf-q3 -- --gpus 0,1,2,3 --mtp_expert_mib -1
 # DeepSeek Q3, 8 and 32 streams (defaults)
-flashbang-desktop --no-tray --model dsf-q3 -- --gpus 4
+flashbang-desktop --no-tray --model dsf-q3 -- --gpus 0,1,2,3
 ```
 
 - `--mtp_depth 3` chains three MTP drafts a step (the default is 1). Depth 4 gave 131-133 tok/s.

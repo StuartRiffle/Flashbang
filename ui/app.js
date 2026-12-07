@@ -7,7 +7,6 @@ import { streams } from "./streams.js";
 import { settings } from "./settings.js";
 import { brand } from "./brand.js";
 import { memory } from "./memory.js";
-import { memoryConfig } from "./memory-config.js";
 import { tensorView } from "./tensors.js";
 import { modelsView } from "./models.js";
 import { speedTest } from "./speed.js";
@@ -32,9 +31,8 @@ const mem = memory();
 const model = tensorView($("tensor-view"));
 const models = modelsView($("models-view"));
 const speed = speedTest();
-const memcfg = memoryConfig($("memory-config"));
 const chat = chatView($("chat-view"));
-const sets = settings($("set-groups"), $("set-banner"), $("set-path"), $("set-restart"), $("set-msg"));
+const sets = settings();
 const legend = () => $("legend").replaceChildren(...FAMILIES.map((f) => {   // again after a hello: the model names a family
   const s = el("span"), i = el("i");
   i.style.background = `var(${f.color})`;
@@ -52,10 +50,10 @@ function onFrame(buf, offset) {
   const json = () => JSON.parse(dec.decode(new Uint8Array(buf, offset + 8, n)));
   if (type === F_HELLO) {
     setHello(json());
+    st.helloOf = st.sys?.engine?.model;
     legend();
     mem.reset();
     model.reset();
-    memcfg.reset();
     hist.length = 0;
     resetLoad();
     sv.reset();
@@ -74,6 +72,7 @@ function onFrame(buf, offset) {
   else if (type === 17) model.sampled(json());
   else if (type === F_SYS) {
     st.sys = json();
+    st.helloOf ??= st.sys.engine?.model;
     conn();
     sets.engine();
   } else if (type === F_STEP) onStep(json());
@@ -89,7 +88,7 @@ function onFrame(buf, offset) {
     });
     sv.sync(j.tails);
     sv.queued(j.queued);
-  } else if (type === F_CONFIG) { const cfg = json(); sets.set(cfg); memcfg.set(cfg); }
+  } else if (type === F_CONFIG) sets.set(json());
   else if (type === F_TEXT) {
     const j = json();
     for (const [id, count] of Object.entries(j.gen || {})) onGenerated(+id, count);
@@ -207,7 +206,7 @@ function conn() {
   const engine = st.sys?.engine;
   if (wsOpen && engine) {
     p.textContent = engine.status === "unloaded" ? "no model loaded · choose one on the Model page" :
-      engine.status === "loading" ? `loading ${engine.label}…` : engine.status === "error" ? "engine stopped · see Settings" : `${engine.label} · live`;
+      engine.status === "loading" ? `loading ${engine.label}${engine.phase ? " · " + engine.phase : ""}…` : engine.status === "error" ? "engine stopped · see the Model page" : `${engine.label} · live`;
     p.title = engine.error || "";
   }
   p.classList.toggle("live", up);
@@ -216,7 +215,6 @@ function conn() {
     st.mem = null;
     mem.reset();
     model.reset();
-    memcfg.reset();
   }
   if (!up && (st.stats || st.seqs.size || st.steps.size)) {
     st.stats = null;
@@ -268,7 +266,7 @@ function route() {
   if (window.matchMedia("(max-width: 760px)").matches) setSide("nav", false);
   layout();
   slow();
-  if (p === "settings") sets.render();
+  if (p === "settings" || p === "model") sets.show();
   if (p === "chat") chat.show();
 }
 
@@ -340,25 +338,10 @@ function setWide(on) {
 }
 setWide(localStorage.getItem("fb.tlwide") === "1");
 $("tlwide").onclick = () => setWide(side());
-$("snap").onclick = async (b) => {
-  const msg = $("snapmsg");
-  b.target.disabled = true;
-  msg.textContent = "recording 1 s…";
-  try {
-    const r = await (await fetch("/snapshot", { method: "POST" })).json();
-    msg.textContent = r.error || `saved ${r.path} (${r.events} events)`;
-    msg.title = msg.textContent;
-  } catch { msg.textContent = "snapshot failed"; }
-  b.target.disabled = false;
-};
-
 // a test query, run by the front end (each click adds one more stream)
 $("test").onclick = async () => {
-  const msg = $("snapmsg");
-  try {
-    const r = await (await fetch("/test", { method: "POST" })).json();
-    msg.textContent = r.error || "";
-  } catch { msg.textContent = "the front end did not answer"; }
+  const r = await fetch("/test", { method: "POST" }).then((x) => x.json()).catch(() => ({ error: { message: "The front end did not answer" } }));
+  if (r.error) sets.say(st.sys?.engine?.status === "loading" ? "The model is still loading" : r.error.message);
 };
 
 // the UI font (this browser only), on the Settings page
@@ -451,7 +434,7 @@ function panel() {
 }
 
 function tables() {
-  if (page() === "memory") { mem.render(); memcfg.render(); }
+  if (page() === "memory") mem.render();
   if (page() === "tensors") model.render();
   if (page() === "model") models.render();
   if (page() === "chat") chat.render();

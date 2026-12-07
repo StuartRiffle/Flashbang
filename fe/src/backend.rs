@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,6 +27,7 @@ pub struct Session {
     pub tokens: Arc<Tokens>,
     pub model: String, // the package's name
     pub id: String,    // its model's id (qfn)
+    pub sets: AtomicU64, // setting changes sent
     stopped: AtomicBool,
 }
 
@@ -125,6 +126,7 @@ impl Backend {
             tokens,
             model,
             id,
+            sets: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
         });
         self.lock().session = Some(session.clone());
@@ -622,6 +624,7 @@ mod tests {
             tokens: Arc::new(Tokens::load(&model).unwrap()),
             model: "qfn".into(),
             id: "qfn".into(),
+            sets: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
         });
         let backend = Backend::default();

@@ -602,7 +602,12 @@ __device__ __forceinline__ int ckpt_ahead(const Meta* m, int s, int t) {
     return m->ckpt[s] >= 0 && k >= 0 && t < m->s0[s] + m->sn[s] - 1 ? k + 1 : 0;
 }
 
-__global__ void k_conv_silu(float* x, float* tail, size_t tstride, const float* w, int C, const Meta* m) {
+// row k of segment s's slot in the undo log
+__device__ __forceinline__ float* undo_row(const UndoLog& u, const Meta* m, int s, int k) {
+    return u.p + (size_t)m->sslot[s] * u.stride + (size_t)k * u.row;
+}
+
+template <bool LOG> __global__ void k_conv_silu(float* x, float* tail, size_t tstride, const float* w, int C, UndoLog u, const Meta* m) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y;
     if (c >= C || s >= m->nseg)
         return;
@@ -610,13 +615,28 @@ __global__ void k_conv_silu(float* x, float* tail, size_t tstride, const float* 
     float* tl = tail + sbase(m, s, tstride, 0);
     float t0 = tl[c], t1 = tl[C + c], t2 = tl[2 * C + c];
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    const bool drafts = LOG && m->ckpt[s] >= 0;
+    if (LOG)
+        for (int k = 0; k < m->sbuf[s]; k++) {
+            t0 = t1;
+            t1 = t2;
+            t2 = undo_row(u, m, s, k + 1)[c - C];   // (a row ends with the inputs)
+        }
     for (int t = m->s0[s], e = t + m->sn[s]; t < e; t++) {
         const float in = x[(size_t)t * C + c], o = w0 * t0 + w1 * t1 + w2 * t2 + w3 * in;
         t0 = t1;
         t1 = t2;
         t2 = in;
         x[(size_t)t * C + c] = o * sigm(o);
-        if (const int k = ckpt_ahead(m, s, t)) {
+        if (LOG) {
+            if (drafts && t == m->s0[s]) {
+                tl[c] = t0;
+                tl[C + c] = t1;
+                tl[2 * C + c] = t2;
+            } else if (drafts) {
+                undo_row(u, m, s, t - m->s0[s])[c - C] = in;
+            }
+        } else if (const int k = ckpt_ahead(m, s, t)) {
             float* ck = tail + sbase(m, s, tstride, k);
             ck[c] = t0;
             ck[C + c] = t1;
@@ -624,13 +644,20 @@ __global__ void k_conv_silu(float* x, float* tail, size_t tstride, const float* 
         }
     }
 
+    if (drafts)
+        return;
+
     tl[c] = t0;
     tl[C + c] = t1;
     tl[2 * C + c] = t2;
 }
 
 void op_conv_silu(float* x, float* tail, size_t tstride, const float* w, int T, int C, const Meta* m, cudaStream_t st) {
-    cu_launch(k_conv_silu, dim3(blocks(C, 256), segs(T)), 256, 0, st, x, tail, tstride, w, C, m);
+    cu_launch(k_conv_silu<false>, dim3(blocks(C, 256), segs(T)), 256, 0, st, x, tail, tstride, w, C, UndoLog{}, m);
+}
+
+void op_conv_silu(float* x, float* tail, size_t tstride, const float* w, int T, int C, const UndoLog& u, const Meta* m, cudaStream_t st) {
+    cu_launch(k_conv_silu<true>, dim3(blocks(C, 256), segs(T)), 256, 0, st, x, tail, tstride, w, C, u, m);
 }
 
 __global__ void k_l2heads(float* x, int ld, int heads, int hd) {
@@ -668,8 +695,9 @@ template <int ST> __device__ __forceinline__ void sstore(void* S, size_t i, floa
         ((__nv_bfloat16*)S)[i] = __float2bfloat16(v);
 }
 
-template <int ST> __global__ void __launch_bounds__(GJ* GG) k_gdn(const float* qkv, const float* b, const float* a, const float* A,
-                                                                  const float* dtb, void* S, size_t sstride, float* y, const Meta* m) {
+template <int ST, bool LOG>
+__global__ void __launch_bounds__(GJ* GG) k_gdn(const float* qkv, const float* b, const float* a, const float* A, const float* dtb, void* S,
+                                                size_t sstride, float* y, UndoLog u, const Meta* m) {
     const int h = blockIdx.x / (GD / GJ), sg = blockIdx.y, gv = gridDim.x / (GD / GJ);   // v head, segment, v heads
     if (sg >= m->nseg)
         return;
@@ -683,14 +711,17 @@ template <int ST> __global__ void __launch_bounds__(GJ* GG) k_gdn(const float* q
     for (int ii = 0; ii < GI; ii++)
         s[ii] = sload<ST>(S, sh + (i0 + ii) * GD + j);
     const float scale = rsqrtf((float)GD);
-    for (int t = m->s0[sg], te = t + m->sn[sg]; t < te; t++) {
-        const float* r = qkv + (size_t)t * QKV;
+    const int ts = m->s0[sg], te = ts + m->sn[sg], again = LOG ? m->sbuf[sg] : 0;
+    const bool drafts = LOG && m->ckpt[sg] >= 0;
+    for (int t = ts - again; t < te; t++) {
+        const bool old = LOG && t < ts;   // a row of the log
+        const float* r = old ? undo_row(u, m, sg, t - ts + again) : qkv + (size_t)t * QKV;
         __syncthreads();
         if (threadIdx.x < GD)
             qs[threadIdx.x] = r[kh * GD + threadIdx.x];
         else
             ks[threadIdx.x - GD] = r[GK * GD + kh * GD + threadIdx.x - GD];
-        const float beta = 1.f / (1.f + __expf(-b[t * gv + h])), xa = a[t * gv + h] + dtb[h];
+        const float beta = 1.f / (1.f + __expf(-(old ? r[QKV + h] : b[t * gv + h]))), xa = (old ? r[QKV + gv + h] : a[t * gv + h]) + dtb[h];
         const float alpha = __expf(A[h] * (xa > 20.f ? xa : log1pf(__expf(xa))));
         const float v = r[2 * GK * GD + h * GD + j];
         __syncthreads();
@@ -719,7 +750,7 @@ template <int ST> __global__ void __launch_bounds__(GJ* GG) k_gdn(const float* q
         __syncthreads();
         red[g][jj] = o;
         __syncthreads();
-        if (!g) {
+        if (!g && !old) {
             float acc = 0;
 #pragma unroll
             for (int k = 0; k < GG; k++)
@@ -727,13 +758,16 @@ template <int ST> __global__ void __launch_bounds__(GJ* GG) k_gdn(const float* q
             y[(size_t)t * gv * GD + h * GD + j] = acc * scale;
         }
 
-        if (const int k = ckpt_ahead(m, sg, t)) {
-            const size_t sk = sbase(m, sg, sstride, k) + (size_t)h * GD * GD;
+        if (const int k = LOG ? drafts && t == ts : ckpt_ahead(m, sg, t)) {
+            const size_t sk = sbase(m, sg, sstride, LOG ? 0 : k) + (size_t)h * GD * GD;
 #pragma unroll
             for (int ii = 0; ii < GI; ii++)
                 sstore<ST>(S, sk + (i0 + ii) * GD + j, s[ii]);
         }
     }
+    if (drafts)
+        return;
+
 #pragma unroll
     for (int ii = 0; ii < GI; ii++)
         sstore<ST>(S, sh + (i0 + ii) * GD + j, s[ii]);
@@ -742,12 +776,39 @@ template <int ST> __global__ void __launch_bounds__(GJ* GG) k_gdn(const float* q
 void op_gdn(const float* qkv, const float* b, const float* a, const float* A, const float* dtb, void* S, int sfmt, size_t sstride, float* y,
             int gv, int T, const Meta* m, cudaStream_t st) {
     const dim3 g(gv * (GD / GJ), segs(T));
+    const UndoLog u;
     if (sfmt == 1)
-        cu_launch(k_gdn<1>, g, GJ * GG, 0, st, qkv, b, a, A, dtb, S, sstride, y, m);
+        cu_launch(k_gdn<1, false>, g, GJ * GG, 0, st, qkv, b, a, A, dtb, S, sstride, y, u, m);
     else if (sfmt == 2)
-        cu_launch(k_gdn<2>, g, GJ * GG, 0, st, qkv, b, a, A, dtb, S, sstride, y, m);
+        cu_launch(k_gdn<2, false>, g, GJ * GG, 0, st, qkv, b, a, A, dtb, S, sstride, y, u, m);
     else
-        cu_launch(k_gdn<0>, g, GJ * GG, 0, st, qkv, b, a, A, dtb, S, sstride, y, m);
+        cu_launch(k_gdn<0, false>, g, GJ * GG, 0, st, qkv, b, a, A, dtb, S, sstride, y, u, m);
+}
+
+void op_gdn(const float* qkv, const float* b, const float* a, const float* A, const float* dtb, void* S, int sfmt, size_t sstride, float* y,
+            int gv, int T, const UndoLog& u, const Meta* m, cudaStream_t st) {
+    const dim3 g(gv * (GD / GJ), segs(T));
+    if (sfmt == 1)
+        cu_launch(k_gdn<1, true>, g, GJ * GG, 0, st, qkv, b, a, A, dtb, S, sstride, y, u, m);
+    else if (sfmt == 2)
+        cu_launch(k_gdn<2, true>, g, GJ * GG, 0, st, qkv, b, a, A, dtb, S, sstride, y, u, m);
+    else
+        cu_launch(k_gdn<0, true>, g, GJ * GG, 0, st, qkv, b, a, A, dtb, S, sstride, y, u, m);
+}
+
+__global__ void k_undo_log(const float* qkv, const float* b, const float* a, int gv, UndoLog u, const Meta* m) {
+    const int QKV = 2 * GK * GD + gv * GD, c = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y;
+    if (c >= QKV + 2 * gv || s >= m->nseg || m->ckpt[s] < 0)
+        return;
+
+    for (int k = 1; k < m->sn[s]; k++) {
+        const size_t t = m->s0[s] + k;
+        undo_row(u, m, s, k - 1)[c] = c < QKV ? qkv[t * QKV + c] : c < QKV + gv ? b[t * gv + c - QKV] : a[t * gv + c - QKV - gv];
+    }
+}
+
+void op_undo_log(const float* qkv, const float* b, const float* a, int gv, int T, const UndoLog& u, const Meta* m, cudaStream_t st) {
+    cu_launch(k_undo_log, dim3(blocks(2 * GK * GD + gv * GD + 2 * gv, 256), segs(T)), 256, 0, st, qkv, b, a, gv, u, m);
 }
 
 __global__ void k_sigmul(float* y, const float* z, size_t n) {

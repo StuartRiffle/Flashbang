@@ -436,6 +436,18 @@
           "size": 931145856
         }
       ],
+      "dflash": {
+        "name": "qwen3.8-27b-dflash2-q4.gguf",
+        "source": "dflash2_27b",
+        "sha256": "c4edc34a3ba413a9dd1e22c8e16fd10c8dbbd532cc1a29360048ba134a95a658",
+        "size": 1343580320,
+        "quants": {
+          "url": "https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF/resolve/2d9571f8ce46e151f61c6499c99dee6079e1d610/Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+          "name": "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+          "sha256": "1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd",
+          "size": 1143006816
+        }
+      },
       "license": {
         "url": "https://huggingface.co/Qwen/Qwen3.8-27B/resolve/37561816e66b5b9153b1b64c10968c18c1e6f4a0/LICENSE",
         "name": "LICENSE",
@@ -463,6 +475,18 @@
           "size": 931145856
         }
       ],
+      "dflash": {
+        "name": "qwen3.8-27b-dflash2-q4.gguf",
+        "source": "dflash2_27b",
+        "sha256": "c4edc34a3ba413a9dd1e22c8e16fd10c8dbbd532cc1a29360048ba134a95a658",
+        "size": 1343580320,
+        "quants": {
+          "url": "https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF/resolve/2d9571f8ce46e151f61c6499c99dee6079e1d610/Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+          "name": "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+          "sha256": "1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd",
+          "size": 1143006816
+        }
+      },
       "license": {
         "url": "https://huggingface.co/Qwen/Qwen3.8-27B/resolve/37561816e66b5b9153b1b64c10968c18c1e6f4a0/LICENSE",
         "name": "LICENSE",
@@ -490,6 +514,18 @@
           "size": 931145856
         }
       ],
+      "dflash": {
+        "name": "qwen3.8-27b-dflash2-q4.gguf",
+        "source": "dflash2_27b",
+        "sha256": "c4edc34a3ba413a9dd1e22c8e16fd10c8dbbd532cc1a29360048ba134a95a658",
+        "size": 1343580320,
+        "quants": {
+          "url": "https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF/resolve/2d9571f8ce46e151f61c6499c99dee6079e1d610/Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+          "name": "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+          "sha256": "1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd",
+          "size": 1143006816
+        }
+      },
       "license": {
         "url": "https://huggingface.co/Qwen/Qwen3.8-27B/resolve/37561816e66b5b9153b1b64c10968c18c1e6f4a0/LICENSE",
         "name": "LICENSE",
@@ -1540,5 +1576,22 @@
       }
     ],
     "license": "none declared by RadixArk"
+  },
+  "dflash2_27b": {
+    "repo": "https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2/resolve/50307d4c4cde6860d4eee73e2547cd786fe8e8a4/",
+    "source": "z-lab/Qwen3.8-27B-DFlash2 model.safetensors, the matrices of its Q4_K_M GGUF",
+    "files": [
+      {
+        "name": "model.safetensors",
+        "sha256": "67fc76d68dc5a9415511a4f394ef744d67510cd20e93b37cc2cc7d28e4bab65c",
+        "size": 3848817896
+      },
+      {
+        "name": "config.json",
+        "sha256": "873e3556509b0da06e29654ba00d4944888d4b5e8a33afde25f7eb27d321e980",
+        "size": 1239
+      }
+    ],
+    "license": "Apache-2.0"
   }
 }

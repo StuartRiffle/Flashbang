@@ -1,13 +1,14 @@
-// Settings page: the engine's settings (F_CONFIG: rt/config.h) by section, changed with POST /settings and saved to
-// flashbang.yaml at once. A setting at its default shows "Auto": the runtime decides (a default is written commented
-// out, so a new default reaches it). Restart settings apply after "Restart engine"; drain ones rebuild the memory
-// between steps (a dense model restarts for them too). The Memory page owns the budgets and DRAM caches; a few
-// developer knobs are only in the file and on the command line. The Server card holds the front end's own settings
-// (/server: the port, the model alias, the Chat page's history and its folder), there with or without an engine. With no engine running (none loaded, or
-// it stopped) the front end still serves and saves the settings; a stopped engine's banner gives its reason and the
-// settings changed since it last ran, with Undo and restart.
+// The settings (F_CONFIG: rt/config.h), changed with POST /settings and saved to flashbang.yaml at once. The Model page,
+// above its model list, has the loaded model's: its GPUs, memory, formats, drafts and images, saved in its section of the
+// file. The Settings page has the machine's and the server's: the front end's own (/server: the port, the model alias, the
+// chat history; /paths: the folders), the CPU, the prompt cache, and the command line that starts the app with all of it.
+// A setting at its default shows "Auto": the runtime decides (a default is written commented out, so a new default reaches
+// it). The rest are only in the file and on the command line; those not at their default are listed, to put back. Restart
+// settings apply after "Restart engine", in the header while some wait; drain ones rebuild the memory between steps (a dense
+// model restarts for them too). With no engine running the front end still serves and saves the settings; a stopped
+// engine's banner gives its reason and the settings changed since it last ran, with Undo and restart.
 import { st, fmtBytes } from "./state.js";
-import { primaryMemoryKeys } from "./memory-plan.js";
+import { MiB, GiB, perGPU, gpuLimits, graphMargin, graphUse, cacheBytes, hostLimit, vramLimits } from "./memory-plan.js";
 
 const el = (tag, cls, text) => {
   const e = document.createElement(tag);
@@ -16,8 +17,8 @@ const el = (tag, cls, text) => {
   return e;
 };
 
-const HIDDEN = new Set(["model", "ipc", "stats", "poll_spin_us", "poll_max_us", "yarn_original", "worker_affinity",
-  "reasoning_budget_percent", "reasoning_budget_levels"]);
+const WITH = new Set(["model", "ipc", "kv_dir", "vram_limit_mib", "worker_affinity", "expert_preload_all", "reasoning_budget_percent",
+  "reasoning_budget_levels"]);   // the front end's, or set with another one's control
 const ICON = {   // 16 x 16 strokes, like the navigation's
   gpu: '<rect x="2" y="4" width="12" height="8" rx="1"/><rect x="5" y="6.5" width="3" height="3"/><path d="M4 12v2M7 12v2M10 12v2M14 6h1M14 10h1"/>',
   cpu: '<rect x="4" y="4" width="8" height="8" rx="1"/><path d="M6 2v2M10 2v2M6 12v2M10 12v2M2 6h2M2 10h2M12 6h2M12 10h2"/>',
@@ -28,24 +29,46 @@ const ICON = {   // 16 x 16 strokes, like the navigation's
   experts: '<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>',
   chat: '<path d="M2.5 3h11v7.5h-6L4.5 13v-2.5h-2z"/>',
   disk: '<ellipse cx="8" cy="4" rx="5.5" ry="2"/><path d="M2.5 4v8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V4M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"/>',
+  globe: '<circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c-2.2 2.4-2.2 9.6 0 12M8 2c2.2 2.4 2.2 9.6 0 12"/>',
+  folder: '<path d="M2 12.5V3.5h4l1.5 2H14v7z"/>',
+  prompt: '<rect x="1.5" y="2.5" width="13" height="11" rx="1"/><path d="M4 6l2.5 2L4 10M8 10.5h4"/>',
   more: '<circle cx="4" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12" cy="8" r="1"/>',
 };
 
-export function settings(host, banner, pathEl, restartBtn, msg) {
-  let cfg = null, editing = false, msgTimer = 0, served = 0;   // served: the port the front end serves on
+const $ = (id) => document.getElementById(id);
+
+// what starts the app with these settings (for cmd, PowerShell and sh: a value with a comma or a space in quotes); all: those
+// at their default too
+export function commandLine({ command, serving }, model, items, all) {
+  const q = (s) => (/^[\w.\\/:+-]+$/.test(s) ? s : `"${s}"`);
+  const flags = items.filter((it) => it.key !== "model" && it.key !== "ipc" && it.value !== "" && (all || it.value !== it.default));
+  return [...command.map(q), ...(model ? ["--model", model] : []), "--port", serving, ...(flags.length ? ["--"] : []),
+    ...flags.flatMap((it) => [`--${it.key.replace(/_/g, "-")}`, q(it.value)])].join(" ");
+}
+
+export function settings() {
+  let cfg = null, editing = false, msgTimer = 0, web = null, dirs = null, allFlags = true;   // web: /server's reply; dirs: /catalog's
   const custom = new Set();   // keys switched to Custom here, kept so even while their value equals the default
   const item = (k) => cfg.items.find((s) => s.key === k);
   const val = (k) => item(k)?.value;
-  const h = () => st.hello || {};
-  const qfn = () => h().memory?.kind === "qfn";
-  const experts = () => qfn() || h().memory?.kind === "dsf";   // a model with an expert cache (DSF: the CPU policy only)
+  const values = () => Object.fromEntries(cfg.items.map((s) => [s.key, s.value]));
+  const engine = () => st.sys?.engine || {};
+  const ready = () => engine().status === "ready";
+  const h = () => (st.hello && st.helloOf === engine().model ? st.hello : {});   // the selected model's hello
+  const kind = () => h().memory?.kind || { "27b": "dense", "9b": "dense", dsf: "dsf", ink: "ink" }[cfg.model] || "qfn";
+  const qfn = () => kind() === "qfn";
+  const experts = () => qfn() || kind() === "dsf";   // a model whose experts may run on the CPU
+  const dense = () => kind() === "dense";
+  const gpus = () => st.sys?.gpus || [];
+  const devices = () => h().memory?.devices || [];
   const ngpu = () => h().gpus || 1;
-  const gpuName = (d) => `GPU${d}${st.sys?.gpus?.[d] ? " · " + st.sys.gpus[d].name.replace("NVIDIA GeForce ", "") : ""}`;
+  const gpuName = (g) => `GPU${g}${gpus()[g] ? " · " + gpus()[g].name.replace("NVIDIA GeForce ", "") : ""}`;
 
   function say(text, sticky) {
-    msg.textContent = text;
+    const msg = $("topmsg");
+    msg.textContent = msg.title = text;
     clearTimeout(msgTimer);
-    if (!sticky) msgTimer = setTimeout(() => (msg.textContent = ""), 4000);
+    if (!sticky) msgTimer = setTimeout(() => (msg.textContent = msg.title = ""), 4000);
   }
 
   async function post(key, value) {
@@ -57,90 +80,133 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
     } catch { say("The front end did not answer", true); }
   }
 
-  // the Server card: read, or changed and read back; a new port moves this page there
+  const send = async (url, body) => {
+    const r = await fetch(url, body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw Error(j.error?.message || r.statusText);
+    return j;
+  };
+
+  // the front end's own settings and folders: read, or changed and read back; a new port moves this page there
   async function server(changes) {
-    let s;
-    try {
-      const r = await fetch("/server", changes && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes) });
-      s = await r.json();
-      if (!r.ok) return say(s.error?.message || r.statusText, true);
-    } catch { return say("The front end did not answer", true); }
+    const was = web?.serving;
+    try { web = await send("/server", changes); } catch (e) { return say(e.message, true); }
     if (changes) say("Saved");
-    if (changes?.port && s.serving !== served) {
-      say(`Moving to port ${s.serving}…`, true);
-      location.href = `${location.protocol}//${location.hostname}:${s.serving}/#settings`;
+    if (changes?.port && web.serving !== was) {
+      say(`Moving to port ${web.serving}…`, true);
+      location.href = `${location.protocol}//${location.hostname}:${web.serving}/#settings`;
       return;
     }
-    served = s.serving;
-    const field = (input, send) => {
-      input.onfocus = () => (editing = true);
-      input.onblur = () => (editing = false);
-      input.onkeydown = (k) => { if (k.key === "Enter") send(); };
-      return input;
+    render();
+  }
+
+  async function folders(changes) {
+    try { dirs = await send(changes ? "/paths" : "/catalog", changes); } catch (e) { return say(e.message, true); }
+    if (changes) say("Saved");
+    render();
+  }
+
+  const field = (input, label) => {
+    input.setAttribute("aria-label", label);
+    input.onfocus = () => (editing = true);
+    input.onblur = () => (editing = false);
+    return input;
+  };
+
+  function folder(path, isDefault, change) {
+    const box = el("div", "stack"), picks = el("div", "inline"), pick = el("button", "", "Change…");
+    pick.onclick = async () => {
+      try {
+        const r = await send("/pick-folder", { start: path });
+        if (r.path) change(r.path);
+      } catch (e) { say(e.message, true); }
     };
-    const port = field(el("input"), () => apply.click()), apply = el("button", "", "Apply");
+    picks.append(pick);
+    if (!isDefault) {
+      const reset = el("button", "", "Default");
+      reset.onclick = () => change("");
+      picks.append(reset);
+    }
+    box.append(el("code", "set-folder", path), picks);
+    return box;
+  }
+
+  const plain = (label, control, help) => {   // a row of the front end's
+    const r = el("div", "setrow"), lab = el("div", "setl"), ctl = el("div", "setc");
+    lab.append(el("div", "setk", label), el("div", "seth", help));
+    ctl.append(control);
+    r.append(lab, ctl);
+    return r;
+  };
+
+  function serverCard() {
+    const s = web, port = field(el("input"), "Port"), apply = el("button", "", "Apply"), ports = el("div", "inline");
     port.type = "number";
     port.min = 1;
     port.max = 65535;
     port.value = s.port;
-    port.setAttribute("aria-label", "Port");
+    port.onkeydown = (k) => { if (k.key === "Enter") apply.click(); };
     apply.disabled = true;
     port.oninput = () => (apply.disabled = !(+port.value >= 1 && +port.value <= 65535) || +port.value === s.port);
     apply.onclick = () => { if (!apply.disabled) { editing = false; server({ port: +port.value }); } };
-    const ports = el("div", "inline");
     ports.append(port, apply);
-    const alias = field(el("input", "wide"), () => alias.blur());
+    const alias = field(el("input", "wide"), "Model alias");
     alias.value = s.alias;
     alias.placeholder = "none";
-    alias.setAttribute("aria-label", "Model alias");
+    alias.onkeydown = (k) => { if (k.key === "Enter") alias.blur(); };
     alias.onchange = () => { editing = false; server({ alias: alias.value }); };
-    const line = (label, control, help) => {
-      const r = el("div", "setrow"), lab = el("div", "setl"), ctl = el("div", "setc");
-      lab.append(el("div", "setk", label), el("div", "seth", help));
-      ctl.append(control);
-      r.append(lab, ctl);
-      return r;
-    };
-    const history = el("button", `switch${s.chat_history ? " on" : ""}`);
+    return card("Server", "globe", [
+      plain("Port", ports, s.flag ? `This run serves on ${s.serving}, set by --port; a change here is saved for when the app starts without it.`
+        : `The API (http://127.0.0.1:${s.serving}/v1 for coding clients) and this dashboard. A change moves both at once: requests in flight finish on the old port, this page follows, and clients need the new address. Default: 11434.`),
+      plain("Model alias", alias, `A second name /v1/models lists for the loaded model, whichever it is (now ${s.model || "none: no model loaded"}), ` +
+        "so a client set up with it keeps working when the model changes. Requests go to the loaded model whatever name they give. Empty: no alias. Default: current."),
+    ]);
+  }
+
+  function storageCard() {
+    const s = web, history = el("button", `switch${s.chat_history ? " on" : ""}`), rows = [];
     history.setAttribute("role", "switch");
     history.setAttribute("aria-checked", String(s.chat_history));
     history.setAttribute("aria-label", "Chat history");
     history.onclick = () => server({ chat_history: !s.chat_history });
-    const folder = el("div", "stack"), picks = el("div", "inline"), change = el("button", "", "Change…");
-    change.onclick = async () => {
-      try {
-        const r = await (await fetch("/pick-folder", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ start: s.chats_dir }) })).json();
-        if (r.path) server({ chats_dir: r.path });
-      } catch { say("The front end did not answer", true); }
+    if (dirs) rows.push(plain("Model packages", folder(dirs.models_dir, dirs.models_default, (dir) => folders({ key: "models_dir", dir })),
+      `${fmtBytes(dirs.free)} free. Packages already in the old folder stay there when this changes; move them over to keep them.`));
+    rows.push(plain("Chat history", history, "Saves every chat on the Chat page as a JSON file, its images and files inside, to resume or delete there. " +
+      "Off: a chat lasts as long as the page. Default: off."));
+    if (s.chat_history) rows.push(plain("Chat folder", folder(s.chats_dir, s.chats_default, (dir) => server({ chats_dir: dir })),
+      "One JSON file per chat; chats already in the old folder stay there. Default: chats in the data folder."));
+    return card("Storage", "folder", rows);
+  }
+
+  function commandCard() {
+    const c = card("Command line", "prompt", []), text = field(el("textarea", "set-text"), "Command line"), bar = el("div", "inline");
+    text.readOnly = true;
+    text.rows = allFlags ? 9 : 3;
+    text.value = commandLine(web, engine().model, cfg.items, allFlags);
+    const copy = el("button", "primary", "Copy to clipboard");
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(text.value); } catch { text.select(); document.execCommand("copy"); }
+      copy.textContent = "Copied";
+      setTimeout(() => (copy.textContent = "Copy to clipboard"), 1500);
     };
-    picks.append(change);
-    if (!s.chats_default) {
-      const reset = el("button", "", "Default");
-      reset.onclick = () => server({ chats_dir: "" });
-      picks.append(reset);
-    }
-    folder.append(el("code", "set-folder", s.chats_dir), picks);
-    document.getElementById("set-server-rows").replaceChildren(
-      line("Port", ports, s.flag ? `This run serves on ${s.serving}, set by --port; a change here is saved for when the app starts without it.`
-        : `The API (http://127.0.0.1:${s.serving}/v1 for coding clients) and this dashboard. A change moves both at once: requests in flight finish on the old port, this page follows, and clients need the new address. Default: 11434.`),
-      line("Model alias", alias, `A second name /v1/models lists for the loaded model, whichever it is (now ${s.model || "none: no model loaded"}), ` +
-        "so a client set up with it keeps working when the model changes. Requests go to the loaded model whatever name they give. Empty: no alias. Default: current."),
-      line("Chat history", history, "Saves every chat on the Chat page as a JSON file, its images and files inside, to resume or delete there. " +
-        "Off: a chat lasts as long as the page. Default: off."),
-      ...(s.chat_history ? [line("Chat folder", folder, "One JSON file per chat; chats already in the old folder stay there. Default: chats in the data folder.")] : []));
+    bar.append(copy, seg({ value: allFlags ? "all" : "changed" }, [["all", "Every option"], ["changed", "Only those changed"]], (v) => { allFlags = v === "all"; render(); }));
+    c.append(el("div", "seth", "Starts Flashbang with the settings shown here and on the Model page, and the selected model. A flag holds for that run, over the " +
+      "file, for whichever model is loaded. Quit the running app first: a second one only brings up the first. The model alias, the folders and the " +
+      "chat history have no flags; they are in desktop.json."), text, bar);
+    return c;
   }
 
   // undo: first the settings the stopped engine last ran with
   async function restart(undo) {
-    restartBtn.disabled = true;
-    say("Restarting the engine: it reloads the model (about 30 s)…", true);
+    $("restart").disabled = true;
+    say("Restarting the engine: it loads the model again…");
     try {
       const r = await fetch("/restart", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ undo }) });
       if (!r.ok) say((await r.json()).error?.message || r.statusText, true);
     } catch { /* the link drops while it restarts */ }
-    setTimeout(() => (restartBtn.disabled = false), 5000);
+    setTimeout(() => ($("restart").disabled = false), 2000);
   }
-  restartBtn.onclick = () => restart(false);
+  $("restart").onclick = () => restart(false);
 
   // ---- controls: each takes the setting's record and returns an element
   function seg(it, opts, onPick = (v) => post(it.key, v), current = it.value) {
@@ -179,8 +245,8 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
     return box;
   }
 
-  // Auto (the default), optionally Off (a value), or Custom: build(box) adds the custom controls
-  function autoOr(it, build, { autoText = "Auto", off } = {}) {
+  // Auto (the default; now: what it gives), optionally Off (a value), or Custom: build(box) adds the custom controls
+  function autoOr(it, build, { autoText = "Auto", off, now } = {}) {
     const mode = off !== undefined && it.value === off ? "off" : it.value !== it.default || custom.has(it.key) ? "custom" : "auto";
     const box = el("div", "stack"), opts = [["auto", autoText]];
     if (off !== undefined) opts.push(["off", "Off"]);
@@ -191,31 +257,90 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
       post(it.key, m === "off" ? off : it.default);
     }, mode));
     if (mode === "custom") build(box);
+    if (mode === "auto" && now && ready() && !cfg.restart.includes(it.key)) box.append(el("span", "set-now", `now ${now}`));
     return box;
   }
 
-  // a number: Auto, maybe Off, or a slider from the value in force (cur when at Auto); vals: a coarse slider over a list
-  function auto(it, { min, max, step = 1, fmt = String, cur, off, autoText, vals }) {
+  // a number: Auto, maybe Off, or a slider from the value in force (cur when at Auto; now: shown there); vals: a coarse slider
+  // over a list; send: what a value changes
+  function auto(it, { min, max, step = 1, fmt = String, cur, off, autoText, vals, now, send = (v) => ({ [it.key]: v }) }) {
     return autoOr(it, (box) => {
       const v = it.value !== it.default && it.value !== off ? +it.value : cur ?? +it.default;
       if (vals) {
         const list = [...new Set([...vals, v])].sort((a, b) => a - b);
-        box.append(slider(it.key, list.indexOf(v), 0, list.length - 1, 1, (i) => fmt(list[i]), (i) => post(it.key, String(list[i]))));
-      } else box.append(slider(it.key, Math.min(Math.max(v, min), max), min, max, step, fmt, (n) => post(it.key, String(n))));
-    }, { autoText, off });
+        box.append(slider(it.key, list.indexOf(v), 0, list.length - 1, 1, (i) => fmt(list[i]), (i) => post(send(String(list[i])))));
+      } else box.append(slider(it.key, Math.min(Math.max(v, min), max), min, max, step, fmt, (n) => post(send(String(n)))));
+    }, { autoText, off, now: now && cur ? fmt(cur) : "" });
   }
 
   // a size over a list of values (MiB or GiB), the first maybe 0: off
-  function sizes(it, list, unit) {
-    const v = +it.value, all = [...new Set([...list, v])].sort((a, b) => a - b), f = (n) => (n ? fmtBytes(n * unit) : "Off");
+  function sizes(it, list, unit, none = "Off") {
+    const v = +it.value, all = [...new Set([...list, v])].sort((a, b) => a - b), f = (n) => (n ? fmtBytes(n * unit) : none);
     return slider(it.key, all.indexOf(v), 0, all.length - 1, 1, (i) => f(all[i]), (i) => post(it.key, String(all[i])));
   }
 
-  const gpuPick = (it, autoText) => seg(it, [[it.default, autoText], ...Array.from({ length: ngpu() }, (_, d) => [String(d), `GPU${d}`, gpuName(d)])]);
+  // one of the GPUs in use, by its number
+  const gpuPick = (it) => seg(it, [[it.default, "Auto"], ...gpuSet().map((g) => [String(g), `GPU${g}`, gpuName(g)])]);
+
+  // the GPUs in use: the setting's, else those the engine chose, or will at its next start
+  function gpuSet() {
+    if (val("gpus")) return val("gpus").split(",").map(Number).sort((a, b) => a - b);
+    if (devices().length && ready() && !cfg.restart.includes("gpus")) return devices().map((d) => d.gpu).sort((a, b) => a - b);
+    const most = Math.max(...gpus().map((g) => g.mem_total));
+    return gpus().map((_, g) => g).filter((g) => gpus()[g].mem_total >= most / 3);
+  }
+
+  // experts on the GPUs, of all
+  const resident = () => {
+    const r = h().memory?.expert_bytes ? st.stats?.caches?.residency || [] : [];
+    return [r.reduce((n, [gpu]) => n + gpu, 0), r.length * (h().memory?.layer_experts || 0)];
+  };
+
+  // a switch and a VRAM budget per GPU of the machine
+  function gpuRows() {
+    const it = item("gpus"), set = gpuSet(), limits = devices().length ? gpuLimits(values(), h(), st.sys, st.mem || []) : [];
+    const rows = gpus().map((gpu, g) => {
+      const on = set.includes(g), d = devices().findIndex((x) => x.gpu === g), box = el("div", "stack"), b = el("button", `switch${on ? " on" : ""}`);
+      b.setAttribute("role", "switch");
+      b.setAttribute("aria-checked", String(on));
+      b.setAttribute("aria-label", `Use ${gpuName(g)}`);
+      b.disabled = on && set.length === 1;   // one at least
+      b.onclick = () => post("gpus", (on ? set.filter((x) => x !== g) : [...set, g].sort((x, y) => x - y)).join(","));
+      box.append(b);
+      if (on && d >= 0 && limits[d].max >= limits[d].min) box.append(budget(g, d, limits));
+      const own = d < 0 ? 0 : (st.mem || []).filter((s) => s.device === d).reduce((n, s) => n + s.cap, 0);
+      return row(it, gpuName(g), () => box, `${fmtBytes(gpu.mem_total)}${gpu.display_active ? ", a display attached" : ""}. ` +
+        (own ? `The engine's buffers take ${fmtBytes(own)}. The budget is the most VRAM it takes; Auto: what is free when it starts, less a reserve.`
+          : on ? "Used from the engine's next start." : "Not used for this model."));
+    });
+    if (val("gpus")) {
+      const r = el("div", "setrow"), b = el("button", "", "Choose automatically"), c = el("div", "setc");
+      b.onclick = () => post("gpus", "");
+      c.append(b);
+      r.append(el("div", "seth", "Auto: every GPU from the RTX 30 series on with at least a third of the largest one's memory."), c);
+      rows.push(r);
+    }
+    return rows;
+  }
+
+  // GPU g's VRAM budget, the engine's device d: GiB in all, with its CUDA context and graphs (vram_limit_mib is its arena's)
+  function budget(g, d, limits) {
+    const lim = limits[d], extra = lim.base + graphUse(graphMargin(values(), h(), d)), set = perGPU(val("vram_limit_mib"), g);
+    const key = `vram ${g}`, mode = set > 0 || custom.has(key) ? "custom" : "auto", box = el("div", "stack");
+    const put = (gib) => post("vram_limit_mib", vramLimits(values(), g, gib ? Math.floor(gib * 1024 - extra) : 0, gpus().length));
+    box.append(seg({ value: mode }, [["auto", "Auto"], ["custom", "Budget"]], (m) => {
+      if (m === "custom") custom.add(key); else custom.delete(key);
+      if (m === "auto" && set > 0) put(0);
+      else render();
+    }));
+    if (mode === "custom") box.append(slider(`${gpuName(g)} VRAM budget`, Math.min(lim.max, Math.max(lim.min, set > 0 ? Math.round((set + extra) / 1024) : lim.max)),
+      lim.min, lim.max, 1, (n) => `${n} GiB`, put));
+    return box;
+  }
 
   // the first layer of each GPU after GPU0, one slider each, kept increasing
   function split(it) {
-    const n = ngpu(), layers = h().bounds?.at(-1) || 48;
+    const n = gpuSet().length, layers = h().bounds?.at(-1) || 48;
     return autoOr(it, (box) => {
       let b = it.value !== it.default ? it.value.split(",").map(Number) : (h().bounds || []).slice(1, -1);
       if (b.length !== n - 1) b = Array.from({ length: n - 1 }, (_, i) => Math.round(layers * (i + 1) / n));
@@ -225,7 +350,7 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
         for (let j = i - 1; j >= 0; j--) b[j] = Math.min(b[j], b[j + 1] - 1);
         post(it.key, b.join(","));
       })));
-    });
+    }, { now: h().bounds && ngpu() === n ? h().bounds.slice(1).map((b, i) => `${h().bounds[i]}–${b - 1}`).join(" | ") : "" });
   }
 
   // per-GPU MiB lists (expert_mib): no cap, or a slider per GPU
@@ -233,26 +358,28 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
     return autoOr(it, (box) => {
       const vals = it.value ? it.value.split(",").map(Number) : [];
       const tot = (d) => Math.floor((st.sys?.gpus?.[d]?.mem_total || 24 * 2 ** 30) / 2 ** 20);
-      const all = Array.from({ length: ngpu() }, (_, d) => vals[Math.min(d, vals.length - 1)] || tot(d));
-      all.forEach((v, d) => box.append(slider(`GPU${d} expert cache cap`, v, 1024, tot(d), 256, (n) => `GPU${d} ≤ ${fmtBytes(n * 2 ** 20)}`, (n) => {
+      const all = Array.from({ length: gpus().length }, (_, d) => vals[Math.min(d, vals.length - 1)] || tot(d));
+      all.forEach((v, d) => gpuSet().includes(d) && box.append(slider(`GPU${d} expert cache cap`, v, 1024, tot(d), 256, (n) => `GPU${d} ≤ ${fmtBytes(n * 2 ** 20)}`, (n) => {
         all[d] = n;
         post(it.key, all.join(","));
       })));
     }, { autoText: "No cap" });
   }
 
-  function path(it, autoText) {
-    return autoOr(it, (box) => {
-      const inp = el("input", "wide");
-      inp.value = it.value;
-      inp.placeholder = "a folder";
-      inp.setAttribute("aria-label", it.key);
-      inp.onfocus = () => (editing = true);
-      inp.onblur = () => (editing = false);
-      inp.onchange = () => { editing = false; post(it.key, inp.value); };
-      inp.onkeydown = (k) => { if (k.key === "Enter") inp.blur(); };
-      box.append(inp);
-    }, { autoText });
+  // the experts the GPUs do not hold: Auto (as far as RAM allows), all of them before serving, or a cache size
+  function expertRam(it) {
+    const size = h().memory?.expert_bytes || 0, cap = st.stats?.caches?.expert_cap, box = el("div", "stack");
+    const mode = val("expert_preload_all") === "1" ? "all" : it.value !== it.default || custom.has(it.key) ? "custom" : "auto";
+    box.append(seg(it, [["auto", "Auto"], ["all", "All", `${size ? fmtBytes(size) + ", " : ""}read before serving`], ["custom", "Custom"]], (m) => {
+      if (m === "custom") custom.add(it.key); else custom.delete(it.key);
+      const next = { expert_preload_all: m === "all" ? "1" : "0", ...(m === "custom" ? {} : { expert_dram_mib: it.default }) };
+      if (Object.entries(next).some(([k, v]) => val(k) !== v)) post(next);
+      else render();
+    }, mode));
+    if (mode === "custom") box.append(sizes(+it.value >= 0 ? it : { ...it, value: String(Math.round((cap || 16 * GiB) / MiB)) },
+      [0, 1024, 4096, 8192, 16384, 24576, 32768, 49152, 65536, 98304, 131072], MiB, "read from the drive"));
+    else if (mode === "auto" && cap && ready()) box.append(el("span", "set-now", `now up to ${fmtBytes(cap)}`));
+    return box;
   }
 
   function workers(it) {
@@ -277,20 +404,6 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
     return box;
   }
 
-  function generic(it) {
-    if (it.type === "bool") return toggle(it);
-    if (it.type === "choice") return seg(it, it.choices.split(",").map((c) => [c, c]));
-    const inp = el("input", it.type === "str" ? "wide" : "");
-    inp.type = it.type === "int" ? "number" : "text";
-    inp.value = it.value;
-    inp.setAttribute("aria-label", it.key);
-    inp.onfocus = () => (editing = true);
-    inp.onblur = () => (editing = false);
-    inp.onchange = () => { editing = false; post(it.key, inp.value); };
-    inp.onkeydown = (k) => { if (k.key === "Enter") inp.blur(); };
-    return inp;
-  }
-
   // the reasoning budget: Off, Auto (a share of the output limit by reasoning effort), one share, or one per effort
   function reasoning(it) {
     const box = el("div", "stack"), auto = [25, 50, 75];
@@ -311,112 +424,144 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
   const fmtTok = (n) => (n >= 1024 ? `${+(n / 1024).toFixed(1)}K tokens` : `${n} tokens`);
   const FORMATS = { f32: "FP32", f16: "FP16", bf16: "BF16", e4m3: "FP8" };
   const formats = (it) => seg(it, it.choices.split(",").map((c) => [c, FORMATS[c] || c]));
-  const multi = () => ngpu() > 1;
+  const multi = () => gpuSet().length > 1;
+  const tokens = (n) => (n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : n >= 1024 ? `${+(n / 1024).toFixed(1)}K` : String(n));
+  const warn = (text) => el("div", "set-warn", text);
 
-  // the sections: [key, label, control, help, shown]
-  const SECTIONS = () => [
-    ["GPUs", "gpu", [
-      ["gpus", "GPUs in use", (it) => {
-        const n = Math.max(1, st.sys?.gpus?.length || ngpu());   // more than the machine has means all of them
-        return seg(it, Array.from({ length: n }, (_, i) => [String(i + 1), String(i + 1)]), (v) => post(it.key, v), String(Math.min(+it.value, n)));
-      }, "How many GPUs the engine runs on, in order."],
-      ["split", "Layer split", split, "Which layers each GPU runs. Auto divides them by each GPU's speed in a short benchmark at startup, counting the output head as part of the last GPU's work. DeepSeek splits only where its layers allow.", multi],
-      ["head_gpu", "Last stage", (it) => gpuPick(it, "Auto"), "The GPU that runs the last layers, the output head and the MTP layer. Auto: the last GPU.", multi],
-      ["residual_format", "Handoff between GPUs", formats, "The activations passed from one GPU to the next. 16-bit halves the PCIe traffic and is slightly less exact.", multi],
-      ["expert_mib", "Expert cache cap", gpuMib, "The most VRAM each GPU gives the expert cache. Without a cap it takes what the budget leaves.", qfn],
+  // the Model page's: [key, label, control, help, shown] or a row
+  const MODEL = () => {
+    const ctx = +val("context") || h().ctx || 32768, ctxPages = Math.ceil(ctx / 128), kvb = h().kv_token_bytes || 0, native = h().native_ctx || 262144;
+    const longest = Math.min(1048576, native * (+val("yarn_factor") || 1));
+    const spark = kind() === "dsf" || kind() === "ink", pages = +val("kv_pages"), streams = +val("slots") || h().slots || 0;
+    const ngram = h().memory?.ngram_bytes || 0, [on, all] = resident();
+    return [
+      ["GPUs", "gpu", [
+        ...gpuRows(),
+        ["split", "Layer split", split, "Which layers each GPU runs. Auto divides them by each GPU's speed in a short benchmark at startup, and moves some where a GPU's share would not fit. DeepSeek and Inkling split only where their layers allow.", multi],
+        ["residual_format", "Handoff between GPUs", formats, "The activations passed from one GPU to the next. 16-bit halves the PCIe traffic and is slightly less exact.", multi],
+      ]],
+      ["Context and KV cache", "streams", [
+        ["context", "Context", (it) => {
+          const box = auto(it, { cur: h().ctx, now: true, fmt: (n) => `${tokens(n)} tokens`,
+            vals: [4096, 8192, 16384, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576].filter((n) => n <= longest),
+            send: (v) => ({ context: v, ...(pages && pages * 128 < +v ? { kv_pages: String(Math.ceil(+v / 128)) } : {}) }) });
+          if (+it.value > longest) box.append(warn(`Past the ${tokens(longest)} tokens the model knows: replies degrade there.`));
+          return box;
+        }, "The most tokens one stream may hold, its prompt and its output. Auto: the longest that fits beside the model and a few streams, up to 256K; where some experts run on the CPU, what a tenth of the VRAM holds."],
+        ["kv_pages", "KV cache", (it) => {
+          const size = (n) => `${tokens(n * 128)} tokens${kvb ? " · " + fmtBytes(n * 128 * kvb) : ""}`, n = pages || (ready() && h().kv_pages) || 0;
+          const box = auto(it, { min: 64, max: Math.max(8192, 2 * ctxPages), step: 64, cur: h().kv_pages, now: true, fmt: size });
+          if (pages && pages < ctxPages) box.append(warn(`Too small for one ${tokens(ctx)} context: the engine takes ${size(ctxPages)} instead. Raise it, or shorten the context.`));
+          else if (n) box.append(el("span", "set-now", `holds ${+(n / ctxPages).toFixed(1)} full context${n === ctxPages ? "" : "s"}${streams ? `, ${tokens(Math.floor(n * 128 / streams))} tokens a stream` : ""}`));
+          return box;
+        }, "Room for every running stream's tokens together, at least one full context. When it runs out, streams take turns through RAM. Auto: the VRAM the model and the streams leave; less where that would push experts to the CPU."],
+        ["slots", "Streams at once", (it) => auto(it, { min: 2, max: 64, cur: h().slots, now: true, fmt: (n) => `${n} streams` }),
+          "Streams in VRAM together, each with its own recurrent state; more wait and take turns. Fewer leave room for context."],
+        ["kv_format", "KV cache format", formats, "FP8 (E4M3, without scales) halves the KV cache of FP16.", () => qfn() || dense()],
+        ["state_format", "Recurrent state format", formats, "The GDN state of every stream, a fixed size whatever its length; FP32 doubles it.", () => qfn() || dense()],
+      ]],
+      ["Drafts and images", "mtp", [
+        ["mtp", `${spark ? "DSpark" : "MTP"} drafts`, toggle, `Drafts ${spark ? "a block of tokens with the DSpark drafter" : "tokens with the model's MTP layer"} and checks them in the next step: faster at light load, for some VRAM on the last GPU.`],
+        ["dflash", "DFlash2 drafts", toggle, `The package's DFlash2 drafter in place of the MTP layer: up to 7 drafts a step, for ${dense() ? "1.25 GiB" : "514 MiB"} on the last GPU. Faster writing code greedily, slower thinking or sampling.`,
+          () => (h().dflash || val("dflash") === "1") && val("mtp") === "1"],
+        ["vision", "Images", toggle, "Loads the vision encoder (about 1 GiB of VRAM), so chat requests can carry images."],
+      ]],
+      ["RAM", "experts", [
+        ["expert_dram_mib", "Experts in RAM", (it) => {
+          const box = expertRam(it), v = values(), room = st.sys?.ram_total ? hostLimit(v, h(), st.sys) : 0;
+          if (room && cacheBytes(v, h()) > room) box.append(warn(`With the other caches ${fmtBytes(cacheBytes(v, h()))}, of ${fmtBytes(room)} to spare.`));
+          return box;
+        }, `${all ? (on >= all ? "Every expert is on the GPUs now. Where some are not, the" : `The GPUs hold ${Math.round(100 * on / all)}% of the experts. The`) : "The"} CPU computes the rest from RAM, or reads them from the drive first, which is much slower. Auto: all of them, as far as RAM allows.`, experts],
+        ["ngram_dram_mib", "N-gram cache", (it) => auto(it, { vals: [0, 64, 256, 512, 1024, 2048, 4096, 8192, 16384, Math.ceil(ngram / MiB)].filter((n) => n * MiB < ngram + MiB), now: true,
+          cur: Math.round((st.stats?.caches?.ngram_cap || 0) / MiB), fmt: (n) => (n ? `${n * MiB >= ngram ? "whole table · " : ""}${fmtBytes(n * MiB)}` : "read from the drive") }),
+          `The n-gram table (${fmtBytes(ngram)}) stays on the drive; this keeps the rows in use in RAM.`, () => ngram > 0],
+      ]],
+    ];
+  };
+
+  const MORE = () => [
+    ["Scheduling", "clock", [
+      ["waves", "Waves", (it) => auto(it, { min: 1, max: 8, cur: st.waves || 2, now: true, fmt: (n) => `${n} waves` }),
+        "Steps in flight at once, each with its own workspaces. Auto: one per GPU when the whole model is on several GPUs, else two per GPU (they fill the gaps of the CPU experts), about four in all for DeepSeek."],
+      ["stage0_waves", "Waves in the first GPU", (it) => auto(it, { min: 1, max: Math.max(1, st.waves || 2), cur: Math.max(1, Math.round((st.waves || 2) / ngpu())), fmt: (n) => `${n} waves` }),
+        "More fill the gaps of one wave's CPU experts, fewer keep the waves pipelined over the GPUs. Auto: the waves over the GPUs.", multi],
+      ["graphs", "CUDA graphs", (it) => auto(it, { min: 1, max: 64, off: "0", cur: 16, fmt: (n) => `up to ${fmtTok(n)}` }),
+        "Prepared at startup for steps of up to this many tokens; bigger steps launch kernel by kernel. More cost startup time and VRAM. Auto: 16."],
+      ["head_gpu", "Last stage", gpuPick, "The GPU that runs the last layers, the output head and the drafts. Auto: the last GPU.", multi],
+      ["expert_mib", "Expert cache cap", gpuMib, "The most VRAM each GPU gives the expert cache. Without a cap it takes what the budget leaves.", experts],
+      ["preload", "Fill the RAM caches", (it) => seg(it, [["off", "As used"], ["background", "While serving"], ["wait", "Before serving"]]),
+        "When the experts the GPUs do not hold, and the n-gram table if its cache holds all of it, are read into RAM.", experts],
     ]],
+    ["Drafting", "mtp", [
+      ["mtp_streams", "Draft up to", (it) => auto(it, { min: 1, max: 64, cur: h().mtp_streams || 8, now: true, fmt: (n) => `${n} streams` }),
+        "Drafting stops above this many running streams (under load the GPUs do better without), and that many slots keep what undoes a rejected draft. Auto: 8; dense models and Inkling draft at every load."],
+      ["mtp_depth", "Drafts a step", (it) => auto(it, { min: 1, max: val("dflash") === "1" ? 7 : 4, cur: val("dflash") === "1" ? 7 : 1, fmt: (n) => `${n} draft${n > 1 ? "s" : ""}` }),
+        "The MTP layer runs again on its own output for each draft after the first. Auto: 1, DFlash2 7.", () => qfn() || dense()],
+      ["mtp_chain_streams", "Longer drafts up to", (it) => auto(it, { min: 1, max: 64, cur: dense() ? 16 : 4, fmt: (n) => `${n} streams` }),
+        `More than one draft a stream is checked only while at most this many run${dense() ? "" : "; each such slot keeps a state buffer per draft"}. Auto: ${dense() ? 16 : 4}.`, () => qfn() || dense()],
+      ["mtp_min_p", "Least chance of a draft", (it) => auto(it, { min: 0.05, max: 0.95, step: 0.05, cur: +it.default || (val("dflash") === "1" ? 0.2 : 0.5), fmt: (n) => `${Math.round(100 * n)}%` }),
+        "How likely a draft after the first must be to be tried. Auto: 50%, DFlash2 20%, Inkling 30%."],
+      ["copy_drafts", "Copied drafts", (it) => auto(it, { min: 1, max: 7, off: "0", cur: 7, fmt: (n) => `up to ${n} a step` }),
+        "Drafts copied from the stream's own context where its last tokens appeared before: much faster editing code. Auto: 7.", qfn],
+      ["mtp_expert_mib", "Drafter's experts in VRAM", (it) => auto(it, { vals: [0, 512, 1024, 2048, 3072, 4352], cur: 1024, fmt: (n) => fmtBytes(n * MiB) }),
+        "The DSpark drafter's hottest experts on the last GPU; the rest run on the CPU. Auto: 1 GiB.", () => kind() === "dsf"],
+      ["mtp_q8", "MTP layer in Q8", toggle, "Half the VRAM of its BF16 matrices. Drafts may change, the output does not.", () => cfg.model === "qfn"],
+      ["mtp_head_q4", "Draft head in Q4", toggle, "Two thirds of its VRAM. Drafts may change, the output does not.", qfn],
+    ].map((x) => [...x.slice(0, 4), () => val("mtp") === "1" && (!x[4] || x[4]())])],
+    ["Long context and images", "eye", [
+      ["yarn_factor", "Long context (YaRN)", (it) => seg(it, [["1", "Off"], ["2", "2× · 512K"], ["4", "4× · 1M"]]),
+        "Stretches the native 256K positions to 512K or 1M tokens, for a context past 256K. It changes short prompts a little too: leave it off unless needed.",
+        () => (h().native_ctx || 262144) <= 262144],
+      ["vision_max_tokens", "Largest image", (it) => auto(it, { min: 256, max: 4096, step: 256, cur: 1024,
+        fmt: (n) => `${n} tokens · ${Math.round(Math.sqrt(n)) * 32} px²` }), "Bigger images are scaled down to this many tokens of 32 × 32 pixels. Auto: 1024.", () => val("vision") === "1"],
+      ["vision_gpu", "Vision GPU", gpuPick, "Where the encoder runs, between that GPU's steps. Auto: the GPU with the most SMs.", () => val("vision") === "1" && multi()],
+    ]],
+  ];
+
+  // the Settings page's, after the server's and the folders
+  const SYSTEM = () => [
     ["CPU", "cpu", [
       ["workers", "CPU workers", workers, "Threads that compute the experts the GPUs miss, and the other CPU work."],
       ["io_workers", "IO workers", workers, "Threads that read the model, expert bundles and n-gram rows. Auto: as many as the CPU workers."],
       ["cpu_domains", "CPU domains", (it) => seg(it, [["numa", "NUMA nodes"], ["l3", "L3 caches"], ["one", "One"]]),
-        "Groups the CPU experts and their DRAM caches by NUMA node, by L3 cache (a Ryzen's CCDs), or as one.", qfn],
+        "Groups the CPU experts and their RAM caches by NUMA node, by L3 cache (a Ryzen's CCDs), or as one."],
       ["direct_io", "Direct IO", toggle, "Reads the model and snapshot files past the OS file cache, so only Flashbang's own caches hold them in RAM."],
     ]],
-    ["Streams and formats", "streams", [
-      ["slots", "Streams in VRAM", (it) => auto(it, { min: 2, max: 64, cur: h().slots, fmt: (n) => `${n} streams` }),
-        "Streams that run at once; more wait and take turns a KV page at a time. Auto sizes them to the free VRAM."],
-      ["kv_pages", "KV cache", (it) => {
-        const ctxPages = Math.ceil((+val("context") || 32768) / 128), kvb = h().kv_token_bytes || 0;
-        return auto(it, { min: ctxPages, max: Math.max(8192, 4 * (h().kv_pages || 0)), step: 64, cur: h().kv_pages,
-          fmt: (n) => `${fmtTok(n * 128)}${kvb ? " · " + fmtBytes(n * 128 * kvb) : ""}` });
-      }, "Room for the running streams' tokens, at least one full context. Auto: 1536 tokens a stream."],
-      ["yarn_factor", "Long context (YaRN)", (it) => seg(it, [["1", "Off"], ["2", "2× · 512K"], ["4", "4× · 1M"]]),
-        "Stretches the native 262K positions to 512K or about 1M tokens. It changes short prompts a little too: leave it off unless needed."],
-      ["kv_format", "KV cache format", formats, "FP8 (E4M3, without scales) halves the KV cache of FP16. The Qwen models only: DeepSeek and Inkling use FP16 instead."],
-      ["state_format", "Recurrent state format", formats, "The GDN state of every stream, a fixed size whatever its length; FP32 doubles it."],
-    ]],
-    ["Scheduling", "clock", [
-      ["waves", "Waves", (it) => auto(it, { min: 1, max: 8, cur: st.waves || 2, fmt: (n) => `${n} waves` }),
-        "Steps in flight at once, each with its own workspaces. Auto: two per GPU for QFN (they fill the gaps of the CPU experts), about four in all for DeepSeek, one per GPU for dense models."],
-      ["stage0_waves", "Waves in the first GPU", (it) => auto(it, { min: 1, max: Math.max(1, st.waves || 2), cur: Math.max(1, Math.round((st.waves || 2) / ngpu())), fmt: (n) => `${n} waves` }),
-        "More fill the gaps of one wave's CPU experts, fewer keep the waves pipelined over the GPUs. Auto: the waves over the GPUs.", multi],
-      ["prefill_budget", "Prompt tokens per step", (it) => auto(it, { min: 16, max: 256, step: 16, cur: 256, autoText: "No cap", fmt: fmtTok }),
-        "Caps the prompt tokens a step takes beside the decoding streams: smoother decoding, a later first token."],
-      ["prefill_overlap", "Prompt chunks in flight", (it) => auto(it, { min: 2, max: 6, off: "1", cur: 3, fmt: (n) => `${n} chunks` }),
-        "A prompt's next chunks start on idle waves while its last one runs, so GPU work overlaps the CPU experts. Auto: 3.", qfn],
-      ["graphs", "CUDA graphs", (it) => auto(it, { min: 1, max: 64, off: "0", cur: 16, fmt: (n) => `up to ${fmtTok(n)}` }),
-        "Prepared at startup for steps of up to this many tokens; bigger steps launch kernel by kernel. More cost startup time and VRAM. Auto: 16."],
-    ]],
-    ["Speculative decoding", "mtp", [
-      ["mtp", "MTP drafts", toggle, "Drafts tokens with the model's MTP layer (a token per step) or DeepSeek's DSpark drafter (a block of up to 5) and checks them in the next step: faster at light load."],
-      ["mtp_streams", "Draft up to", (it) => auto(it, { min: 1, max: 64, cur: h().mtp_streams || 8, fmt: (n) => `${n} streams` }),
-        "Drafting stops above this many running streams (under load the GPUs do better without), and that many slots keep a second state buffer (DeepSeek: every slot may draft, each step checks the drafts that pay for their cost). Auto: 8; dense models measure it at startup.",
-        () => val("mtp") === "1"],
-    ]],
-    ["Vision", "eye", [
-      ["vision", "Images", toggle, "Loads the vision encoder so chat requests can carry images; its weights and workspace take VRAM."],
-      ["vision_max_tokens", "Largest image", (it) => auto(it, { min: 256, max: 4096, step: 256, cur: 1024,
-        fmt: (n) => `${n} tokens · ${Math.round(Math.sqrt(n)) * 32} px²` }), "Bigger images are scaled down to this many tokens of 32 × 32 pixels. Auto: 1024.", () => val("vision") === "1"],
-      ["vision_gpu", "Vision GPU", (it) => gpuPick(it, "Auto"), "Where the encoder runs, between that GPU's steps. Auto: the GPU with the most SMs.",
-        () => val("vision") === "1" && multi()],
-    ]],
-    ["Chat", "chat", [
-      ["reasoning_budget", "Reasoning budget", reasoning,
-        "The most of a reply's output limit the model may spend thinking; past it the thinking is closed, so the reply still answers. " +
-        "Auto: 25% at low reasoning effort, 50% at medium, 75% at high (and without an effort). A request's reasoning_budget_tokens overrides it."],
-    ]],
-    ["Experts", "experts", [
-      ["expert_policy", "Cache misses", (it) => seg(it, [["cpu", "CPU"], ["upload", "Upload"], ["hybrid", "Hybrid"]]),
-        "Experts the GPU cache misses: computed on the CPU, uploaded to the GPU, or uploaded only for steps with a long prompt (hybrid).", qfn],
-      ["promote", "Promotions", toggle, "Swaps hot experts into the GPU cache while serving. Off keeps the same residency every run, for A/B tests.",
-        () => experts() && (!qfn() || val("expert_policy") === "cpu")],
-      ["preload", "Preload", (it) => seg(it, [["off", "Off"], ["background", "While serving"], ["wait", "Before serving"]]),
-        "Fills the expert DRAM cache, and the n-gram table if it fits whole, at startup.", experts],
-      ["expert_upload_rows", "Upload from", (it) => auto(it, { min: 1, max: 32, cur: 1, fmt: (n) => `${n} token${n > 1 ? "s" : ""}` }),
-        "Uploads a missing expert only when this many tokens route to it; thinner misses compute on the CPU. Auto: every miss.", () => qfn() && val("expert_policy") !== "cpu"],
-      ["expert_upload_min", "Long prompt", (it) => auto(it, { min: 16, max: 1024, step: 16, cur: 128, fmt: fmtTok }),
-        "A prompt segment this long makes a step a long-prompt step: hybrid uploads only for those, with the threshold below. Auto: 128.",
-        () => qfn() && val("expert_policy") !== "cpu"],
-      ["expert_prefill_rows", "Upload from, long prompts", (it) => auto(it, { min: 1, max: 32, cur: +val("expert_upload_rows") || 1, autoText: "Same", fmt: (n) => `${n} token${n > 1 ? "s" : ""}` }),
-        "The upload threshold for long-prompt steps.", () => qfn() && val("expert_policy") !== "cpu"],
-      ["expert_host_copies", "Keep host copies", toggle, "Keeps uploaded experts in the DRAM cache too, so evicting one needs no copy back.",
-        () => qfn() && val("expert_policy") !== "cpu"],
-    ]],
     ["Prompt cache", "disk", [
-      ["kv_dram_mib", "Snapshots in RAM", (it) => sizes(it, [0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536], 2 ** 20),
-        "Recent streams' KV cache and state: a request that starts with a cached prefix resumes there instead of prefilling it."],
+      ["kv_dram_mib", "Snapshots in RAM", (it) => auto(it, { off: "0", vals: [256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536], now: true,
+        cur: Math.round((st.stats?.caches?.snapshot_cap || 0) / MiB) || 4096, fmt: (n) => fmtBytes(n * MiB) }),
+        "Recent streams' KV cache and state: a request that starts with a cached prefix resumes there instead of reading it again. Auto: a sixteenth of RAM, 1 to 16 GiB."],
       ["kv_min_tokens", "Snapshot streams from", (it) => auto(it, { off: "0", cur: 256, vals: [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384], fmt: fmtTok }),
         "Streams shorter than this get no snapshot at their end; chat and code completion cache points are kept anyway. Auto: 256 tokens."],
       ["kv_disk_days", "Keep on disk", (it) => auto(it, { off: "0", cur: 7, vals: [1, 2, 3, 7, 14, 30, 60, 90, 180, 365], fmt: (n) => `${n} day${n > 1 ? "s" : ""}` }),
         "Snapshots also go to disk and are deleted after this long. Auto: a week."],
-      ["kv_disk_gib", "Disk cache size", (it) => sizes(it, [4, 8, 16, 32, 64, 128, 256, 512, 1024], 2 ** 30),
+      ["kv_disk_gib", "Disk cache size", (it) => sizes(it, [4, 8, 16, 32, 64, 128, 256, 512, 1024], GiB),
         "Past this the oldest snapshots are deleted first.", () => val("kv_disk_days") !== "0"],
-      ["kv_dir", "Disk cache folder", (it) => path(it, "Temp folder"), "One file per snapshot, safe to delete at any time. Auto: flashbang-kv in the temp folder.",
-        () => val("kv_disk_days") !== "0"],
+      ...(dirs && val("kv_disk_days") !== "0" ? [row(item("kv_dir"), "Disk cache folder", () => folder(val("kv_dir") || dirs.kv_dir, dirs.kv_default && !val("kv_dir"), async (dir) => {
+        if (!dir && item("kv_dir").src === "file") await post("kv_dir", "");
+        folders({ key: "kv_dir", dir });
+      }), `${fmtBytes(dirs.kv_free)} free. One file per snapshot and per KV page, safe to delete at any time. Default: flashbang-kv in the temp folder.`)] : []),
+    ]],
+    ["Serving", "chat", [
+      ["reasoning_budget", "Reasoning budget", reasoning,
+        "The most of a reply's output limit the model may spend thinking; past it the thinking is closed, so the reply still answers. " +
+        "Auto: 25% at low reasoning effort, 50% at medium, 75% at high (and without an effort). A request's reasoning_budget_tokens overrides it."],
+      ["prefill_kernels", "Long prompts beside replies", (it) => seg(it, [["1", "Smooth replies"], ["2", "Balanced"], ["0", "Fast prompts"],
+        ...(["0", "1", "2"].includes(it.value) ? [] : [[it.value, it.value]])]),
+        "While a long prompt is read, whether the replies already running keep their pace or the prompt goes faster."],
     ]],
   ];
 
   function row(it, label, control, help) {
     const r = el("div", "setrow"), lab = el("div", "setl"), name = el("div", "setk", label);
-    if (it.cls === "restart" || (it.cls === "drain" && !experts())) {
+    if (it.cls === "restart" || (it.cls === "drain" && dense())) {
       const b = el("span", "badge restart", "restart");
       b.title = "applies when the engine restarts";
       name.append(b);
     }
-    if (cfg.model && (it.per_model || it.src === "model")) {
-      const b = el("span", "badge model", cfg.model);
-      b.title = it.src === "model" ? `${cfg.model}'s own value (its section of flashbang.yaml)`
-        : `a change is saved for ${cfg.model} only (its section of flashbang.yaml); until then the shared value`;
+    if (it.src === "cli") {
+      const b = el("span", "badge model", "command line");
+      b.title = "this run's value comes from the command line; a change here replaces it";
       name.append(b);
     }
     lab.title = `${it.key} in flashbang.yaml: ${it.help}`;
@@ -435,22 +580,20 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
     return c;
   }
 
-  const label = (k) => SECTIONS().flatMap((s) => s[2]).find((x) => x[0] === k)?.[1] || k.replace(/_/g, " ");
-  const shownValue = (v) => (v === "" ? "Auto" : v);
+  const label = (k) => [...MODEL(), ...MORE(), ...SYSTEM()].flatMap((s) => s[2]).find((x) => x[0] === k)?.[1] ||
+    { gpus: "GPUs", vram_limit_mib: "VRAM budget", expert_preload_all: "Experts in RAM", kv_dir: "Disk cache folder", worker_affinity: "CPU workers" }[k] || k;
+  const waiting = () => [...new Set(cfg.restart.map(label))].join(", ");
+  const shownValue = (v) => (v === "" || v === "-1" ? "Auto" : v);
 
-  // the engine stopped (why, and the settings it last ran with), or none loaded; then the restart settings waiting
-  let shownEngine = "";
-  function renderBanner() {
-    const e = st.sys?.engine || {};
-    shownEngine = JSON.stringify([e.status, e.error, e.undo, e.label, cfg.restart]);
-    banner.replaceChildren();
-    restartBtn.classList.toggle("primary", cfg.restart.length > 0 || e.status === "error");
+  // the engine stopped (why, and the settings it last ran with), or restart settings waiting
+  function banner() {
+    const e = engine();
     if (e.status === "error") {
       const box = el("div", "set-stopped");
       box.append(el("div", "", `${e.label || "The engine"} stopped: ${e.error}`));
       const undo = Object.entries(e.undo || {});
       if (undo.length) {
-        const changes = undo.map(([k, old]) => `${label(k)} ${shownValue(item(k)?.value ?? "")} (was ${shownValue(old)})`);
+        const changes = undo.map(([k, old]) => `${label(k)} ${shownValue(val(k) ?? "")} (was ${shownValue(old)})`);
         const line = el("div", "set-undo", `Changed since it last ran: ${changes.join(", ")}. `);
         const b = el("button", "", "Undo and restart");
         b.title = "Put back the settings it last ran with, then start it";
@@ -458,45 +601,101 @@ export function settings(host, banner, pathEl, restartBtn, msg) {
         line.append(b);
         box.append(line);
       }
-      box.append(el("div", "hint", "Change the settings below and press Restart engine, or load another model on the Model page."));
-      banner.append(box);
-    } else if (e.status === "unloaded") {
-      banner.append(el("div", "hint", "No model loaded: changes are saved for when one loads."));
+      box.append(el("div", "hint", "Change its settings on the Model page and press Restart engine, or load another model there."));
+      return [box];
     }
-    if (cfg.restart.length && (e.status === "ready" || e.status === "loading")) {
-      const names = cfg.restart.map(label);
-      banner.append(el("div", "set-pending", `Saved, waiting for a restart: ${names.join(", ")}`));
-    }
+    return cfg.restart.length && e.model ? [el("div", "set-pending", `Saved, waiting for Restart engine: ${waiting()}`)] : [];
   }
 
+  // settings without a control, where not at their default
+  function outside(perModel, seen) {
+    const rest = cfg.items.filter((it) => it.per_model === perModel && !seen.has(it.key) && !WITH.has(it.key) && it.value !== it.default);
+    return rest.length ? [card("Set in the file", "more", rest.map((it) => row(it, it.key, () => {
+      const box = el("div", "inline"), b = el("button", "", "Default");
+      b.onclick = () => post(it.key, it.default);
+      box.append(el("code", "set-folder", it.value), b);
+      return box;
+    }, it.help)))] : [];
+  }
+
+  function cards(sections, seen) {
+    const out = [];
+    for (const [title, icon, items] of sections) {
+      const rows = [];
+      for (const x of items) {
+        if (x instanceof Node) { rows.push(x); continue; }
+        const [key, name, control, help, when] = x, it = item(key);
+        seen.add(key);
+        if (it && (!when || when())) rows.push(row(it, name, control, help));
+      }
+      if (rows.length) out.push(card(title, icon, rows));
+    }
+    return out;
+  }
+
+  // what the engine made of the settings, in a line
+  function summary() {
+    const m = h(), [on, all] = resident();
+    if (!m.ctx || !ready()) return "";
+    return [`${m.gpus} GPU${m.gpus > 1 ? "s" : ""}`, `context ${tokens(m.ctx)}`, `${m.slots} streams`, `KV cache ${tokens(m.kv_pages * m.kv_page_tokens)} tokens, ${fmtBytes(m.kv_pages * m.kv_page_tokens * m.kv_token_bytes)}`,
+      ...(all ? [on >= all ? "every expert on the GPUs" : `${Math.round(100 * on / all)}% of the experts on the GPUs`] : [])].join(" · ");
+  }
+
+  let drawn = "", more = false;
   function render() {
     if (!cfg || editing) return;
-    pathEl.textContent = cfg.path;
-    renderBanner();
-    const shown = new Set(), cards = [];
-    for (const [title, icon, items] of SECTIONS()) {
-      const rows = [];
-      for (const [key, label, control, help, when] of items) {
-        const it = item(key);
-        if (!it) continue;
-        shown.add(key);
-        if (!when || when()) rows.push(row(it, label, control, help));
+    const e = engine(), selected = !!e.model && e.status !== "unloaded", button = $("restart");
+    button.hidden = !selected || (!cfg.restart.length && e.status !== "error");
+    button.title = cfg.restart.length ? `Load the model again with the changed settings: ${waiting()}` : "Start the stopped engine again";
+    const focus = document.activeElement?.getAttribute("aria-label");
+
+    // the Model page: the selected model's settings
+    const page = $("model-config");
+    page.hidden = !selected;
+    if (selected) {
+      const head = el("div", "card set-head"), top = el("div", "card-h"), seen = new Set(["gpus"]);
+      top.append(el("h2", "", e.label), el("span", "sub", e.status === "loading" ? `loading: ${e.phase || "starting"}…` : summary()));
+      head.append(top, el("div", "hint", `Saved at once for ${e.label.replace(/ Q\d$/, "")}, whatever its quant. Those marked “restart” wait for Restart engine; the others take ` +
+        "effect now, some after a pause of a few seconds. The Memory page shows what they take."), ...banner());
+      page.replaceChildren(head);
+      if (cfg.model === e.model.split("-")[0]) {   // (while it starts, the settings may still be the last one's)
+        const basic = el("div", "setcols"), rest = el("div", "setcols"), box = el("details", "set-more");
+        basic.append(...cards(MODEL(), seen));
+        rest.append(...cards(MORE(), seen), ...outside(true, seen));
+        box.open = more;
+        box.ontoggle = () => (more = box.open);
+        box.append(el("summary", "", "More settings: scheduling, drafting, long context"), rest);
+        page.append(basic, box);
       }
-      if (rows.length) cards.push(card(title, icon, rows));
     }
-    const rest = cfg.items.filter((it) => !shown.has(it.key) && !HIDDEN.has(it.key) && !primaryMemoryKeys.has(it.key));
-    if (rest.length) cards.push(card("Other", "more", rest.map((it) => row(it, it.key.replace(/_/g, " "), generic, it.help))));
-    host.replaceChildren(...cards, document.getElementById("set-server"), document.getElementById("set-interface"));
+
+    // the Settings page: the machine's
+    const seen = new Set(), cols = [...(web ? [serverCard(), storageCard()] : []), ...cards(SYSTEM(), seen), ...outside(false, seen)];
+    $("set-path").textContent = cfg.path.replace("\\\\?\\", "");
+    $("set-banner").replaceChildren(...banner());
+    $("set-groups").replaceChildren(...cols, $("set-interface"));
+    $("set-command").replaceChildren(...(web ? [commandCard()] : []));
+    if (focus) document.querySelector(`.page.on [aria-label="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
+  }
+
+  // F_SYS: the header's button, the banners and the Model page follow the engine's state
+  function follow() {
+    const e = engine(), now = JSON.stringify([e.status, e.phase, e.error, e.undo, e.model, st.helloOf, st.hello?.kv_pages, !!st.stats?.caches, gpus().length]);
+    if (cfg && !editing && now !== drawn) { drawn = now; render(); }
   }
 
   server();
-  return { set(j) {
-    if (cfg && cfg.restart.length && !j.restart.length && !j.offline) say("The engine is back with the new settings");
-    cfg = j;
-    render();
-  }, render() { render(); if (!editing) server(); },
-  engine() {   // F_SYS: the banner follows the engine's state
-    const e = st.sys?.engine || {};
-    if (cfg && JSON.stringify([e.status, e.error, e.undo, e.label, cfg.restart]) !== shownEngine) renderBanner();
-  } };
+  return {
+    set(j) {
+      if (cfg && cfg.restart.length && !j.restart.length && !j.offline) say("The engine has the new settings");
+      cfg = j;
+      render();
+    },
+    show() {
+      render();
+      if (!editing) { server(); folders(); }
+    },
+    engine: follow,
+    say,
+  };
 }

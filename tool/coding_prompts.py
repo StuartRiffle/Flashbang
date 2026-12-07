@@ -1,6 +1,6 @@
 # Coding requests for load tests and benchmarks: request i pairs a 4000-character excerpt of one of this repository's
 # files (at a fixed commit, so the prompts stay the same) with a task (edit: an edit, whose answer is the excerpt
-# again, changed); about 1.2K prompt tokens each, long answers.
+# again, changed); about 1.2K prompt tokens each, long answers. story_prompt: prose, a story each, about 60 tokens.
 import subprocess
 from pathlib import Path
 
@@ -40,3 +40,11 @@ def coding_prompt(i, tag="", edit=False):   # tag leads, so different runs share
     tasks = EDITS if edit else TASKS
     task = tasks[i % len(tasks)]
     return f"{head}Here is part of `{path}`:\n\n```\n{excerpt(path)}\n```\n\n{task}"
+
+
+WHO = ["a lighthouse keeper", "a clockmaker", "a wandering musician", "a baker", "a librarian", "a sailor", "a gardener", "a cartographer"]
+
+
+def story_prompt(i, tag=""):
+    return (f"[{tag}] " if tag else "") + (f"Tell a long, detailed story in plain paragraphs about {WHO[i % len(WHO)]} in village number {i}. "
+                                           "Begin at dawn, describe the whole day, and keep introducing new events and characters.")

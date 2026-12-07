@@ -1,4 +1,4 @@
-# A plain numpy reference of Qwen4 35B A3B's DFlash2 drafter (RUNTIME.md 2.1) over the rows the engine dumps
+# A plain numpy reference of a package's DFlash2 drafter (RUNTIME.md 2.1) over the rows the engine dumps
 # (FB_DFLASH_DUMP=<file>, rt/qfn.h): for each block the engine drafted (<file>.drafts), the same block from the dumped
 # taps of the positions before it, its drafts and their probabilities over the 16 candidates; how often they match the
 # engine's, and how many of each block's drafts the sequence's own tokens keep (greedy: what verification keeps).
@@ -16,7 +16,7 @@ ap.add_argument("--blocks", type=int, default=200, help="at most this many block
 ap.add_argument("--save")
 a = ap.parse_args()
 
-D, NL, NH, NKV, HD, FF, BS, WIN, NT, CG, TOPK = 2048, 5, 16, 2, 128, 6144, 8, 2048, 5, 16, 16
+NL, HD, BS, WIN, NT, CG, TOPK = 5, 128, 8, 2048, 5, 16, 16
 EXT = {"fp32": "F32", "fp16": "F16"}   # a package entry's type suffix -> its GGML name (else the suffix in capitals)
 
 
@@ -54,6 +54,8 @@ class Gguf:   # a dflash GGUF's tensors (already under dflash. names)
 
 
 pkg = Package(a.package)
+D, NH, NKV, FF = (int(pkg.hp["dflash2." + k][0]) for k in ("width", "heads", "kv_heads", "ffn"))
+SEES = np.tril(np.ones((BS, BS), bool)) if int(pkg.hp.get("dflash2.causal", ["1"])[0]) else np.ones((BS, BS), bool)   # a block's rows of its own
 src = Gguf(a.drafter) if a.drafter else pkg
 
 
@@ -68,7 +70,7 @@ def rms(x, w, eps=1e-6):
     return x / np.sqrt(np.mean(x.astype(np.float64) ** 2, -1, keepdims=True) + eps).astype(np.float32) * w
 
 
-FR = (1e7 ** (-np.arange(0, HD, 2) / HD)).astype(np.float64)
+FR = (float(pkg.hp["dflash2.rope_theta"][0]) ** (-np.arange(0, HD, 2) / HD)).astype(np.float64)
 
 
 def rope(x, pos):   # NeoX over all HD dims; x [.., n, HD], pos [n]
@@ -78,7 +80,7 @@ def rope(x, pos):   # NeoX over all HD dims; x [.., n, HD], pos [n]
     return np.concatenate([x0 * c - x1 * s, x1 * c + x0 * s], -1)
 
 
-def conv(x, dyn, base, s):   # x [8, D]; dyn [8, 512] as [side][tap][group]; base [side][tap][D]
+def conv(x, dyn, base, s):   # x [8, D]; dyn [8, D / 4] as [side][tap][group]; base [side][tap][D]
     d = dyn.reshape(BS, 2, 2, D // CG)[:, s]
     k0 = base[s, 0][None] + np.repeat(d[:, 0], CG, -1)
     k1 = base[s, 1][None] + np.repeat(d[:, 1], CG, -1)
@@ -158,7 +160,7 @@ for rs, bs_ in pairs:
                 k, v = np.concatenate([kc[g], kb[g]]), np.concatenate([vc[g], vb[g]])
                 sc = q[h] @ k.T / np.sqrt(HD)                                        # [8, nc + 8]
                 lo = P + np.arange(BS)[:, None] - (WIN - 1)                          # window: p_q - p_k <= WIN - 1
-                ok = np.concatenate([ctx[None] >= lo, np.tril(np.ones((BS, BS), bool))], 1)
+                ok = np.concatenate([ctx[None] >= lo, SEES], 1)
                 sc = np.where(ok, sc, -np.inf)
                 p = np.exp(sc - sc.max(-1, keepdims=True))
                 o[h] = (p / p.sum(-1, keepdims=True)) @ v

@@ -6,7 +6,8 @@
 // (its cache points). The layout is in layer order, so a snapshot restores under any layer split.
 // A full KV page holds a function of the tokens up to its end, so it is stored once, as a blob keyed by their hash (its
 // page key), and shared by every snapshot that starts with those tokens; a snapshot's record holds its tokens, the
-// slot's state and its last, partial page. Keys are 128 bits, two independent hashes of the tokens, and name the files.
+// slot's state and its last, partial page. Keys are 128 bits, two independent hashes of the tokens. A file's name says
+// what it holds (the fingerprint, the key, a record's tokens), so a start lists the folder without opening a file.
 // A save copies only the pages not stored yet, a restore only the pages not still in VRAM (the conductor keeps the keys
 // of free pages, rt/main.cpp).
 // A DRAM LRU (kv_dram_mib) of records and pages in front of one file each in an ephemeral folder (kv_dir): files older
@@ -34,7 +35,7 @@ namespace fs = std::filesystem;
 using Blob = shared_ptr<vector<uint8_t>>;
 
 // a snapshot's or a page's key: two independent 64-bit hashes of its tokens (FNV-1a, and a multiply-xorshift one),
-// seeded by the fingerprint; a file's name is its 32 hex digits
+// seeded by the fingerprint
 struct Key {
     uint64_t a = 0, b = 0;
     bool operator==(const Key&) const = default;
@@ -59,7 +60,7 @@ struct Piece {
 struct Task {
     bool save = false;
     bool park = false;                  // a parked stream's state: saved into blob (not indexed), or restored from it
-    int slot = 0, sbuf = 0;             // the slot and its current recurrent-state buffer
+    int slot = 0, sbuf = 0;             // the slot and its current recurrent-state buffer (dense models: the undo log's rows that stood)
     vector<int> pages;                  // the stream's KV pages
     vector<Key> pk;                     // their page keys (a snapshot's)
     vector<char> have;                  // a restore: the pages that still hold their tokens, not copied
@@ -88,6 +89,39 @@ struct Head {
 };
 static_assert(sizeof(Head) == 64);
 
+// a file's name: the fingerprint and the key in hex, and for a record its tokens, with an m when its MTP rows are whole
+// (<fp>-<key>.kvp, <fp>-<key>-8103m.kv)
+struct Name {
+    uint64_t fp = 0;
+    Key key;
+    int n = 0;   // 0: a page
+    bool mtp = false;
+    bool ours = false, ok = false;   // a file of this cache; of this version
+
+    string str() const {
+        char b[80];
+        const int c = snprintf(b, sizeof b, "%016llx-%016llx%016llx", (unsigned long long)fp, (unsigned long long)key.a, (unsigned long long)key.b);
+        if (n)
+            snprintf(b + c, sizeof b - c, "-%d%s.kv", n, mtp ? "m" : "");
+        else
+            snprintf(b + c, sizeof b - c, ".kvp");
+        return b;
+    }
+
+    static Name parse(const fs::path& p) {
+        Name f;
+        unsigned long long fp, a, b;
+        char m = 0;
+        const string ext = p.extension().string();
+        const int got = sscanf(p.stem().string().c_str(), "%16llx-%16llx%16llx-%d%c", &fp, &a, &b, &f.n, &m);
+        f.ours = ext == ".kv" || ext == ".kvp";
+        f.ok = got >= (ext == ".kv" ? 4 : 3) && f.ours;
+        if (f.ok)
+            f.fp = fp, f.key = { a, b }, f.mtp = m == 'm';
+        return f;
+    }
+};
+
 struct Store {
     bool on = false;
     bool direct = true;   // disk IO bypassing the OS file cache
@@ -100,6 +134,7 @@ struct Store {
     // a slot's state, or a page's first rows: their size, and their pieces (host bytes from h) if asked
     function<size_t(int slot, int sbuf, uint8_t* h, vector<Piece>*)> state;
     function<size_t(int page, int rows, uint8_t* h, vector<Piece>*)> page;
+    function<void(int slot, int sbuf, const vector<cudaStream_t>& st)> settle;   // ahead of a save of a slot with sbuf > 0 (may be null)
     function<void()> wake;              // a copy done: wake the conductor
     int row = -1;                       // telemetry: the copies' row, then the files' (-1: none)
     fio::BlobLru dram;                  // whole files (records and pages) by key
@@ -154,11 +189,8 @@ struct Store {
         return k;
     }
 
-    string path(Key k, bool pg = false) const {
-        char b[48];
-        snprintf(b, sizeof b, "%016llx%016llx.%s", (unsigned long long)k.a, (unsigned long long)k.b, pg ? "kvp" : "kv");
-        return (fs::path(dir) / b).string();
-    }
+    // a page's file, or a record's of n tokens
+    string path(Key k, int n = 0, bool mtp = false) const { return (fs::path(dir) / Name{ fp, k, n, mtp }.str()).string(); }
 
     void index(Key k, int n, bool mtp) {
         lock_guard l(mu);
@@ -225,7 +257,9 @@ struct Store {
         dram.tag = heap::Snapshots;
         std::error_code ec;
         fs::create_directories(dir, ec);
-        sweep(true);
+        const uint64_t t0 = now_ns();
+        scan();
+        const double ms = (now_ns() - t0) / 1e6;
         st.resize(ndev);
         for (int d = 0; d < ndev; d++) {
             cudaSetDevice(d);
@@ -240,8 +274,9 @@ struct Store {
         }
 
         th = thread([this] { loop(); });
-        printf("KV snapshots: %zu on disk in %s (%zu pages), DRAM cache %zu MiB, staging %zu MiB\n", idx.size(), dir.c_str(),
-               dpage.size(), dram.cap >> 20, pin_n >> 20);
+        lock_guard l(mu);
+        printf("KV snapshots: %zu on disk in %s (%zu pages; listed in %.0f ms), DRAM cache %zu MiB, staging %zu MiB\n", idx.size(),
+               dir.c_str(), dpage.size(), ms, dram.cap >> 20, pin_n >> 20);
     }
 
     // other formats: the snapshots on disk indexed again (nothing in flight)
@@ -254,7 +289,7 @@ struct Store {
         }
 
         touched.clear();
-        sweep(true);
+        scan();
     }
 
     shared_ptr<Task> push(shared_ptr<Task> t) {
@@ -287,8 +322,10 @@ struct Store {
     }
 
     // a snapshot into a slot and pages (pk: their page keys; have: the pages that still hold their tokens)
-    shared_ptr<Task> restore(int slot, const vector<int>& pages, vector<Key> pk, vector<char> have, Key k, const vector<int>& tok) {
+    shared_ptr<Task> restore(int slot, const vector<int>& pages, vector<Key> pk, vector<char> have, Key k, const vector<int>& tok,
+                             bool mtp_ok) {
         auto t = make_shared<Task>();
+        t->mtp_ok = mtp_ok;
         t->slot = slot;
         t->pages = pages;
         t->key = k;
@@ -334,52 +371,53 @@ struct Store {
 
     void sweep_later() { push(make_shared<Task>()); }   // a task without tokens: sweep only
 
-    // files: stale temporaries go, then those older than days, then the oldest beyond gib; at startup the rest of this
-    // model's are indexed
-    void sweep(bool startup) {
+    bool old(const fs::directory_entry& e) const {
         std::error_code ec;
-        vector<pair<fs::file_time_type, fs::path>> all;
-        const auto now = fs::file_time_type::clock::now();
-        const auto age = std::chrono::hours(24) * std::max(0, days.load());
-        size_t total = 0;
-        auto forget = [&](const fs::path& p) {   // (an older file's shorter name matches nothing indexed)
-            const string s = p.stem().string();
-            const Key k{ strtoull(s.substr(0, 16).c_str(), nullptr, 16), s.size() > 16 ? strtoull(s.substr(16).c_str(), nullptr, 16) : 0 };
-            if (p.extension() == ".kv") {
-                unindex(k);
+        return fs::file_time_type::clock::now() - e.last_write_time(ec) > std::chrono::hours(24) * std::max(0, days.load());
+    }
+
+    // this model's files into the index
+    void scan() {
+        std::error_code ec;
+        for (auto& e : fs::directory_iterator(dir, ec)) {
+            const Name f = Name::parse(e.path());
+            if (!f.ok || f.fp != fp || old(e))
+                continue;
+
+            if (f.n) {
+                index(f.key, f.n, f.mtp);
             } else {
                 lock_guard l(mu);
-                dpage.erase(k);
+                dpage.insert(f.key);
+            }
+        }
+    }
+
+    // files go: those older than days and other versions', then the oldest beyond gib (first: stale temporaries too)
+    void sweep(bool first) {
+        std::error_code ec;
+        vector<pair<fs::file_time_type, fs::path>> all;
+        size_t total = 0;
+        auto drop = [&](const fs::path& p) {
+            const Name f = Name::parse(p);
+            fs::remove(p, ec);
+            if (!f.ok || f.fp != fp)
+                return;
+
+            if (f.n) {
+                unindex(f.key);
+            } else {
+                lock_guard l(mu);
+                dpage.erase(f.key);
             }
         };
         for (auto& e : fs::directory_iterator(dir, ec)) {
-            const fs::path p = e.path();
-            const auto t = e.last_write_time(ec);
-            const bool ours = p.extension() == ".kv" || p.extension() == ".kvp";
-            if (p.extension() == ".tmp" ? startup : ours && now - t > age) {
-                fs::remove(p, ec);
-                forget(p);
-                continue;
-            }
-
-            if (!ours)
-                continue;
-
-            all.push_back({ t, p });
-            total += (size_t)e.file_size(ec);
-            if (!startup)
-                continue;
-
-            Head h;
-            std::ifstream f(p, std::ios::binary);
-            if (!f.read((char*)&h, sizeof h) || h.magic != Head{}.magic || h.ver != Head{}.ver || h.fp != fp)
-                continue;
-
-            if (p.extension() == ".kv") {
-                index(h.key, h.n, h.mtp_ok);
-            } else {
-                lock_guard l(mu);
-                dpage.insert(h.key);
+            const Name f = Name::parse(e.path());
+            if (f.ours ? !f.ok || old(e) : first && e.path().extension() == ".tmp") {
+                drop(e.path());
+            } else if (f.ours) {
+                all.push_back({ e.last_write_time(ec), e.path() });
+                total += (size_t)e.file_size(ec);
             }
         }
 
@@ -389,8 +427,7 @@ struct Store {
                 break;
 
             total -= (size_t)fs::file_size(p, ec);
-            fs::remove(p, ec);
-            forget(p);
+            drop(p);
         }
     }
 
@@ -410,6 +447,7 @@ struct Store {
     void loop() {
         heap::Scope scope(heap::Snapshots);
         cudaSetDevice(0);
+        later([this] { sweep(true); });
         for (;;) {
             shared_ptr<Task> t;
             {
@@ -502,14 +540,15 @@ struct Store {
         return b;
     }
 
-    // a file of this model, key, tokens and body size from DRAM, else from disk (then kept in DRAM); src 2 when read
-    Blob load(Key k, int n, size_t body, bool pg, int& src) {
+    // a file of this model, key, tokens (0: a page) and body size from DRAM, else from disk (then kept in DRAM); src 2 when
+    // read
+    Blob load(Key k, int n, bool mtp, size_t body, int& src) {
         Blob b = dram.find(k.fold());
         const bool mem = b != nullptr;
         if (!mem && days > 0) {
             const uint64_t t0 = now_ns();
             fio::File f;
-            if (f.init(path(k, pg), direct)) {
+            if (f.init(path(k, n, mtp), direct)) {
                 b = make_shared<vector<uint8_t>>(f.size);
                 if (!f.read(0, f.size, b->data()))
                     b.reset();
@@ -538,6 +577,8 @@ struct Store {
     void do_save(Task& t) {
         const int n = (int)t.tok.size(), nf = n / kp, tail = n % kp;
         vector<Piece> ps;
+        if (t.sbuf && settle)
+            settle(t.slot, t.sbuf, st);
         if (t.park) {
             heap::Scope scope(heap::Parked);
             size_t body = state(t.slot, t.sbuf, nullptr, nullptr);
@@ -612,7 +653,7 @@ struct Store {
                     const uint64_t t0 = now_ns();
                     std::error_code ec;
                     fs::create_directories(dir, ec);   // the folder may have been deleted since
-                    if (!fio::write_file(path(pk, true), b->data(), b->size(), direct)) {
+                    if (!fio::write_file(path(pk), b->data(), b->size(), direct)) {
                         lock_guard l(mu);
                         dpage.erase(pk);
                     }
@@ -620,14 +661,14 @@ struct Store {
                 });
             }
 
-            later([this, touch, k = t.key, r] {
+            later([this, touch, file = path(t.key, n, t.mtp_ok), r] {
                 const uint64_t t0 = now_ns();
                 std::error_code ec;
                 for (const Key& pk : touch)
-                    fs::last_write_time(path(pk, true), fs::file_time_type::clock::now(), ec);
+                    fs::last_write_time(path(pk), fs::file_time_type::clock::now(), ec);
                 fs::create_directories(dir, ec);
-                if (!fio::write_file(path(k), r->data(), r->size(), direct))
-                    fprintf(stderr, "KV store: cannot write %s\n", path(k).c_str());
+                if (!fio::write_file(file, r->data(), r->size(), direct))
+                    fprintf(stderr, "KV store: cannot write %s\n", file.c_str());
                 sweep(false);
                 span(t0, true, true, r->size());
             });
@@ -653,7 +694,7 @@ struct Store {
         t.src = 1;
         const size_t sb = state(0, 0, nullptr, nullptr), body = sb + (tail ? page(0, tail, nullptr, nullptr) : 0);
         const size_t pb = page(0, kp, nullptr, nullptr);
-        Blob r = load(t.key, n, body, false, t.src);
+        Blob r = load(t.key, n, t.mtp_ok, body, t.src);
         bool ok = r && !memcmp(r->data() + sizeof(Head), t.tok.data(), (size_t)n * 4);
         vector<Blob> keep;
         if (ok) {
@@ -668,7 +709,7 @@ struct Store {
                 if (t.have[k])
                     continue;
 
-                Blob b = load(t.pk[k], 0, pb, true, t.src);
+                Blob b = load(t.pk[k], 0, false, pb, t.src);
                 ok = b != nullptr;
                 if (ok) {
                     page(t.pages[k], kp, b->data() + sizeof(Head), &ps);

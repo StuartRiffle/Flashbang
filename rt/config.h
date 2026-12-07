@@ -34,6 +34,7 @@ struct Setting {
     string help;
     string src = "default";   // where val came from: default, file, model (its section), cli or ui
     string saved;             // the file's value
+    string run;               // its value when the engine started
     bool per_model = false;   // the UI saves it for the running model
 };
 
@@ -52,6 +53,7 @@ struct Config {
     string path;
     vector<Setting> all;
     vector<string> restart;                             // restart-class keys changed since the start
+    int applied = 0;                                    // changes taken from the front end (its F_SET bodies)
     string model;                                       // the running model's id (model/models.h): its section applies
     std::map<string, std::map<string, string>> per;     // per model id: its section of the file
 
@@ -61,7 +63,9 @@ struct Config {
             all.push_back({ k, v, v, cls, g, t, ch, h, "default", v });
         };
 
-        add("gpus", "2", "restart", "Hardware", "int", "", "GPUs to use");
+        add("gpus", "", "restart", "Hardware", "list", "",
+            "the GPUs to use, by number in nvidia-smi's order, e.g. 0,1 (empty: every one that runs the kernels, compute capability "
+            "8.6 or later, and has at least a third of the largest one's memory)");
         add("head_gpu", "-1", "restart", "Hardware", "int", "",
             "the GPU of the last stage (the last layers, the lm head and the MTP layer); the pipeline visits the other GPUs first, so "
             "split and the GPU numbers in logs and the timeline follow that order, while per-GPU lists and vision_gpu stay by GPU (-1: "
@@ -72,8 +76,9 @@ struct Config {
         add("vram_limit_mib", "", "drain", "Hardware", "list", "",
             "VRAM arena budget per GPU, MiB (0 or empty: available VRAM); experts shrink to fit, graphs and driver allocations use extra "
             "headroom");
-        add("reserve_mib", "2048,512", "drain", "Hardware", "list", "",
-            "VRAM excluded from startup arenas per GPU, MiB; CUDA graphs, driver allocations and the display consume this headroom");
+        add("reserve_mib", "", "drain", "Hardware", "list", "",
+            "VRAM excluded from startup arenas per GPU, MiB; CUDA graphs, driver allocations and the display consume this headroom "
+            "(empty: auto, what the graphs of the GPU's layers may take and 128 MiB, or 1 GiB where a display is attached)");
         add("expert_mib", "", "drain", "Hardware", "list", "", "cap on the GPU expert cache per GPU, MiB (0 or empty: no cap)");
         add("workers", "0", "restart", "Hardware", "int", "",
             "CPU compute workers (-1: half the physical cores; 0: one per physical core, or every logical CPU with worker_affinity none; "
@@ -83,15 +88,18 @@ struct Config {
         add("worker_affinity", "core", "restart", "Hardware", "choice", "core,none",
             "core: workers pinned to the selected cores' last hyperthread; none: workers are not pinned");
         add("slots", "0", "drain", "Memory and formats", "int", "",
-            "sequences in VRAM at once (0: auto; QFN about 1/8 of the smallest GPU's free VRAM, at most 32, up to 64 when every expert "
-            "fits; a dense model what fits beside its weights, up to 64); more wait, taking turns a KV page at a time");
-        add("context", "32768", "restart", "Memory and formats", "int", "",
-            "maximum tokens per sequence, prompt plus output (up to 1048576); enough KV pages for one full context are reserved");
+            "sequences in VRAM at once (0: auto; about 1/8 of the smallest GPU's free VRAM, at most 32, where some experts stay on the "
+            "CPU; else what fits with 4096 tokens of KV cache each, up to 64); more wait, taking turns a KV page at a time");
+        add("context", "0", "restart", "Memory and formats", "int", "",
+            "maximum tokens per sequence, prompt plus output (up to 1048576); enough KV pages for one full context are reserved (0: auto, "
+            "32768 to 262144: the longest whose KV cache takes a tenth of the VRAM where some experts stay on the CPU, else that fits "
+            "beside the weights and a few slots; less than 32768 only where that does not fit)");
         add("yarn_factor", "1", "restart", "Memory and formats", "str", "",
             "static YaRN context extension (1: off, 2: 524288 tokens, 4: about 1M); keep 1 within the native context");
         add("yarn_original", "262144", "restart", "Memory and formats", "int", "", "native context used by YaRN's frequency correction");
         add("kv_pages", "0", "drain", "Memory and formats", "int", "",
-            "KV cache pages of 128 tokens, the same pages on every GPU (0: auto, 12 a slot; at least one full context)");
+            "KV cache pages of 128 tokens, the same pages on every GPU; at least one full context whatever this says (0: auto, the VRAM "
+            "the weights and slots leave; where some experts stay on the CPU up to 32 a slot in a tenth of the VRAM)");
         add("state_format", "bf16", "drain", "Memory and formats", "choice", "f32,f16,bf16",
             "GDN recurrent state, 36 layers x 48 heads x 128 x 128 a stream (113 MiB in f32, fixed: it does not grow)");
         // not f16: DSF's residual leaves its range (the first token's massive activations reach 285k)
@@ -130,29 +138,30 @@ struct Config {
             "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth) or its DSpark drafter (a block of "
             "up to 5 a step for DeepSeek, 7 for Inkling), verified in the next step");
         add("dflash", "0", "restart", "Model and server", "bool", "",
-            "Qwen4 35B A3B: draft with the package's DFlash2 drafter (RadixArk's: 5 layers over the model's hidden states, a "
-            "block of 7 drafts a step, 514 MiB on the last GPU and an 11 MiB context ring per drafting slot) instead of its MTP "
-            "layer; a step verifies those whose chance to stand (and every one before them) pays for its rows, up to mtp_depth "
-            "(best with mtp_min_p 0.2; faster than MTP writing code greedily, slower thinking or sampling: TUNING.md)");
+            "Qwen4 35B A3B and Qwen3.8 27B: draft with the package's DFlash2 drafter (RadixArk's, z-lab's: 5 layers over the "
+            "model's hidden states, a block of 7 drafts a step; on the last GPU 514 MiB and an 11 MiB context ring per drafting "
+            "slot, the 27B's 1.25 GiB and 45 MiB) instead of its MTP layer; a step verifies those whose chance to stand (and "
+            "every one before them) pays for its rows, up to mtp_depth (faster than MTP writing code greedily, not prose; the "
+            "35B's slower thinking or sampling: TUNING.md)");
         add("mtp_streams", "0", "drain", "Model and server", "int", "",
             "drafts only while at most this many streams run (QFN's and DeepSeek's drafts pay at light load; under load their GPUs are "
-            "better used without), and that many slots keep a second state buffer (DSF: every slot may draft; 0: auto: 8, a dense "
-            "model and Inkling 64, every load)");
+            "better used without), and that many slots keep what undoes a rejected draft: QFN's a second state buffer, a dense "
+            "model's a log of its drafts (DSF: every slot may draft; 0: auto: 8, a dense model and Inkling 64, every load)");
         add("mtp_depth", "0", "restart", "Model and server", "int", "",
             "MTP drafts a step at most (QFN and the dense models, with a draft vocabulary; up to 4): the MTP layer runs again on its "
-            "own output for each further draft, which runs while the draft head is at least mtp_min_p sure of it; a chain slot "
-            "(mtp_chain_streams) keeps a state buffer more per draft, the last GPU the draft vocabulary's embeddings (545 MiB "
-            "for QFN, twice that for the 27B). With dflash: the DFlash2 drafts a step verifies at most (up to 7). 0: auto, MTP 1, "
-            "DFlash2 7");
+            "own output for each further draft, which runs while the draft head is at least mtp_min_p sure of it; a QFN chain "
+            "slot (mtp_chain_streams) keeps a state buffer more per draft, a dense model's drafting slot 4 MiB (the 27B); the draft "
+            "vocabulary's embeddings take 545 MiB on the last GPU for QFN, 1 GiB of RAM for the 27B. With dflash: the DFlash2 drafts a "
+            "step verifies at most (up to 7). 0: auto, MTP 1, DFlash2 7");
         add("mtp_chain_streams", "0", "drain", "Model and server", "int", "",
             "verify more than a stream's first draft (chained MTP drafts with mtp_depth above 1, DFlash2's, copied ones) only "
-            "while at most this many streams run, and only in the first this many slots, which keep a state buffer per draft "
-            "(the other drafting slots two); otherwise a step verifies a stream's first draft alone (the extra rows pay at "
+            "while at most this many streams run, and with QFN only in the first this many slots, which keep a state buffer per "
+            "draft (the other drafting slots two); otherwise a step verifies a stream's first draft alone (the extra rows pay at "
             "light load; 0: auto: QFN 4 with mtp_depth above 1 or dflash, else 1; a dense model 16)");
-        add("mtp_min_p", "0.5", "restart", "Model and server", "str", "",
+        add("mtp_min_p", "0", "restart", "Model and server", "str", "",
             "the draft head's probability a chained MTP draft needs to run (mtp_depth above 1); DSF, Inkling and dflash: the "
             "chance that a draft and every one before it stand, for it to run (DeepSeek's by DSpark's confidence head, Inkling's "
-            "and DFlash2's by how often drafts of its probability stood; Inkling's default 0.3)");
+            "and DFlash2's by how often drafts of its probability stood). 0: auto, 0.5, DFlash2 0.2, Inkling 0.3");
         add("copy_drafts", "7", "restart", "Model and server", "int", "",
             "Qwen3.8 Flash Next and Qwen4 35B A3B: up to this many drafts a step copied from the stream's own context (the "
             "prompt and its output so far: what followed the longest earlier match of its last tokens), in place of the "
@@ -166,7 +175,7 @@ struct Config {
             "Qwen3.8 Flash Next: its MTP layer's bf16 matrices as Q8_0 copies (half their bytes; the drafts may change, the "
             "output does not: every draft is verified)");
         add("sample_candidates", "1", "restart", "Model and server", "bool", "",
-            "QFN: when every sampled row of a step samples from its best 256 logits with nothing adjusting them (greedy, or top_k "
+            "QFN and the dense models: when every sampled row of a step samples from its best 256 logits with nothing adjusting them (greedy, or top_k "
             "1-256, no penalties or bias), the GPU picks each row's candidates and only those cross PCIe (the same samples)");
         add("mtp_head_q4", "0", "restart", "Model and server", "bool", "",
             "QFN: the MTP draft head (the draft vocabulary's rows of the lm head) as a Q4_0 copy (two thirds of its bytes; the "
@@ -204,23 +213,24 @@ struct Config {
         add("direct_io", "1", "restart", "Caches", "bool", "",
             "read the model files and read / write the KV disk cache bypassing the OS file cache, so only the caches below hold data in "
             "RAM");
-        add("expert_dram_mib", "16384", "live", "Caches", "int", "",
+        add("expert_dram_mib", "-1", "live", "Caches", "int", "",
             "DRAM cache of expert bundles, MiB in all, split evenly over CPU domains (CPU policy: a prompt's misses evict the lowest DRAM "
             "scores, decode's the least recent, and a promotion's demoted expert comes back from the GPU); expert_host_copies also retains "
             "uploaded experts here (0: read misses from the file; -1: auto, every CPU expert as far as RAM allows beside the other "
-            "caches and a reserve of an eighth of RAM, at least 16 GiB: DSF's default; ignored with expert_preload_all)");
-        add("ngram_dram_mib", "4096", "restart", "Caches", "int", "",
-            "DRAM cache of n-gram table rows, MiB (0: read from the file every time); with a preload and room for the whole table, the "
-            "table itself");
+            "caches and a reserve of an eighth of RAM, at least 16 GiB or a quarter of a smaller RAM; ignored with expert_preload_all)");
+        add("ngram_dram_mib", "-1", "restart", "Caches", "int", "",
+            "DRAM cache of n-gram table rows, MiB (0: read from the file every time; -1: auto, 1/32 of RAM, 512 to 4096); with a preload "
+            "and room for the whole table, the table itself");
         add("preload", "background", "restart", "Caches", "choice", "off,background,wait",
             "fill the expert DRAM cache and the n-gram table if it fits whole (background: while serving with CPU policy; upload/hybrid "
             "wait; wait: before serving); expert_preload_all always waits independently");
         add("cpu_domains", "numa", "restart", "Caches", "choice", "numa,l3,one",
             "each layer's CPU experts dealt over CPU domains (expert mod domains), each with its workers and DRAM cache: one per NUMA "
             "node, one per L3 cache (a Ryzen's CCDs), or one");
-        add("kv_dram_mib", "4096", "live", "Caches", "int", "",
+        add("kv_dram_mib", "-1", "live", "Caches", "int", "",
             "DRAM LRU of stream snapshots (recurrent state and KV pages at the end of a prompt or a stream; a KV page is stored once "
-            "for every snapshot that shares it), MiB; a request that starts with a snapshot's tokens resumes there");
+            "for every snapshot that shares it), MiB; a request that starts with a snapshot's tokens resumes there (-1: auto, 1/16 of "
+            "RAM, 1024 to 16384)");
         add("kv_dir", "", "restart", "Caches", "str", "",
             "folder of the KV disk cache, a file per snapshot and per KV page, safe to delete at any time (empty: flashbang-kv in the "
             "temp folder)");
@@ -238,9 +248,13 @@ struct Config {
         add("reasoning_budget_levels", "25,50,75", "live", "Chat", "list", "",
             "custom: the reasoning budget at low, medium and high reasoning effort, percent of the output limit");
 
-        // a model's memory layout and scheduling shape: what suits one does not suit another (its layers, its KV page)
-        for (const char* k : { "split", "vram_limit_mib", "reserve_mib", "expert_mib", "slots", "kv_pages", "waves", "stage0_waves",
-                               "graphs", "mtp_streams", "mtp_chain_streams" })
+        // what describes the model rather than the machine or the clients: its GPUs and memory, formats, drafts and images
+        // (the Model page; the rest is the Settings page's)
+        for (const char* k : { "gpus", "head_gpu", "split", "vram_limit_mib", "reserve_mib", "expert_mib", "slots", "context", "yarn_factor",
+                               "yarn_original", "kv_pages", "state_format", "residual_format", "kv_format", "waves", "stage0_waves", "graphs",
+                               "mtp", "dflash", "mtp_streams", "mtp_depth", "mtp_chain_streams", "mtp_min_p", "copy_drafts", "mtp_expert_mib",
+                               "mtp_q8", "mtp_head_q4", "vision", "vision_max_tokens", "vision_gpu", "expert_policy", "expert_preload_all",
+                               "expert_dram_mib", "ngram_dram_mib", "preload" })
             find(k)->per_model = true;
     }
 
@@ -358,6 +372,19 @@ struct Config {
         return true;
     }
 
+    void started() {
+        for (auto& s : all)
+            s.run = s.val;
+    }
+
+    // the settings that wait for a restart: changed since the start and not changed back (drain: those wait too)
+    void pending(bool drain) {
+        restart.clear();
+        for (auto& s : all)
+            if (s.val != s.run && (s.cls == "restart" || (drain && s.cls == "drain")))
+                restart.push_back(s.key);
+    }
+
     // "key: value" lines, # comments; "id:" alone starts model id's section, its lines indented
     void load() {
         std::ifstream f(path);
@@ -380,6 +407,13 @@ struct Config {
             if (!indented)
                 sec.clear();
             Setting* p = find(k);
+            if (k == "gpus" && v.find('[') == string::npos) {   // a bare number is a count: the first that many
+                const int n = atoi(v.c_str());
+                v.clear();
+                for (int i = 0; i < n; i++)
+                    v += (i ? "," : "") + to_string(i);
+            }
+
             if (!indented && !p && v.find_first_not_of(" \t") == string::npos)
                 sec = k;
             else if (p && sec.empty())
@@ -431,7 +465,7 @@ struct Config {
              "# a setting for one run. live: the next step uses it; drain: applied when nothing is in flight (memory is\n"
              "# rebuilt, running sequences are prefilled again); restart: the engine restarts. A setting at its default is\n"
              "# written commented out, so a new default reaches it. A model's own values go in its section at the end\n"
-             "# (qfn, 27b, 9b: model/models.h): the UI saves the per-model settings there for the model it runs.\n";
+             "# (qfn, 27b, 9b: model/models.h): the UI's Model page saves the per-model settings there for the model it runs.\n";
         string g;
         for (auto& s : all) {
             if (s.group != g)
@@ -473,7 +507,7 @@ struct Config {
         string j = "{\"path\":\"" + esc(path) + "\",\"model\":\"" + model + "\",\"restart\":[";
         for (size_t i = 0; i < restart.size(); i++)
             j += (i ? ",\"" : "\"") + restart[i] + "\"";
-        j += "],\"items\":[";
+        j += "],\"applied\":" + to_string(applied) + ",\"items\":[";
         for (size_t i = 0; i < all.size(); i++) {
             const Setting& s = all[i];
             j += string(i ? "," : "") + "{\"key\":\"" + s.key + "\",\"value\":\"" + esc(s.val) + "\",\"default\":\"" + esc(s.def) +

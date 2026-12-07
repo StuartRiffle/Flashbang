@@ -20,13 +20,14 @@ context: 262144          # the model's native context
 residual_format: bf16
 ngram_dram_mib: 1024
 kv_dram_mib: 16384
+expert_dram_mib: 16384
 qfn:
   split: [20]            # once the fastest for a single stream
   vram_limit_mib: [20288, 22464]
   reserve_mib: [1088, 640]
 ```
 
-Nothing here is unreasonable on its own: the model's full context, the default 16 GiB DRAM cache for experts, a
+Nothing here is unreasonable on its own: the model's full context, a 16 GiB DRAM cache for experts, a
 layer split that won a single-stream sweep once. The speed test says **83 tok/s** for one stream and **422 tok/s**
 for 32.
 
@@ -46,7 +47,7 @@ for 32.
 
 A step runs GPU0's layers, then GPU1's, so the GPUs form a pipeline that moves at the pace of its slower stage. With
 layers 0–19 on the 4090 and 20–47, the lm head and the MTP layer on the 3090, the slower card has the larger half.
-**Snapshot** (top right) writes the last second to `snap\snap-<time>.csv`, and `tool\trace.py` puts numbers on it:
+`curl -X POST http://127.0.0.1:11434/snapshot` records a second to `snap\snap-<time>.csv`, and `tool\trace.py` puts numbers on it:
 
 ```
 python tool\trace.py summary snap\snap-<time>.csv
@@ -85,7 +86,7 @@ So: under load, the 3090 sets the pace; for one stream, GPU0 waits on CPU expert
 
 ### 3.1 Move layers to the 4090
 
-`split` (Settings, GPUs, Layer split; it takes effect when the engine restarts) is the first layer of GPU1. The
+`split` (Model, Layer split; it takes effect when the engine restarts) is the first layer of GPU1. The
 automatic split (Auto) would give the 4090 28 layers, from a GEMV benchmark at startup that counts the head as one
 and a half layers. Try two more: `split 30` (section 5 sweeps the others).
 
@@ -117,7 +118,7 @@ against 12.0 for 20 before. The bottleneck moved from the 3090 to the 4090's exp
 ### 3.2 A context the work needs
 
 `context` reserves enough KV pages for one sequence of that length: 2048 pages for 262144 tokens, 8.5 GiB across the
-two GPUs, while the 32 streams here use about 130. At 131072 tokens (Memory, Context tokens; restart) the
+two GPUs, while the 32 streams here use about 130. At 131072 tokens (Model, Context; restart) the
 reservation halves, and the expert caches grow by 4.5 GiB:
 
 | | 1 stream | 32 streams |
@@ -128,10 +129,8 @@ reservation halves, and the expert caches grow by 4.5 GiB:
 ### 3.3 Experts in RAM
 
 The disk reads are left. The System RAM bar in the first Memory picture: a 16 GiB expert DRAM cache with 72 GiB of
-RAM free. Memory, Experts in DRAM, **Preload all** (`expert_preload_all`; restart) loads all 47 GiB of experts into
+RAM free. Model, Experts in RAM, **All** (`expert_preload_all`; restart) loads all 47 GiB of experts into
 RAM at startup, about 10 s from this drive, so a miss never waits for the drive.
-
-![Memory configuration before and after](img/memory-config.png)
 
 | | 1 stream | 32 streams |
 |---|---|---|
