@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-07
+
 ### Changed
 
 - Qwen4 35B A3B: the packages have Qwen's new MTP layer ("Update MTP weights (1207)"), whose second and third drafts stand
