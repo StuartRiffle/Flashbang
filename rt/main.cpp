@@ -1159,16 +1159,24 @@ int main(int argc, char** argv) {
         }
     }
 
-    // the MTP chain (QFN and dense models): its drafts' embeddings are the draft vocabulary's rows. By default only the 27B's:
-    // the 9B's steps are too short for its passes
+    // the MTP chain (QFN and dense models): its drafts' embeddings are the draft vocabulary's rows. By default the 27B's (the
+    // 9B's steps are too short for its passes), and that of a package whose MTP layer is good for it (flashbang.mtp_depth)
+    // from 14000 MiB of VRAM on: with less the embeddings cost too many resident experts
     const int depth = cfg.i("mtp_depth");   // (0: auto)
-    qfn::mtp_depth = has_mtp && !dvoc.empty() ? std::clamp(depth > 0 ? depth : dense && dn::NL >= 64 ? 3 : 1, 1, 4) : has_df ? depth > 0 ? std::min(depth, dfl::BS - 1) : dfl::BS - 1 : 1;
+    size_t vram_mib = 0;
+    for (int d = 0; d < ndev; d++) {
+        const int lim = vram_limit.empty() ? 0 : d < (int)vram_limit.size() ? vram_limit[d] : vram_limit.back();
+        vram_mib += std::min(gpu_info(gperm[d]).total >> 20, lim > 0 ? (size_t)lim : SIZE_MAX);
+    }
+    const bool deep = tc.model.hp.count("flashbang.mtp_depth") && vram_mib >= 14000;
+    const int auto_depth = deep ? (int)tc.model.hpi("flashbang.mtp_depth") : dense && dn::NL >= 64 ? 3 : 1;
+    qfn::mtp_depth = has_mtp && !dvoc.empty() ? std::clamp(depth > 0 ? depth : auto_depth, 1, 4) : has_df ? depth > 0 ? std::min(depth, dfl::BS - 1) : dfl::BS - 1 : 1;
     qfn::dflash = has_df;
     qfn::mtp_min_p = (float)atof(cfg.s("mtp_min_p").c_str());
     if (qfn::mtp_min_p <= 0)
         qfn::mtp_min_p = has_df ? 0.2f : 0.5f;
     auto set_chain = [&] {
-        qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? has_df ? 16 : 8 : qfn::mtp_depth > 1 ? 4 : 1;
+        qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? has_df ? 16 : 8 : (has_df || depth > 1) && qfn::mtp_depth > 1 ? 4 : 1;
     };
     set_chain();
     qfn::sample_cands = cfg.b("sample_candidates");
@@ -2118,7 +2126,7 @@ int main(int argc, char** argv) {
                              ",\"kv_token_bytes\":" + to_string(kvtb) + ",\"kv_format\":\"" + kv_name(kvt) +
                              "\",\"state_bytes\":" + to_string(st) + ",\"gpus\":" + to_string(ndev) + ",\"bounds\":[" + bounds + "]" +
                              ",\"vision\":" + to_string(vis_bytes ? venc.max_tok : 0) +
-                             ",\"mtp_streams\":" + to_string(has_mtp || has_df ? mtp_streams() : 0) + ",\"dflash\":" + to_string(!dfm.empty()) +
+                             ",\"mtp_streams\":" + to_string(has_mtp || has_df ? mtp_streams() : 0) + ",\"mtp_auto\":" + to_string(auto_depth) + ",\"dflash\":" + to_string(!dfm.empty()) +
                              ",\"model\":\"" +
                              std::filesystem::absolute(manifest).generic_string() + "\"";
         string j = hello_json(mode, extra + memory_info + tensor_info);

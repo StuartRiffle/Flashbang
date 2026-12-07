@@ -115,10 +115,11 @@ def spans(size, shape):   # a tensor's entries: (start, bytes), whole rows of at
     return [(a, min(step, size - a)) for a in range(0, size, step)]
 
 
-def add_group(z, paths, group, hashes, prefix="", borrowed=()):
+def add_group(z, paths, group, hashes, prefix="", borrowed=(), hp={}):
     # prefix: before every tensor name of the group (DSF's DSpark drafter, whose names are its own blk.0 .. blk.2);
-    # borrowed: shards of another set standing in for one of this set's (a source's "replaces")
-    lines = ["root ."]
+    # borrowed: shards of another set standing in for one of this set's (a source's "replaces"); hp: the recipe's own
+    # (flashbang.mtp_depth: the MTP drafts a step its layer is good for)
+    lines = ["root .", *(f"hp {k} {v}" for k, v in hp.items())]
     names = set()
     template = None
     for index, path in enumerate(paths):
@@ -341,7 +342,8 @@ def build(key, args):
         hashes = {}
         with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
             for group, paths in groups.items():
-                template = add_group(z, paths, group, hashes, recipe[group].get("prefix", "") if group == "mtp" else "", borrowed)
+                template = add_group(z, paths, group, hashes, recipe[group].get("prefix", "") if group == "mtp" else "", borrowed,
+                                     recipe.get("hp", {}) if group == "text" else {})
                 if group == "text" and recipe.get("gguf_template"):
                     if not template:
                         raise ValueError("GGUF has no chat template")

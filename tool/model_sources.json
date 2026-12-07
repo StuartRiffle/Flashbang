@@ -156,15 +156,18 @@
       "model": "35b",
       "quant": "Q2",
       "name": "Qwen-4-35B-A3B-Q2",
+      "hp": {
+        "flashbang.mtp_depth": 3
+      },
       "text": [
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/baa46a43ed24a6d0a8f058087cab2cae7f4e84cd/UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
           "name": "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
-          "sha256": "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc",
+          "sha256": "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4",
           "size": 14020075616
         },
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/baa46a43ed24a6d0a8f058087cab2cae7f4e84cd/UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf",
           "name": "Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf",
           "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
           "size": 11520258240
@@ -172,7 +175,7 @@
       ],
       "vision": [
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/baa46a43ed24a6d0a8f058087cab2cae7f4e84cd/mmproj-BF16.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/mmproj-BF16.gguf",
           "name": "mmproj-BF16.gguf",
           "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
           "size": 902822144
@@ -222,15 +225,18 @@
       "model": "35b",
       "quant": "Q3",
       "name": "Qwen-4-35B-A3B-Q3",
+      "hp": {
+        "flashbang.mtp_depth": 3
+      },
       "text": [
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/baa46a43ed24a6d0a8f058087cab2cae7f4e84cd/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
           "name": "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
-          "sha256": "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967",
+          "sha256": "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810",
           "size": 19360743520
         },
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/baa46a43ed24a6d0a8f058087cab2cae7f4e84cd/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
           "name": "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
           "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
           "size": 11520258240
@@ -238,7 +244,7 @@
       ],
       "vision": [
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/baa46a43ed24a6d0a8f058087cab2cae7f4e84cd/mmproj-BF16.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/mmproj-BF16.gguf",
           "name": "mmproj-BF16.gguf",
           "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
           "size": 902822144
@@ -288,15 +294,18 @@
       "model": "35b",
       "quant": "Q4",
       "name": "Qwen-4-35B-A3B-Q4",
+      "hp": {
+        "flashbang.mtp_depth": 3
+      },
       "text": [
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/baa46a43ed24a6d0a8f058087cab2cae7f4e84cd/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
           "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
-          "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+          "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
           "size": 24719106144
         },
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/baa46a43ed24a6d0a8f058087cab2cae7f4e84cd/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
           "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
           "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
           "size": 11520258240
@@ -304,7 +313,7 @@
       ],
       "vision": [
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/baa46a43ed24a6d0a8f058087cab2cae7f4e84cd/mmproj-BF16.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/mmproj-BF16.gguf",
           "name": "mmproj-BF16.gguf",
           "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
           "size": 902822144
@@ -354,15 +363,18 @@
       "model": "35b",
       "quant": "Q6",
       "name": "Qwen-4-35B-A3B-Q6",
+      "hp": {
+        "flashbang.mtp_depth": 3
+      },
       "text": [
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
           "name": "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
-          "sha256": "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+          "sha256": "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33",
           "size": 30450999392
         },
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
           "name": "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
           "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
           "size": 21760487616
@@ -370,7 +382,7 @@
       ],
       "vision": [
         {
-          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/baa46a43ed24a6d0a8f058087cab2cae7f4e84cd/mmproj-BF16.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/mmproj-BF16.gguf",
           "name": "mmproj-BF16.gguf",
           "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
           "size": 902822144

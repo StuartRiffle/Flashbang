@@ -59,7 +59,8 @@ export function settings() {
   const qfn = () => kind() === "qfn";
   const experts = () => qfn() || kind() === "dsf";   // a model whose experts may run on the CPU
   const dense = () => kind() === "dense";
-  const chain = () => (!dense() ? 4 : val("dflash") === "1" ? 16 : 8);   // mtp_chain_streams' automatic value
+  const depth = () => h().mtp_auto || (cfg.model === "27b" ? 3 : 1);   // mtp_depth's automatic value without DFlash2
+  const chain = () => (dense() ? (val("dflash") === "1" ? 16 : 8) : val("dflash") === "1" || +val("mtp_depth") > 1 ? 4 : 1);   // mtp_chain_streams'
   const gpus = () => st.sys?.gpus || [];
   const devices = () => h().memory?.devices || [];
   const ngpu = () => h().gpus || 1;
@@ -496,9 +497,9 @@ export function settings() {
     ["Drafting", "mtp", [
       ["mtp_streams", "Draft up to", (it) => auto(it, { min: 1, max: 64, cur: h().mtp_streams || 8, now: true, fmt: (n) => `${n} streams` }),
         "Drafting stops above this many running streams (under load the GPUs do better without), and that many slots keep what undoes a rejected draft. Auto: 8; dense models and Inkling draft at every load."],
-      ["mtp_depth", "Drafts a step", (it) => auto(it, { min: 1, max: val("dflash") === "1" ? 7 : 4, cur: val("dflash") === "1" ? 7 : cfg.model === "27b" ? 3 : 1, fmt: (n) => `${n} draft${n > 1 ? "s" : ""}` }),
-        `The MTP layer runs again on its own output for each draft after the first. Auto: ${cfg.model === "27b" ? 3 : 1}, DFlash2 7.`, () => qfn() || dense()],
-      ["mtp_chain_streams", "Longer drafts up to", (it) => auto(it, { min: 1, max: 64, cur: chain(), fmt: (n) => `${n} streams` }),
+      ["mtp_depth", "Drafts a step", (it) => auto(it, { min: 1, max: val("dflash") === "1" ? 7 : 4, cur: val("dflash") === "1" ? 7 : depth(), fmt: (n) => `${n} draft${n > 1 ? "s" : ""}` }),
+        `The MTP layer runs again on its own output for each draft after the first. Auto: ${depth()}, DFlash2 7.`, () => qfn() || dense()],
+      ["mtp_chain_streams", "Longer drafts up to", (it) => auto(it, { min: 1, max: 64, cur: chain(), fmt: (n) => `${n} stream${n > 1 ? "s" : ""}` }),
         `More than one draft a stream is checked only while at most this many run${dense() ? "" : "; each such slot keeps a state buffer per draft"}. Auto: ${chain()}.`, () => qfn() || dense()],
       ["mtp_min_p", "Least chance of a draft", (it) => auto(it, { min: 0.05, max: 0.95, step: 0.05, cur: +it.default || (val("dflash") === "1" ? 0.2 : 0.5), fmt: (n) => `${Math.round(100 * n)}%` }),
         "How likely a draft after the first must be to be tried. Auto: 50%, DFlash2 20%, Inkling 30%."],

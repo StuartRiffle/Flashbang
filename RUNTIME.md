@@ -131,19 +131,18 @@ repeats what came before (code being edited, quoted tool output). Each trigram o
 positions it ends at. After sampling next, the trigram of the last two tokens and next finds earlier occurrences; the
 one whose match reaches furthest back (up to 64 tokens) wins, and the tokens that followed it (running on into the copy
 itself, so periodic text repeats) are up to `copy_drafts` drafts in a chain slot while chains run (at most
-`mtp_chain_streams` streams), else one (with MTP depth 1 the auto `mtp_chain_streams` is 1: a chain slot's buffers
-cost resident experts, and the copies pay only at light load). Their chances to stand are learned per bin (the
-match's length: 3, 4-5, 6-9, 10-17, 18-33, 34+ tokens; whether the first copied draft is the drafter's) and draft
-index, as the share that stood of those a step's samples reached, verified or not: a draft reached (every one before
-it equal to its row's sample) stands where it equals its own row's sample, so copies not chosen are measured too and a
-bin that looks poor can recover. The prior is worth four (60% for matches under 10 tokens, then 90, 95, 98%), and
-each decode step every count gives up 1% to it: the last hundred or so steps decide a bin and index, and one not
-reached for a few hundred steps is back near its prior, so no calibration outlives the work that made it. They
-replace the drafter's where they are expected
-to bring more tokens a millisecond under the planner's step cost a + b rows (section 5), in a step of m sequences like
-this one: (1 + the chances of the drafts verified) / (a / m + b (1 + drafts)), at the best number of copied drafts (one
-at least) against the drafter's (MTP's all verified, each standing as often as its first would, which every step's
-first sample tells; DFlash2's best prefix). The conductor verifies them as DFlash2's.
+`mtp_chain_streams` streams), else one (unless `mtp_depth` is set above 1 the auto `mtp_chain_streams` is 1 with MTP: a
+chain slot's buffers cost resident experts, and the copies pay only at light load). Their chances to stand are learned
+per bin (the match's length: 3, 4-5, 6-9, 10-17, 18-33, 34+ tokens; whether the first copied draft is the drafter's) and
+draft index, as the share that stood of those a step's samples reached, verified or not: a draft reached (every one
+before it equal to its row's sample) stands where it equals its own row's sample, so copies not chosen are measured too
+and a bin that looks poor can recover. The prior is worth four (60% for matches under 10 tokens, then 90, 95, 98%), and
+each decode step every count gives up 1% to it: the last hundred or so steps decide a bin and index, and one not reached
+for a few hundred steps is back near its prior, so no calibration outlives the work that made it. They replace the
+drafter's where they are expected to bring more tokens a millisecond under the planner's step cost a + b rows (section
+5), in a step of m sequences like this one: (1 + the chances of the drafts verified) / (a / m + b (1 + drafts)), at the
+best number of copied drafts (one at least) against the drafter's (MTP's all verified, each standing as often as its
+first would, which every step's first sample tells; DFlash2's best prefix). The conductor verifies them as DFlash2's.
 
 Sizes that drive the design: dense weights 3.4 GiB; routed experts 46.8 GiB (1.4-2.5 MiB per expert per layer, one
 format per layer); n-gram table 26.8 GiB (90 B rows, 16 a token); GDN state 113 MiB a sequence in f32 (57 in bf16),
@@ -476,17 +475,18 @@ loop:
   pass itself costs d (its time is measured and kept out of the fit): a wave of n decoding sequences runs it while
   n (1 + g) / (a + b n (1 + k) + d) > n / (a + b n), with g the chance-weighted drafts a step verifies per sequence
   (what it expects to keep) and k their number, averaged; when it does not pay, one pass in 64 refreshes g and k.
-- **MTP chain** (`mtp_depth` > 1: the 27B's default, 3; else opt-in): the MTP pass runs the layer again on its own draft
-  rows' output (QFN's residual; a dense model's after the head's norm, which is what vLLM's qwen3_5_mtp feeds back) and
-  their drafts' embeddings (the draft vocabulary's rows of `token_embd` in bf16: QFN's on the last GPU, a dense model's
-  in pinned host memory, which the GPU reads a 10 KB row a draft from), one position further each time, up to
-  `mtp_depth` drafts; each draft after the first runs only while the draft head's probability is at least `mtp_min_p`. A
-  level whose position its sequence's pages (or the step's attention) do not reach runs at position 0 of a trash page of
-  the MTP KV cache and its draft is dropped. Not with presence or frequency penalties or a reasoning budget that may
-  force a token. QFN's is faster for one stream and slower under load (TUNING.md 2.1). A step verifies the drafts after
-  the first only in a chain slot (a dense model: any drafting slot) while at most `mtp_chain_streams` streams run, and a
-  step with more draft rows than that runs the first level alone. New sequences take the lowest free slot, so the chain
-  slots go first.
+- **MTP chain** (`mtp_depth` > 1: the 27B's default, 3, and that of a QFN package whose manifest has `hp
+  flashbang.mtp_depth` (the 35B's with Qwen's MTP layer of December 7, 3) while one stream runs, from 14000 MiB of VRAM
+  on; else opt-in): the MTP pass runs the layer again on its own draft rows' output (QFN's residual; a dense model's
+  after the head's norm, which is what vLLM's qwen3_5_mtp feeds back) and their drafts' embeddings (the draft
+  vocabulary's rows of `token_embd` in bf16: QFN's on the last GPU, a dense model's in pinned host memory, which the GPU
+  reads a 10 KB row a draft from), one position further each time, up to `mtp_depth` drafts; each draft after the first
+  runs only while the draft head's probability is at least `mtp_min_p`. A level whose position its sequence's pages (or
+  the step's attention) do not reach runs at position 0 of a trash page of the MTP KV cache and its draft is dropped.
+  Not with presence or frequency penalties or a reasoning budget that may force a token. QFN's is faster for one stream
+  and slower under load (TUNING.md 2.1). A step verifies the drafts after the first only in a chain slot (a dense model:
+  any drafting slot) while at most `mtp_chain_streams` streams run, and a step with more draft rows than that runs the
+  first level alone. New sequences take the lowest free slot, so the chain slots go first.
 - **Lighter MTP** (QFN, opt-in, output unchanged: drafts are verified): `mtp_q8` uses Q8_0 copies of Flash Next's MTP
   layer's bf16 matrices (not the K = 320 hyper-connection ones), `mtp_head_q4` a Q4_0 copy of the draft head, both
   made at load from the package. The draft argmax over the vocabulary runs in many blocks a row (`ARGMAX_SCRATCH`).
