@@ -156,6 +156,18 @@ python tool\load.py --n 16                                        the same throu
   depth 1 247 / 231 tok/s aggregate and depth 3 225 / 218 (its state buffers and draft embeddings cost resident
   experts, its rows verify drafts that do not pay under load). Older numbers (4x RTX 4090, before the fix): 123.5
   tok/s fell to 117-119.
+  The 35B's MTP layer of December 7 (Qwen's "Update MTP weights (1207)") drafts better after the first: its packages name 3
+  drafts a step, the default while one stream runs. Q4 on a 3090 at 300 W (through the front end, 160K context, 8 slots, 512
+  greedy tokens, the n-gram table in RAM), tok/s a stream at 1 / 2 / 4 / 8 streams:
+
+  | `mtp_depth`, `mtp_chain_streams` | code | prose |
+  |---|---|---|
+  | 1, 1 | 105.7 / 66.3 / 53.1 / 38.1 | 107.7 / 67.5 / 53.2 / 37.9 |
+  | 3, 1 (the default) | 133.2 / 65.2 / 52.6 / 37.8 | 105.3 / 67.0 / 52.3 / 38.0 |
+  | 3, 4 | 127.6 / 83.1 / 59.8 / 37.2 | 106.7 / 63.3 / 46.9 / 37.7 |
+
+  For several streams of code set `mtp_depth 3` (the auto `mtp_chain_streams` is 4 then). Below 14000 MiB of VRAM the default is
+  1: with 9000 one stream of code gains 5% and prose loses 8% (`misc/qwen-4-35b-a3b-q4-3090.md`).
   Only QFN's first `mtp_chain_streams` slots keep a state buffer per chained draft (a dense model's none), and a step runs
   the chain only for sequences that may verify it. The 27B Q4 through the front end (`tool/bench_api.py`: coding prompts
   of about 1.3K tokens, 512 tokens greedy, automatic sizes, the 3090 at 300 W), tok/s a stream at 1 / 4 / 8 streams: on

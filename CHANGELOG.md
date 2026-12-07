@@ -6,6 +6,16 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Changed
+
+- Qwen4 35B A3B: the packages have Qwen's new MTP layer ("Update MTP weights (1207)"), whose second and third drafts stand
+  more often. With it one stream gets up to 3 drafts a step by default (`mtp_depth`; it was 1) on GPUs with at least 14 GB of
+  VRAM in all: the Q4 on a 3090 at 300 W writes code at 133 tok/s instead of 109, and prose as fast as before. With
+  `mtp_depth 3` set, 2 streams of code run at 83 tok/s each instead of 67 and 4 at 60 instead of 54, prose slower
+  (`misc/qwen-4-35b-a3b-q4-3090.md`). A package downloaded before works as it did; to get the new layer, delete it on the
+  Model page and download it again.
+- `mtp_chain_streams` 0 (auto) is 4 for Flash Next and the 35B only with `mtp_depth` set above 1 or `dflash`, else 1.
+
 ## [0.8.5] - 2026-12-07
 
 ### Changed
