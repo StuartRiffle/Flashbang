@@ -204,7 +204,7 @@ export function streams(host, sub, modes) {
       if (!q && w && !r.ended) {   // waiting for a slot
         icon(r, "queued", 0, 0);
         r.where.textContent = "no slot yet";
-        r.phase.textContent = "queued";
+        r.phase.textContent = st.sys?.engine?.status === "loading" ? "waiting: the model is loading" : "queued";
         r.bar.style.display = "none";
         r.counts.textContent = `${w[1]} prompt · max ${w[2]}`;
         r.rate.textContent = "";

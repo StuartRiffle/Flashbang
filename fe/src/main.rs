@@ -298,7 +298,9 @@ async fn run() -> Result<()> {
                     let detail = if ready {
                         format!("{} active · {} queued · {:.1} ms per step", stats["active"].as_u64().unwrap_or(0),
                             stats["queued"].as_u64().unwrap_or(0), stats["step_ms"].as_f64().unwrap_or(0.))
-                    } else if state["status"] == "loading" { "Loading the model…".into() }
+                    } else if state["status"] == "loading" {
+                        match state["phase"].as_str() { Some(p) if !p.is_empty() => format!("Loading the model: {p}…"), _ => "Loading the model…".into() }
+                    }
                     else if state["status"] == "error" { state["error"].as_str().unwrap_or("").to_owned() }   // the engine's reason
                     else { "Select a model from the tray menu".into() };
                     // the graph's sample: tokens / s, expert cache hits and MTP drafts kept (NaN while they mean nothing)

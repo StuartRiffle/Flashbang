@@ -77,32 +77,43 @@ python tool\load.py --n 16                                        the same throu
   the expert cache. Watch `expert_hit` in the stats and the startup residency line.
 - **CPU experts**: give `expert_dram_mib` room for every CPU expert, or misses read from the file on the critical
   path (about 0.7 ms a bundle from NVMe; `xreads` in the stats counts them). Larger quants (bigger experts) need
-  proportionally more: QFN Q3 on two 24 GB GPUs leaves about 23 GiB of its 47 GiB of experts on the CPU side, more
-  than the default 16 GiB cache holds, and both prefill and decode slow down steadily as the cache shrinks below
-  that. `cpu_domains` partitions the cache by NUMA node or L3.
+  proportionally more: QFN Q3 on two 24 GB GPUs leaves about 21 GiB of its 47 GiB of experts on the CPU side, and both
+  prefill and decode slow down steadily as the cache shrinks below that. The default (-1) holds them all where the RAM
+  allows. `cpu_domains` partitions the cache by NUMA node or L3.
 - **DSF** (DeepSeek V4.1 Flash): its 134 GB of experts (8 - 10 MB bundles) exceed RAM and VRAM together, so the DRAM
   cache never holds every CPU expert and the routing statistics (`expert-stats-dsf.bin` beside the package, saved
   while serving and at the end of a bench) decide what the GPUs and the cache hold: a first start without them
   preloads arbitrary experts: on four RTX 5090s one stream of Q2 decoded 36 tok/s on a first start and 52 with the
-  statistics of the runs before (95% of routings then on the GPUs), Q3 24.5 and 29.8. `expert_dram_mib -1` (its default) takes what the RAM available at the start allows;
-  set a number to leave room for other programs. Its split may only fall at layers 8, 14, 20, 24, 28, 32 or 36 (the startup line
-  says when the benchmark's was moved), so it runs on at most 8 GPUs. Long prompts run the decoder only near their end and their cache points
-  (RUNTIME.md 2.3): a 16K-token prompt's first token in 213 s instead of 343 s (`FB_DSF_FULL_PREFILL=1` runs every
-  layer; same output hash; 4090 + 3090, 5950X, `--mode bench --streams 1 --gen 16 --promote 0 --preload wait`).
-  Prefill is bound by the CPU experts: a 256-token step routes to nearly every expert of every layer, so each step
-  streams most of the CPU-side experts from DRAM. The stats line's `prefill_s` is a 250 ms sample; time long
-  prompts with bench's first-token time. One stream's token waits on a CPU leg in every layer (2-3 misses each):
-  each miss splits over up to 16 workers in panel ranges (as QFN's 10), not the 4 equal chunks its widths allow,
-  and Q2 decoded one stream at 12.0 tok/s instead of 8.2 (4090 + 3090, 5950X, chat completions of 3 x 300 tokens,
-  greedy, `--mtp 0 --preload wait`; the same goldens bit for bit); `trace.py layers --decode` shows the wait.
-- **Expert policy**: `cpu` (default) is best for decode. `upload` moves long prefills to the GPU at the cost of
-  transfers and changing residency; `hybrid` uploads only for steps with long prompt segments;
-  `expert_host_copies` avoids eviction copies at a RAM cost. Measure decode and prefill separately when changing it.
+  statistics of the runs before (95% of routings then on the GPUs), Q3 24.5 and 29.8. `expert_dram_mib -1` (the
+  default) takes what the RAM available at the start allows; set a number to leave room for other programs. Its split
+  may only fall at layers 8, 14, 20, 24, 28, 32 or 36 (the startup line says when the benchmark's was moved), so it
+  runs on at most 8 GPUs. Long prompts run the decoder only near their end and their cache points (RUNTIME.md 2.3): a
+  16K-token prompt's first token in 213 s instead of 343 s (`FB_DSF_FULL_PREFILL=1` runs every layer; same output
+  hash; 4090 + 3090, 5950X, `--mode bench --streams 1 --gen 16 --promote 0 --preload wait`). Prefill is bound by the
+  CPU experts: a 256-token step routes to nearly every expert of every layer, so each step streams most of the
+  CPU-side experts from DRAM. The stats line's `prefill_s` is a 250 ms sample; time long prompts with bench's
+  first-token time. One stream's token waits on a CPU leg in every layer (2-3 misses each): each miss splits over up
+  to 16 workers in panel ranges (as QFN's 10), not the 4 equal chunks its widths allow, and Q2 decoded one stream at
+  12.0 tok/s instead of 8.2 (4090 + 3090, 5950X, chat completions of 3 x 300 tokens, greedy, `--mtp 0 --preload wait`;
+  the same goldens bit for bit); `trace.py layers --decode` shows the wait.
+- **Expert policy**: `cpu` (default) was fastest in the four cases below, so the others are only in the file and on the
+  command line. Tokens a second in all, then seconds to the first token (4090 + 3090, 5950X, `--mode bench --gen 256
+  --expert-preload-all 1 --preload wait --reserve-mib 2048,1024`, the 35B with `--expert-mib 4000` so that experts
+  miss):
+
+  | | Flash Next Q3, an 8103-token prompt | four of 1.2K | 35B Q4, an 8103-token prompt | four of 1.2K |
+  |---|---|---|---|---|
+  | `cpu` | 25.8, 6.7 s | 125.8, 3.1 s | 17.8, 10.3 s | 90.3, 5.6 s |
+  | `upload` | 15.9, 12.7 s | 74.3, 7.4 s | 9.6, 22.2 s | 41.1, 13.0 s |
+  | `hybrid` | 15.3, 12.6 s | 70.0, 7.5 s | 9.1, 22.1 s | 43.6, 13.1 s |
+  | `hybrid`, `expert_upload_rows 4` | 23.2, 6.6 s | 106.2, 3.2 s | 15.2, 12.1 s | 60.4, 7.9 s |
+
+  A machine with a slow CPU and a fast bus may differ: measure prefill and decode separately.
 - **Layer split**: by default proportional to a startup GEMV benchmark (the slower stage sets the pace under load).
-  `split` overrides it; `trace.py steps` shows each GPU's busy time per step. The automatic split does not account
-  for KV memory at very long contexts. It is a per-model setting (RUNTIME.md 10): the best split follows the
-  model's layers and, for QFN, its expert cache. Sweep it at 1 and 16 streams, and pin it per model for repeatable
-  runs (the automatic one can move by a layer or two between starts).
+  `split` overrides it; `trace.py steps` shows each GPU's busy time per step. The automatic split moves layers only
+  where the model would not fit otherwise (RUNTIME.md 6.1). It is a per-model setting (RUNTIME.md 10): the best split
+  follows the model's layers and, for QFN, its expert cache. Sweep it at 1 and 16 streams, and pin it per model for
+  repeatable runs (the automatic one can move by a layer or two between starts).
 - **Waves**: two per GPU when CPU legs leave gaps, one otherwise; DSF four in all, for one stream: on four 4090s (Q2),
   four waves decode one stream at 9.0 tok/s and eight at 7.3 (each wave's workspaces cost resident experts), while
   eight carry 8 streams at 54 tok/s and four at 39 (32 streams: 133 and 127). `--waves 8` there for parallel agents;
@@ -110,6 +121,11 @@ python tool\load.py --n 16                                        the same throu
   every count: Q2 175 / 335 tok/s at 8 / 32 streams against 121 / 248, Q3 99 / 148 against 58 / 44. More waves add weight reads; a count that
   is not a multiple of the GPUs convoys. `stage0_waves` bounds how many enter the first GPU at once. Sweep both on
   new hardware.
+- **Context and KV cache**: where every expert is resident they cost nothing; where some run on the CPU, each KV page takes
+  resident experts. Flash Next Q3 on a 4090 + 3090 with the automatic sizes (128K tokens of context) against 32K and 1536
+  tokens a stream, tok/s in all at 1 / 4 / 16 streams: 57 / 108 / 138 against 61 / 120 / 158 (`--mode bench --gen 256
+  --preload wait`, prompts of about 1.2K tokens, the mean of two runs; `reserve_mib` differs too). With short prompts
+  `--context 32768` gets that back.
 - **MTP**: drafts pay while the GPUs have slack (light load) and cost VRAM (the layer, the draft head, second state
   buffers). `mtp_streams` sets the cutoff; `--mtp 0` for throughput-only serving. A dense model drafts at every load
   by default (64): with the 32-row tiles below its verify rows are cheap. The 9B Q3 on a 4090 + 3090 (`bench --gen
@@ -127,12 +143,11 @@ python tool\load.py --n 16                                        the same throu
   depth 1 247 / 231 tok/s aggregate and depth 3 225 / 218 (its state buffers and draft embeddings cost resident
   experts, its rows verify drafts that do not pay under load). Older numbers (4x RTX 4090, before the fix): 123.5
   tok/s fell to 117-119.
-  Only the first `mtp_chain_streams` slots keep a state buffer per chained draft, and a step runs the chain only for
-  sequences that may verify it. The 27B Q4 on a 4090 + 3090 through the front end (`tool/bench_api.py`: coding
+  Only QFN's first `mtp_chain_streams` slots keep a state buffer per chained draft (a dense model's none), and a step runs the
+  chain only for sequences that may verify it. The 27B Q4 on a 4090 + 3090 through the front end (`tool/bench_api.py`: coding
   prompts of about 1.3K tokens, 512 tokens greedy, tok/s while every stream decodes, 1 / 2 / 4 / 8 / 16 / 32 streams,
-  `mtp_streams 64`): depth 1 69 / 123 / 226 / 271 / 603 / 930, depth 3 84 / 154 / 252 / 429 / 687 / 923. With four
-  buffers in every drafting slot it fit 26 slots instead of 37 and 32 streams ran 690 tok/s; with the chain's passes
-  run for every drafting stream, 814. QFN Q3 the same way (`waves 2`, its split and limits pinned): depth 1 93 / 144 /
+  `mtp_streams 64`): depth 1 69 / 123 / 226 / 271 / 603 / 930, depth 3 84 / 154 / 252 / 429 / 687 / 923. With the
+  chain's passes run for every drafting stream, 32 streams ran 814. QFN Q3 the same way (`waves 2`, its split and limits pinned): depth 1 93 / 144 /
   221 / 303 / 346 / 386, depth 3 119 / 168 / 246 / 301 / 327 / 360 (its draft embeddings cost resident experts).
   `mtp_q8` / `mtp_head_q4` cut the MTP pass about a fifth (0.72 -> 0.57 ms on a 3090, one row) without changing the
   output; the Q4_0 head may draft slightly worse.
@@ -178,6 +193,13 @@ python tool\load.py --n 16                                        the same throu
   tokens, about three quarters of them thinking) MTP depth 1 was faster overall, 56.1 / 94.5 / 169.7 tok/s against
   DFlash2's 54.2 / 87.4 / 137.0 (8 GB Q4, 12 GB Q3, 20 GB Q2); DFlash2 still led on the answers (code), 58.3 / 98.0 /
   202.6 against 56.9 / 95.0 / 181.2.
+  The 27B's (`tool/dflash_ref.py` over a dump of 44 blocks: the engine's drafts are the reference's in all of them for the
+  first and 84% for all seven, 2.4 of 7 kept): the Q4 on one RTX 3090 at 300 W (through the front end, 160K context, KV in
+  e4m3, 8 slots, no vision, 512 greedy tokens; `misc/qwen-3.8-27b-q4-3090.md`), tok/s a stream at 1 / 2 / 4 / 8 streams: code
+  73.3 / 60.1 / 50.2 / 35.9 against MTP's (depth 1) 55.5 / 40.6 / 33.7 / 26.9, prose 50.3 / 37.5 / 37.8 / 29.8 against 54.0 /
+  39.0 / 32.9 / 30.0. `mtp_min_p` 0.1 / 0.2 / 0.5 over 16 coding prompts: 75.8 / 79.3 / 74.3 at one stream, 50.5 / 53.8 / 44.4
+  at four. Choosing its drafts by the measured time of each row count ran 8 streams at 35.9 against 32.4 with a line (a + b
+  rows), and within noise at 1 and 4.
 - **Copied drafts** (`copy_drafts`, Flash Next and the 35B, with MTP): one stream, `bench --streams 1 --gen 512
   --preload wait --promote 0` (greedy, thinking off) over 6 prompts of about 1.3K tokens (`tool/coding_prompts.py`: a
   source excerpt and a task, either the complete updated code, edits, or new code beside it), each prompt with
@@ -227,10 +249,12 @@ python tool\load.py --n 16                                        the same throu
   thread takes tens of µs on Windows). A lane sees few completions while a stage runs (only jobs something waits on
   have events), so the spin should outlast a stage: a short one costs a dense model several percent at one stream,
   and the default 5000 costs about a core.
-- **Display GPU**: `reserve_mib` leaves headroom for the display and CUDA graph/driver allocations (see 3.3).
-- **Graph headroom**: a GPU whose expert cache fills its cap keeps only its `reserve_mib` for CUDA graphs, which
-  must leave 128 MiB free. The log's `graphs: GPUn ... observed growth` line shows what they took (QFN's last GPU
-  with 4 waves and `graphs 16`: about 400 MiB); `admission sealed (VRAM limited)` means the reserve was too small.
+- **Display GPU**: `reserve_mib` leaves headroom for the display and CUDA graph/driver allocations (see 3.3); the
+  default keeps 1 GiB on a GPU with a display beside its graphs' share.
+- **Graph headroom**: a GPU whose expert cache fills its cap keeps only its `reserve_mib` for CUDA graphs, which must
+  leave 128 MiB free; the default counts them by layers, waves and `graphs`. The log's `graphs: GPUn ... observed
+  growth` line shows what they took (QFN's last GPU with 4 waves and `graphs 16`: about 400 MiB); `admission sealed
+  (VRAM limited)` means the reserve was too small.
 
 ## 3. Where the time goes
 
@@ -241,8 +265,8 @@ Every job is a span on its lane (GPU streams, CPU and IO workers, the conductor,
 - **The UI** (Dashboard): the load strip (share of all compute by job family per 0.5 s), the timeline (every span;
   space or double-click pauses; QFN's expert misses and promotions as marks; "full width" hides the load strip and
   the KV page table), the KV page table, the status panel
-  (tok/s, expert misses and promotions a second, NVML metrics). Snapshot writes the
-  last second to `snap\snap-<time>.csv`.
+  (tok/s, expert misses and promotions a second, NVML metrics). `curl -X POST http://127.0.0.1:11434/snapshot` records a
+  second to `snap\snap-<time>.csv`.
 - **A whole run**: `--trace run.csv` with any mode writes every span plus `#step`, `#seq`, `#stats` and `#mem`
   records.
 

@@ -205,7 +205,7 @@ struct Seq {
     vector<int> more;                   // further drafts after it (the MTP chain, DFlash2's block, copied)
     vector<float> stand;                // the chance draft, more[0] .. each stand with every one before it (DSpark,
                                         // DFlash2, copied; empty: verify them all)
-    int sbuf = 0;                       // the current recurrent-state buffer (of a drafting slot)
+    int sbuf = 0;                       // the current recurrent-state buffer (of a drafting slot); dense models: its undo log's rows that stood
     vector<int> pages;                  // its KV pages, in order (rt/ops.h: KP tokens each)
     bool admitted = false;              // it has had a slot (the front end knows it)
     shared_ptr<vector<uint8_t>> blob;   // parked: its state, in host memory until it gets a slot again
@@ -366,6 +366,416 @@ struct Seg {
     int mchain = 0;        // its chain levels whose positions its pages hold
     bool chain_ok = false;   // its MTP chain's drafts may be verified (a chain slot while few streams run): the chain runs
     int cbin = -1;           // its drafts are copied, with this calibration bin (-1: the model's)
+};
+
+// The DFlash2 drafter (dflash; rt/dflash_ops.h, RUNTIME.md 2.1) of shape S, in one wave's view of a stage (m: ModelT,
+// dn::Model; their gemm, lm head, logits, sampling candidates, tensors and graphs): every stage taps the target layers it
+// holds; the last turns every row of every step into context K and V in its slot's ring and, after sampling, runs a block
+// of BS rows after each drafting segment's last kept token: 5 layers over the ring and the block, the lm head's best TOPK
+// candidates of each position, the selector's walk through them
+template <class S> struct Dflash {
+    static constexpr int D = S::D, BS = dfl::BS, NT = dfl::NT, NDM = dfl::NDM;
+    static constexpr size_t T2 = TMAX + 2;
+
+    struct Layer {
+        Wt attn_norm, qkv, q_norm, k_norm, o, attn_base, attn_dyn;   // attention (q | k | v rows) and its convolution
+        Wt ffn_norm, gate_up, down, ffn_base, ffn_dyn;               // the SwiGLU (gate | up rows) and its convolution
+    };
+    Layer L[dfl::NL];
+    Wt fc, hnorm, onorm;        // the taps' fusion and its norm, the output norm
+    Wt selh, prev, next;        // the selector: the hidden row's gate projection, the predecessor and successor codebooks
+    int tapped[NT] = {};        // the tapped layers
+    float eps = 1e-6f, theta = 1e7f;
+    vector<float> mask;         // the mask token's embedding: the block's rows after the first
+    float* taps = nullptr;      // the step's rows' taps [T2][NT][D] (every stage)
+    void* ring = nullptr;       // the drafting slots' context K and V, bf16 [slot][layer][RING][K | V][KVW]
+    float *c = nullptr, *cn = nullptr, *ckv = nullptr;   // the context rows: fused, normed; each layer's K | V [NL][T2]
+    float *x = nullptr, *xn = nullptr, *xc = nullptr, *y = nullptr;   // block rows: residual, normed, convolved, a sublayer's
+    float *dyn = nullptr, *qkv = nullptr, *ao = nullptr, *gu = nullptr, *h = nullptr;   // conv coefficients, q | k | v, ...
+    float *hs = nullptr, *gs = nullptr, *part = nullptr;   // the rows after each block's first, their selector gates; attention
+    int* did = nullptr;         // the drafts [BS][NDM] (row 0: each block's first token)
+    float* conf = nullptr;      // their probabilities over the TOPK
+    Meta *md = nullptr, *hm = nullptr;   // the block rows' meta (device, pinned)
+    float *hx = nullptr, *hconf = nullptr, *htaps = nullptr;   // pinned: the block rows, the probabilities, the taps' carry
+    int* hdid = nullptr;
+
+    // a draft's chance to stand: the share of verified drafts with its probability that stood (10 bins, from a prior of
+    // p^2), as Inkling's; each slot's latest drafts' probabilities, for the step verifying them
+    struct Calib {
+        std::mutex mu;
+        double n[10], a[10];
+        Calib() {
+            for (int b = 0; b < 10; b++) {
+                const double p = (b + 0.5) / 10;
+                n[b] = 8;
+                a[b] = 8 * p * p;
+            }
+        }
+        float at(float p) {
+            lock_guard l(mu);
+            const int b = std::clamp((int)(p * 10), 0, 9);
+            return (float)(a[b] / n[b]);
+        }
+        void add(float p, bool stood) {
+            lock_guard l(mu);
+            const int b = std::clamp((int)(p * 10), 0, 9);
+            n[b]++;
+            a[b] += stood;
+            if (n[b] > 2000) {
+                n[b] /= 2;
+                a[b] /= 2;
+            }
+        }
+    } cal;
+    vector<std::array<float, BS>> raw;
+
+    // its weights (last: the stage that runs it): its manifest's, joined to the model's (main.cpp checked its shape)
+    template <class M> void init(M& m, bool last) {
+        auto& t = m.tc.model;
+        for (int k = 0; k < NT; k++)
+            tapped[k] = (int)t.hpi("dflash2.target_layers", k);
+        eps = (float)t.hpf("dflash2.rms_eps");
+        theta = (float)t.hpf("dflash2.rope_theta");
+        if (!last)
+            return;
+
+        fc = m.w("dflash.fc.weight");
+        hnorm = m.w("dflash.hidden_norm.weight");
+        onorm = m.w("dflash.output_norm.weight");
+        selh = m.w("dflash.selector_hidden.weight");
+        prev = m.w("dflash.selector_prev.weight");
+        next = m.w("dflash.selector_next.weight");
+        for (int l = 0; l < dfl::NL; l++) {
+            const string b = "dflash.blk." + to_string(l) + ".";
+            Layer& d = L[l];
+            d.attn_norm = m.w(b + "attn_norm.weight");
+            d.qkv = m.w(b + "attn_qkv.weight");
+            d.q_norm = m.w(b + "attn_q_norm.weight");
+            d.k_norm = m.w(b + "attn_k_norm.weight");
+            d.o = m.w(b + "attn_output.weight");
+            d.attn_base = m.w(b + "attn_conv_base");
+            d.attn_dyn = m.w(b + "attn_conv_proj.weight");
+            d.ffn_norm = m.w(b + "ffn_norm.weight");
+            d.gate_up = m.w(b + "ffn_gate_up.weight");
+            d.down = m.w(b + "ffn_down.weight");
+            d.ffn_base = m.w(b + "ffn_conv_base");
+            d.ffn_dyn = m.w(b + "ffn_conv_proj.weight");
+        }
+
+        const Tensor& te = t.get("token_embd.weight");
+        mask.resize(D);
+        deq(te.type, te.row((int)t.hpi("dflash2.mask_token_id")), D, mask.data());
+        raw.assign(m.nslot, {});
+    }
+
+    // its workspace; dv(floats, label) returns a device buffer
+    template <class F> void buffers(F dv, bool last) {
+        taps = dv(T2 * NT * D, "DFlash2: taps");
+        if (!last)
+            return;
+
+        c = dv(T2 * D, "DFlash2: context");
+        cn = dv(T2 * D, "DFlash2: context");
+        ckv = dv(dfl::NL * T2 * 2 * S::KVW, "DFlash2: context");
+        x = dv(LMAX * D, "DFlash2: block");
+        xn = dv(LMAX * D, "DFlash2: block");
+        xc = dv(LMAX * D, "DFlash2: block");
+        y = dv(LMAX * D, "DFlash2: block");
+        hs = dv(LMAX * D, "DFlash2: block");
+        dyn = dv(LMAX * S::DYN, "DFlash2: block");
+        qkv = dv(LMAX * S::QKV, "DFlash2: block");
+        ao = dv(LMAX * S::NH * dfl::HD, "DFlash2: block");
+        gu = dv(LMAX * 2 * S::FF, "DFlash2: block");
+        h = dv(LMAX * S::FF, "DFlash2: block");
+        gs = dv(LMAX * dfl::RANK, "DFlash2: block");
+        part = dv(S::PART, "DFlash2: attention");
+        did = (int*)dv(BS * NDM, "DFlash2: drafts");
+        conf = dv(BS * NDM, "DFlash2: drafts");
+        md = (Meta*)dv(sizeof(Meta) / 4, "DFlash2: drafts");
+    }
+
+    template <class F> void state_buffers(F dv, int n2) { ring = dv((n2 * S::RB + 3) / 4, "DFlash2: context rings"); }
+
+    // its pinned staging, hp(floats, label) (first: the stage holds layer 0, no earlier taps), and that of a stage in bytes
+    template <class F> void staging(F hp, bool first) {
+        hm = (Meta*)hp(sizeof(Meta) / 4, "staging: DFlash2");
+        hx = hp(LMAX * D, "staging: DFlash2");
+        hdid = (int*)hp(BS * NDM, "staging: DFlash2");
+        hconf = hp(BS * NDM, "staging: DFlash2");
+        if (!first)
+            htaps = hp(T2 * NT * D, "staging: DFlash2 taps");
+    }
+    static size_t pinned_bytes(bool last) { return (T2 * NT * D + (last ? LMAX * D + 2 * BS * NDM : 0)) * 4 + (last ? sizeof(Meta) : 0); }
+
+    // ---- GPU pieces
+
+    // layer l's tap, if it has one: the T rows x
+    void tap(const float* in, int l, int T, cudaStream_t st) {
+        for (int k = 0; k < NT; k++)
+            if (tapped[k] == l)
+                df_tap<S>(in, taps, k, T, st);
+    }
+
+    // the context of the step's T rows (their taps): K and V of each layer from RMSNorm(W_fc taps), the K RMS-normed per
+    // head and rotated, into their slots' rings (rows of slots past n2: none)
+    template <class M> void seed(M& m, int T, cudaStream_t st) {
+        m.gemm(fc, taps, c, T, st);
+        op_rms(c, D, cn, D, (const float*)hnorm.p, 1, T, D, eps, st);
+        const size_t ls = T2 * 2 * S::KVW;
+        DfNorms kn;
+        for (int l = 0; l < dfl::NL; l++) {
+            Wt w = L[l].qkv;   // its k | v rows
+            w.p += (size_t)S::NH * dfl::HD * w.ld;
+            w.N = 2 * S::KVW;
+            m.gemm(w, cn, ckv + l * ls, T, st);
+            kn.w[l] = (const float*)L[l].k_norm.p;
+        }
+        df_ctx<S>(ckv, ls, kn, eps, theta, ring, m.n2, T, m.md, st);
+    }
+
+    // the drafter over the nd blocks of the draft rows (md, x; RUNTIME.md 2.1). Each layer: a = RMSNorm(x), its
+    // convolution's coefficients W_c a, attention over the convolved a (side 0) into x through side 1; the same around the
+    // SwiGLU. Then the output norm, the lm head's candidates of each row after the block's first, and the selector's walk:
+    // the drafts and their probabilities into did, conf
+    template <class M> void pass(M& m, int nd, cudaStream_t st) {
+        const int n = nd * BS, nr = nd * (BS - 1);
+        auto fp = [](const Wt& t) { return (const float*)t.p; };
+        for (int l = 0; l < dfl::NL; l++) {
+            const Layer& d = L[l];
+            op_rms(x, D, xn, D, fp(d.attn_norm), 1, n, D, eps, st);
+            m.gemm(d.attn_dyn, xn, dyn, n, st);
+            df_conv<S>(xn, dyn, fp(d.attn_base), 0, xc, false, n, st);
+            m.gemm(d.qkv, xc, qkv, n, st);
+            df_qk<S>(qkv, fp(d.q_norm), fp(d.k_norm), eps, theta, n, md, st);
+            df_attn<S>(qkv, ring, l, ao, nd, md, part, st);
+            m.gemm(d.o, ao, y, n, st);
+            df_conv<S>(y, dyn, fp(d.attn_base), 1, x, true, n, st);
+            op_rms(x, D, xn, D, fp(d.ffn_norm), 1, n, D, eps, st);
+            m.gemm(d.ffn_dyn, xn, dyn, n, st);
+            df_conv<S>(xn, dyn, fp(d.ffn_base), 0, xc, false, n, st);
+            m.gemm(d.gate_up, xc, gu, n, st);
+            df_swiglu<S>(gu, h, n, st);
+            m.gemm(d.down, h, y, n, st);
+            df_conv<S>(y, dyn, fp(d.ffn_base), 1, x, true, n, st);
+        }
+        op_rms(x, D, xn, D, fp(onorm), 1, n, D, eps, st);
+        op_gather_rows(xn, D, nr, hs, md, st);
+        m.gemm(m.out, hs, m.logits, nr, st);
+        m.gemm(selh, hs, gs, nr, st);
+        op_sample_cand(m.logits, nr, m.out.N, dfl::TOPK, m.chist, m.csel, M::CCAP, m.cval, m.cidx, m.ccnt, st);
+        df_walk(m.cval, m.cidx, m.ccnt, M::CCAP, gs, prev.p, next.p, did, conf, nd, st);
+    }
+
+    // its graphs of T rows: the context (key), and the pass over T / BS blocks (key + 1)
+    template <class M> void prepare_graphs(M& m, int T, int key, cudaStream_t st) {
+        m.run(key, T, st, [&](cudaStream_t q) { seed(m, T, q); });
+        if (T % BS == 0 && T / BS <= NDM)
+            m.run(key + 1, T, st, [&](cudaStream_t q) { pass(m, T / BS, q); });
+    }
+
+    // ---- CPU pieces
+
+    // FB_DFLASH_DUMP=<file>: each step's rows appended (int32 position, token, slot, then the NT x D f32 taps), for
+    // tool/dflash_ref.py; <file>.drafts: each block's int32 slot, position, first token, BS - 1 drafts, then their f32
+    // probabilities
+    static const char* dump_file() {
+        static const char* f = getenv("FB_DFLASH_DUMP");
+        return f;
+    }
+    void dump_rows(int device, const Meta& sm, const int* tok, int T) {
+        vector<float> v((size_t)T * NT * D);
+        int d0 = 0;
+        CK(cudaGetDevice(&d0));
+        CK(cudaSetDevice(device));
+        CK(cudaMemcpy(v.data(), taps, v.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaSetDevice(d0));
+        static std::mutex mu;   // (the waves' steps, a prompt's chunks among them, dump side by side)
+        lock_guard lk(mu);
+        if (FILE* f = fopen(dump_file(), "ab")) {
+            for (int t = 0; t < T; t++) {
+                const int32_t r[3] = { sm.pos[t], tok[t], sm.slot[t] };
+                fwrite(r, 4, 3, f);
+                fwrite(v.data() + (size_t)t * NT * D, 4, NT * D, f);
+            }
+            fclose(f);
+        }
+    }
+    void dump_drafts(int nd) {
+        static std::mutex mu;   // (the waves' steps side by side)
+        lock_guard lk(mu);
+        if (FILE* f = fopen((string(dump_file()) + ".drafts").c_str(), "ab")) {
+            for (int g = 0; g < nd; g++) {
+                int32_t r[2 + BS];
+                float p[BS - 1];
+                r[0] = hm->sslot[g];
+                r[1] = hm->pos[hm->s0[g]];
+                for (int i = 0; i < BS; i++)
+                    r[2 + i] = hdid[i * NDM + g];
+                for (int i = 1; i < BS; i++)
+                    p[i - 1] = hconf[i * NDM + g];
+                fwrite(r, 4, 2 + BS, f);
+                fwrite(p, 4, BS - 1, f);
+            }
+            fclose(f);
+        }
+    }
+
+    // the draft rows of the segments ds (each sampled; after sampling): a block after the segment's last kept token at
+    // positions P .. P + BS - 1 (P after it), the first the token sampled after it (its embedding), the others the mask
+    // token's; the head's rows the ones after each block's first. Into hm, hx and hdid
+    void plan(const Tensor& te, const vector<Seg>& sg, const vector<int>& ds) {
+        Meta& M = *hm;
+        meta_init(M);
+        int t = 0;
+        for (int g = 0; g < (int)ds.size(); g++) {
+            const Seg& sq = sg[ds[g]];
+            const int kept = sq.draft >= 0 ? sq.acc : (int)sq.tok.size();
+            const int P = sq.p0 + kept, nx = sq.draft >= 0 ? sq.outs.back() : sq.out;
+            M.s0[g] = t;
+            M.sn[g] = BS;
+            M.sslot[g] = sq.sq->slot;
+            M.sbuf[g] = 0;
+            M.ckpt[g] = -1;
+            M.poff[g] = 0;
+            hdid[g] = nx;
+            for (int i = 0; i < BS; i++, t++) {
+                M.pos[t] = M.rp[t][0] = M.rp[t][1] = M.rp[t][2] = P + i;
+                M.slot[t] = sq.sq->slot;
+                M.tseg[t] = g;
+                if (i) {
+                    M.lrow[g * (BS - 1) + i - 1] = t;
+                    memcpy(hx + (size_t)t * D, mask.data(), D * 4);
+                } else {
+                    deq(te.type, te.row(nx), D, hx + (size_t)t * D);
+                }
+            }
+        }
+
+        M.T = t;
+        M.nseg = (int)ds.size();
+        M.nlog = M.nseg * (BS - 1);
+        M.n2 = M.nc = 0;
+        M.maxpos = t ? M.pos[t - 1] + 1 : 0;
+    }
+
+    // each draft reached by a verified segment: whether it stood
+    void stood(const Seg& g) {
+        for (int k = 1; k < (int)g.tok.size() && k <= g.acc; k++)
+            cal.add(raw[g.sq->slot][k], g.outs[k - 1] == g.tok[k]);
+    }
+
+    // ---- a step's jobs (P: a pipe; h its last stage)
+
+    // into the last stage, before its first layer l: the taps of the earlier ones, uploaded by ups
+    template <class P> static void carry(Step* s, P& pipe, int l, int T, Job* prev, vector<Job*>& ups) {
+        auto* m = &pipe.at(l);
+        for (int k = 0; k < NT; k++) {
+            if (m->df.tapped[k] >= l)
+                continue;
+            auto* from = &pipe.at(m->df.tapped[k]);
+            const size_t o = (size_t)k * D, pitch = (size_t)NT * D * 4;
+            auto copy = [&](GpuLane* on, int dir, float* dst, const float* src) {
+                Job* j = add_job(s, on, K_COPY, l, dir);
+                j->what = C_RESIDUAL;
+                j->aux = (uint32_t)((size_t)T * D * 4);
+                j->gpu = [dst, src, pitch, T](Job&, void* st) {
+                    CK(cudaMemcpy2DAsync(dst, pitch, src, pitch, (size_t)D * 4, T, cudaMemcpyDefault, (cudaStream_t)st));
+                };
+                return j;
+            };
+            Job* down = copy(from->g, 2, m->df.htaps + o, from->df.taps + o);
+            edge(prev, down);
+            Job* up = copy(m->g, 1, m->df.taps + o, m->df.htaps + o);
+            edge(down, up);
+            ups.push_back(up);
+        }
+    }
+
+    // the context of every row, after `after` and ups (every step: a sequence never loses drafting)
+    template <class M>
+    static Job* seed_job(Step* s, M* h, CpuLane* cpu, shared_ptr<vector<int>> tok, int T, int key, Job* after, const vector<Job*>& ups) {
+        Job* seed = add_job(s, h->g, K_MTP, -1, 0);
+        seed->gpu = [h, T, key](Job&, void* q) { h->run(key, T, (cudaStream_t)q, [=](cudaStream_t st) { h->df.seed(*h, T, st); }); };
+        edge(after, seed);
+        for (Job* f : ups)
+            edge(f, seed);
+        if (dump_file()) {
+            Job* dj = add_job(s, cpu, K_HEAD, -1);
+            dj->cpu = [h, tok, T](Job&, int) { h->df.dump_rows(h->g->device, *h->hm, tok->data(), T); };
+            edge(seed, dj);
+            seed = dj;
+        }
+        return seed;
+    }
+
+    // a block of drafts after each sampled segment's last kept token (drafting slots, up to NDM segments whose blocks stay
+    // inside the context), after the sampling smp and the context seed; a segment's drafts are those, up to mtp_depth, whose
+    // chances' product (Calib) is mtp_min_p or more
+    template <class M> static void draft_jobs(Step* s, M* h, CpuLane* cpu, shared_ptr<vector<Seg>> segs, int key, Job* smp, Job* seed) {
+        const vector<Seg>& sg = *segs;
+        auto ds = make_shared<vector<int>>();
+        for (int i = 0; i < (int)sg.size(); i++)
+            if (sg[i].sample && sg[i].sq->slot < h->n2 && sg[i].sq->mtp_ok && sg[i].p0 + (int)sg[i].tok.size() + BS < CTX && (int)ds->size() < NDM)
+                ds->push_back(i);
+        if (ds->empty())
+            return;
+
+        const int nd = (int)ds->size();
+        Job* din = add_job(s, cpu, K_MTP, -1);
+        din->cpu = [h, segs, ds, s](Job&, int) {
+            s->mtp_t0 = now_ns();
+            h->df.plan(h->tc.model.get("token_embd.weight"), *segs, *ds);
+        };
+        edge(smp, din);
+        Job* dup = add_job(s, h->g, K_COPY, -1, 1);
+        dup->what = C_MTP;
+        dup->aux = (uint32_t)(sizeof(Meta) + (size_t)nd * BS * D * 4);
+        dup->gpu = [h, nd](Job&, void* q) {
+            const auto st = (cudaStream_t)q;
+            Dflash& d = h->df;
+            CK(cudaMemcpyAsync(d.md, d.hm, meta_bytes(*d.hm), cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d.x, d.hx, (size_t)nd * BS * D * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d.did, d.hdid, NDM * 4, cudaMemcpyHostToDevice, st));
+        };
+        edge(din, dup);
+        Job* dp = add_job(s, h->g, K_MTP, -1, 0);
+        dp->gpu = [h, nd, key](Job&, void* q) { h->run(key + 1, nd * BS, (cudaStream_t)q, [=](cudaStream_t st) { h->df.pass(*h, nd, st); }); };
+        edge(dup, dp);
+        edge(seed, dp);
+        Job* drafts = add_job(s, h->g, K_COPY, -1, 2);
+        drafts->what = C_DRAFTS;
+        drafts->gpu = [h](Job&, void* q) {
+            CK(cudaMemcpyAsync(h->df.hdid, h->df.did, BS * NDM * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+            CK(cudaMemcpyAsync(h->df.hconf, h->df.conf, BS * NDM * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+        };
+        edge(dp, drafts);
+        Job* to_segs = add_job(s, cpu, K_MTP, -1);
+        to_segs->cpu = [h, segs, ds, s](Job&, int) {
+            Dflash& d = h->df;
+            s->mtp_ns = now_ns() - s->mtp_t0;
+            for (int g = 0; g < (int)ds->size(); g++) {
+                Seg& sq = (*segs)[(*ds)[g]];
+                auto& r = d.raw[sq.sq->slot];
+                double stand = 1;
+                sq.mdraft = -1;
+                sq.mmore.clear();
+                sq.mstand.clear();
+                for (int i = 1; i < BS; i++)
+                    r[i] = d.hconf[i * NDM + g];
+                for (int i = 1; i <= mtp_depth && (stand *= d.cal.at(r[i])) >= mtp_min_p; i++) {
+                    const int t = d.hdid[i * NDM + g];
+                    if (i > 1)
+                        sq.mmore.push_back(t);
+                    else
+                        sq.mdraft = t;
+                    sq.mstand.push_back((float)stand);
+                }
+            }
+            if (dump_file())
+                d.dump_drafts((int)ds->size());
+        };
+        edge(drafts, to_segs);
+    }
 };
 
 // One wave's view of one pipeline stage: layers l0 .. l1 - 1 on one GPU (the first stage also embeds, the last runs
@@ -566,61 +976,8 @@ template <class Sh> struct ModelT {
     Meta *mc = nullptr, *hmc = nullptr;   // a Meta per level after the first, and its host staging
     float *dprob = nullptr, *hdprob = nullptr;   // the draft head's probability of each draft (dids' layout)
 
-    // ---- the DFlash2 drafter (dflash; rt/dflash_ops.h, RUNTIME.md 2.1): every stage taps the mixer inputs of the target
-    // layers it holds; the last turns every row of every step into context K and V in its slot's ring and, after
-    // sampling, runs a block of BS rows after each drafting segment's last kept token: 5 layers over the ring and the
-    // block, the lm head's best TOPK candidates of each position, the selector's walk through them
-    struct DfLayer {
-        Wt attn_norm, qkv, q_norm, k_norm, o, attn_base, attn_dyn;   // attention (q | k | v rows) and its convolution
-        Wt ffn_norm, gate_up, down, ffn_base, ffn_dyn;               // the SwiGLU (gate | up rows) and its convolution
-    };
-    DfLayer DL[dfl::NL];
-    Wt df_fc, df_hnorm, df_onorm;   // the taps' fusion and its norm, the output norm
-    Wt df_selh, df_prev, df_next;   // the selector: the hidden row's gate projection, the predecessor and successor codebooks
-    int df_taps[dfl::NT] = {};      // the tapped layers
-    float df_eps = 1e-6f, df_theta = 1e7f;
-    vector<float> df_mask;          // the mask token's embedding: the block's rows after the first
-    float* taps = nullptr;          // the step's rows' taps [T2][NT][D] (dflash: every stage)
-    void* dring = nullptr;          // the drafting slots' context K and V, bf16 [slot][layer][RING][K | V][KVW]
-    float *dc = nullptr, *dcn = nullptr, *dkv = nullptr;   // the context rows: fused, normed; each layer's K | V [NL][T2]
-    float *fx = nullptr, *fxn = nullptr, *fxc = nullptr, *fy = nullptr;   // block rows: residual, normed, convolved, a sublayer's
-    float *fdyn = nullptr, *fqkv = nullptr, *fao = nullptr, *fgu = nullptr, *fh = nullptr;   // conv coefficients, q | k | v, ...
-    float *fhs = nullptr, *fgs = nullptr, *fpart = nullptr;   // the rows after each block's first, their selector gates; attention
-    int* fdid = nullptr;            // the drafts [BS][NDM] (row 0: each block's first token)
-    float* fconf = nullptr;         // their probabilities over the TOPK
-    Meta *fmd = nullptr, *hfm = nullptr;   // the block rows' meta (device, pinned)
-    float *hfx = nullptr, *hfconf = nullptr, *hF = nullptr;   // pinned: the block rows, the probabilities, the taps' carry
-    int* hfdid = nullptr;
-    // a draft's chance to stand: the share of verified drafts with its probability that stood (10 bins, from a prior of
-    // p^2), as Inkling's; each slot's latest drafts' probabilities, for the step verifying them
-    struct Calib {
-        std::mutex mu;
-        double n[10], a[10];
-        Calib() {
-            for (int b = 0; b < 10; b++) {
-                const double p = (b + 0.5) / 10;
-                n[b] = 8;
-                a[b] = 8 * p * p;
-            }
-        }
-        float at(float p) {
-            lock_guard l(mu);
-            const int b = std::clamp((int)(p * 10), 0, 9);
-            return (float)(a[b] / n[b]);
-        }
-        void add(float p, bool stood) {
-            lock_guard l(mu);
-            const int b = std::clamp((int)(p * 10), 0, 9);
-            n[b]++;
-            a[b] += stood;
-            if (n[b] > 2000) {
-                n[b] /= 2;
-                a[b] /= 2;
-            }
-        }
-    } cal;
-    vector<std::array<float, dfl::BS>> fraw;
-    bool df_on() const { return dflash && l1 == NL; }   // runs the drafter
+    Dflash<dfl::A3B> df;                                  // the DFlash2 drafter (dflash): taps the mixer inputs
+    bool df_on() const { return dflash && l1 == NL; }   // this stage runs it
 
     // CUDA graphs of the GPU jobs for steps of up to graph_max tokens, built on first use per (job, T); kernel
     // arguments that change per step live in md, so a graph is valid for every later step. Used by the lane thread only.
@@ -758,42 +1115,8 @@ template <class Sh> struct ModelT {
         hc(out_hc, "output_hc_", false);
         out = w("output.weight");
 
-        // the DFlash2 drafter's: its manifest's, joined to the model's (main.cpp checked its shape)
-        if (dflash) {
-            for (int k = 0; k < dfl::NT; k++)
-                df_taps[k] = (int)m.hpi("dflash2.target_layers", k);
-            df_eps = (float)m.hpf("dflash2.rms_eps");
-            df_theta = (float)m.hpf("dflash2.rope_theta");
-        }
-        if (df_on()) {
-            df_fc = w("dflash.fc.weight");
-            df_hnorm = w("dflash.hidden_norm.weight");
-            df_onorm = w("dflash.output_norm.weight");
-            df_selh = w("dflash.selector_hidden.weight");
-            df_prev = w("dflash.selector_prev.weight");
-            df_next = w("dflash.selector_next.weight");
-            for (int l = 0; l < dfl::NL; l++) {
-                const string b = "dflash.blk." + to_string(l) + ".";
-                DfLayer& d = DL[l];
-                d.attn_norm = w(b + "attn_norm.weight");
-                d.qkv = w(b + "attn_qkv.weight");
-                d.q_norm = w(b + "attn_q_norm.weight");
-                d.k_norm = w(b + "attn_k_norm.weight");
-                d.o = w(b + "attn_output.weight");
-                d.attn_base = w(b + "attn_conv_base");
-                d.attn_dyn = w(b + "attn_conv_proj.weight");
-                d.ffn_norm = w(b + "ffn_norm.weight");
-                d.gate_up = w(b + "ffn_gate_up.weight");
-                d.down = w(b + "ffn_down.weight");
-                d.ffn_base = w(b + "ffn_conv_base");
-                d.ffn_dyn = w(b + "ffn_conv_proj.weight");
-            }
-
-            const Tensor& te = m.get("token_embd.weight");
-            df_mask.resize(D);
-            deq(te.type, te.row((int)m.hpi("dflash2.mask_token_id")), D, df_mask.data());
-            fraw.assign(nslot, {});
-        }
+        if (dflash)
+            df.init(*this, l1 == NL);
 
         // the MTP layer's weights: its own manifest, joined to the model's, or the model's nextn layer
         has_mtp = l1 == NL && (nextn || tc.model.find("mtp.fc_embedding.weight")) && has_mtp;
@@ -901,14 +1224,8 @@ template <class Sh> struct ModelT {
             CK(cudaMemcpy(dslot_all, id.data(), NE * 4, cudaMemcpyHostToDevice));
         }
 
-        if (df_on()) {
-            hfm = (Meta*)hp(sizeof(Meta) / 4, "staging: DFlash2");
-            hfx = hp(LMAX * D, "staging: DFlash2");
-            hfdid = (int*)hp(dfl::BS * dfl::NDM, "staging: DFlash2");
-            hfconf = hp(dfl::BS * dfl::NDM, "staging: DFlash2");
-            if (l0 > 0)   // the taps of earlier stages
-                hF = hp(T2 * dfl::NT * D, "staging: DFlash2 taps");
-        }
+        if (df_on())
+            df.staging(hp, l0 == 0);
     }
 
     // the state's strides
@@ -986,7 +1303,7 @@ template <class Sh> struct ModelT {
         }
 
         if (df_on())
-            dring = dv(((size_t)n2 * dfl::NL * dfl::RING * 2 * dfl::KVW * 2 + 3) / 4, "DFlash2: context rings");
+            df.state_buffers(dv, n2);
 
         if (has_mtp && mtp_q8 && !nextn) {   // its manifest's bf16 matrices as Q8_0 copies, from its file (K = 320: none, cu_quant)
             const pair<Wt*, const char*> ws[] = {
@@ -1049,7 +1366,7 @@ template <class Sh> struct ModelT {
         embT = w0.embT;
         einv = w0.einv;
         trash = w0.trash;
-        dring = w0.dring;
+        df.ring = w0.df.ring;
     }
 
     // what state_buffers allocates (with each allocation's alignment), and 1 MiB
@@ -1138,27 +1455,7 @@ template <class Sh> struct ModelT {
         nmiss = (int*)dv(1, "workspace: nmiss");
         md = (Meta*)dv(sizeof(Meta) / 4, "workspace: md");
         if (dflash)
-            taps = dv(T2 * dfl::NT * D, "DFlash2: taps");
-        if (df_on()) {
-            dc = dv(T2 * D, "DFlash2: context");
-            dcn = dv(T2 * D, "DFlash2: context");
-            dkv = dv(dfl::NL * T2 * 2 * dfl::KVW, "DFlash2: context");
-            fx = dv(LMAX * D, "DFlash2: block");
-            fxn = dv(LMAX * D, "DFlash2: block");
-            fxc = dv(LMAX * D, "DFlash2: block");
-            fy = dv(LMAX * D, "DFlash2: block");
-            fhs = dv(LMAX * D, "DFlash2: block");
-            fdyn = dv(LMAX * dfl::DYN, "DFlash2: block");
-            fqkv = dv(LMAX * dfl::QKV, "DFlash2: block");
-            fao = dv(LMAX * dfl::NH * dfl::HD, "DFlash2: block");
-            fgu = dv(LMAX * 2 * dfl::FF, "DFlash2: block");
-            fh = dv(LMAX * dfl::FF, "DFlash2: block");
-            fgs = dv(LMAX * dfl::RANK, "DFlash2: block");
-            fpart = dv((size_t)dfl::NDM * 2 * dfl::NKV * dfl::SPLIT * 32 * (dfl::HD + 2), "DFlash2: attention");
-            fdid = (int*)dv(dfl::BS * dfl::NDM, "DFlash2: drafts");
-            fconf = dv(dfl::BS * dfl::NDM, "DFlash2: drafts");
-            fmd = (Meta*)dv(sizeof(Meta) / 4, "DFlash2: drafts");
-        }
+            df.buffers(dv, l1 == NL);
         if (has_mtp) {
             Rm = dv(T2 * DR, "MTP workspace: Rm");
             hn = dv(T2 * DR * (nextn ? 2 : 1), "MTP workspace: hn");
@@ -1190,8 +1487,8 @@ template <class Sh> struct ModelT {
     static size_t pinned_bytes(bool last) {
         const size_t T2 = TMAX + 2;
         const size_t head = last ? (LMAX + 2) * (size_t)NV + T2 * (D + 1) + 2 * LMAX * mtp_depth + LMAX * (2 * CCAP + 1) : 0;
-        const size_t df = dflash ? T2 * dfl::NT * D + (last ? LMAX * D + 2 * dfl::BS * dfl::NDM : 0) : 0;   // (DFlash2's)
-        return (T2 * (DR + D * 3 + 3 * TOPK * NL) + head + df) * 4 + (last ? mtp_depth + 2 : 2) * sizeof(Meta) + (4u << 20);
+        return (T2 * (DR + D * 3 + 3 * TOPK * NL) + head) * 4 + (last ? mtp_depth + 1 : 2) * sizeof(Meta) + (4u << 20) +
+               (dflash ? Dflash<dfl::A3B>::pinned_bytes(last) : 0);
     }
 
     // zero a slot's recurrent state, every buffer of a drafting slot (the KV cache needs no reset: attention reads
@@ -1255,11 +1552,8 @@ template <class Sh> struct ModelT {
                 run(NL * 8, T, st, [&](cudaStream_t q) { head(T, q); });
                 run(NL * 8 + 6, T, st, [&](cudaStream_t q) { head_cand(T, q); });
             }
-            if (df_on() && !path) {
-                run(NL * 8 + 1, T, st, [&](cudaStream_t q) { df_seed(T, q); });
-                if (T % dfl::BS == 0 && T / dfl::BS <= dfl::NDM)
-                    run(NL * 8 + 2, T, st, [&](cudaStream_t q) { df_pass(T / dfl::BS, q); });
-            }
+            if (df_on() && !path)
+                df.prepare_graphs(*this, T, NL * 8 + 1, st);
             if (has_mtp) {
                 mtp_rows = T;
                 for (mtp_levels = depth; mtp_levels >= 1; mtp_levels = mtp_levels > 1 ? 1 : 0)   // with the chain, without
@@ -1327,9 +1621,8 @@ template <class Sh> struct ModelT {
     void mixer(int l, int T, cudaStream_t st) {
         Layer& lw = L[l];
         gr_read(lw.attn_hc, R, T, x, s1, st);
-        for (int k = 0; k < dfl::NT && taps; k++)   // the DFlash2 drafter's taps: the mixer's input
-            if (df_taps[k] == l)
-                df_tap(x, taps, k, T, st);
+        if (dflash)
+            df.tap(x, l, T, st);   // the mixer's input
         if (l % 4 == 3) {
             const int ai = l / 4 - att_before(l0);   // this stage's attention layer
             gemm(lw.q, x, qg, T, st);
@@ -1504,53 +1797,6 @@ template <class Sh> struct ModelT {
         return true;
     }
 
-    // the DFlash2 drafter's context of the step's T rows (their taps): K and V of each layer from RMSNorm(W_fc taps),
-    // the K RMS-normed per head and rotated, into their slots' rings (rows of slots past n2: none)
-    void df_seed(int T, cudaStream_t st) {
-        gemm(df_fc, taps, dc, T, st);
-        op_rms(dc, D, dcn, D, (const float*)df_hnorm.p, 1, T, D, df_eps, st);
-        const size_t ls = (size_t)(TMAX + 2) * 2 * dfl::KVW;
-        DfNorms kn;
-        for (int l = 0; l < dfl::NL; l++) {
-            gemm(part(DL[l].qkv, dfl::NH * dfl::HD, 2 * dfl::KVW), dcn, dkv + l * ls, T, st);   // its k | v rows
-            kn.w[l] = (const float*)DL[l].k_norm.p;
-        }
-        df_ctx(dkv, ls, kn, df_eps, df_theta, dring, n2, T, md, st);
-    }
-
-    // the DFlash2 drafter over the nd blocks of the draft rows (fmd, fx; RUNTIME.md 2.1). Each layer: a = RMSNorm(x),
-    // its convolution's coefficients W_c a, attention over the convolved a (side 0) into x through side 1; the same
-    // around the SwiGLU. Then the output norm, the lm head's candidates of each row after the block's first, and the
-    // selector's walk: the drafts and their probabilities into fdid, fconf
-    void df_pass(int nd, cudaStream_t st) {
-        const int n = nd * dfl::BS, nr = nd * (dfl::BS - 1);
-        auto fp = [](const Wt& t) { return (const float*)t.p; };
-        for (int l = 0; l < dfl::NL; l++) {
-            const DfLayer& d = DL[l];
-            op_rms(fx, D, fxn, D, fp(d.attn_norm), 1, n, D, df_eps, st);
-            gemm(d.attn_dyn, fxn, fdyn, n, st);
-            df_conv(fxn, fdyn, fp(d.attn_base), 0, fxc, false, n, st);
-            gemm(d.qkv, fxc, fqkv, n, st);
-            df_qk(fqkv, fp(d.q_norm), fp(d.k_norm), df_eps, df_theta, n, fmd, st);
-            df_attn(fqkv, dring, l, fao, nd, fmd, fpart, st);
-            gemm(d.o, fao, fy, n, st);
-            df_conv(fy, fdyn, fp(d.attn_base), 1, fx, true, n, st);
-            op_rms(fx, D, fxn, D, fp(d.ffn_norm), 1, n, D, df_eps, st);
-            gemm(d.ffn_dyn, fxn, fdyn, n, st);
-            df_conv(fxn, fdyn, fp(d.ffn_base), 0, fxc, false, n, st);
-            gemm(d.gate_up, fxc, fgu, n, st);
-            df_swiglu(fgu, fh, n, st);
-            gemm(d.down, fh, fy, n, st);
-            df_conv(fy, fdyn, fp(d.ffn_base), 1, fx, true, n, st);
-        }
-        op_rms(fx, D, fxn, D, fp(df_onorm), 1, n, D, df_eps, st);
-        op_gather_rows(fxn, D, nr, fhs, fmd, st);
-        gemm(out, fhs, logits, nr, st);
-        gemm(df_selh, fhs, fgs, nr, st);
-        op_sample_cand(logits, nr, NV, dfl::TOPK, chist, csel, CCAP, cval, cidx, ccnt, st);
-        df_walk(cval, cidx, ccnt, CCAP, fgs, df_prev.p, df_next.p, fdid, fconf, nd, st);
-    }
-
     // the lm head over the step's logit rows (md->lrow)
     void head(int nlog, cudaStream_t st) {
         op_gather_rows(R, DR, nlog, Rg, md, st);
@@ -1578,8 +1824,11 @@ template <class Sh> struct ModelT {
             return sample(row.data(), sp, rng);
         }
 
-        const float* v = hcval + (size_t)r * CCAP;
-        const int* t = hcidx + (size_t)r * CCAP;
+        return pick(hcval + (size_t)r * CCAP, hcidx + (size_t)r * CCAP, n, sp, rng);
+    }
+
+    // the draw from n candidates: values v, tokens t
+    static int pick(const float* v, const int* t, int n, const Sampling& sp, std::mt19937& rng) {
         thread_local vector<int> o;
         o.resize(n);
         for (int i = 0; i < n; i++)
@@ -1632,67 +1881,6 @@ template <class Sh> struct ModelT {
     }
 
     // ---- CPU pieces
-
-    // FB_DFLASH_DUMP=<file>: each step's rows appended (int32 position, token, slot, then the NT x D f32 taps), for
-    // tool/dflash_ref.py; <file>.drafts: each block's int32 slot, position, first token, BS - 1 drafts, then their f32
-    // probabilities
-    void df_dump(const char* path, const int* tok, int T) {
-        vector<float> h((size_t)T * dfl::NT * D);
-        int d0 = 0;
-        CK(cudaGetDevice(&d0));
-        CK(cudaSetDevice(g->device));
-        CK(cudaMemcpy(h.data(), taps, h.size() * 4, cudaMemcpyDeviceToHost));
-        CK(cudaSetDevice(d0));
-        static std::mutex mu;   // (the waves' steps, a prompt's chunks among them, dump side by side)
-        lock_guard lk(mu);
-        if (FILE* f = fopen(path, "ab")) {
-            for (int t = 0; t < T; t++) {
-                const int32_t r[3] = { hm->pos[t], tok[t], hm->slot[t] };
-                fwrite(r, 4, 3, f);
-                fwrite(h.data() + (size_t)t * dfl::NT * D, 4, dfl::NT * D, f);
-            }
-            fclose(f);
-        }
-    }
-
-    // the DFlash2 draft rows of the segments ds (each sampled; after sampling): a block after the segment's last kept
-    // token at positions P .. P + BS - 1 (P after it), the first the token sampled after it (its embedding), the others
-    // the mask token's; the head's rows the ones after each block's first. Into hfm, hfx and hfdid
-    void df_plan(const vector<Seg>& sg, const vector<int>& ds) {
-        const Tensor& te = tc.model.get("token_embd.weight");
-        Meta& M = *hfm;
-        meta_init(M);
-        int t = 0;
-        for (int g = 0; g < (int)ds.size(); g++) {
-            const Seg& sq = sg[ds[g]];
-            const int kept = sq.draft >= 0 ? sq.acc : (int)sq.tok.size();
-            const int P = sq.p0 + kept, next = sq.draft >= 0 ? sq.outs.back() : sq.out;
-            M.s0[g] = t;
-            M.sn[g] = dfl::BS;
-            M.sslot[g] = sq.sq->slot;
-            M.sbuf[g] = 0;
-            M.ckpt[g] = -1;
-            M.poff[g] = 0;
-            hfdid[g] = next;
-            for (int i = 0; i < dfl::BS; i++, t++) {
-                M.pos[t] = M.rp[t][0] = M.rp[t][1] = M.rp[t][2] = P + i;
-                M.slot[t] = sq.sq->slot;
-                M.tseg[t] = g;
-                if (i) {
-                    M.lrow[g * (dfl::BS - 1) + i - 1] = t;
-                    memcpy(hfx + (size_t)t * D, df_mask.data(), D * 4);
-                } else {
-                    deq(te.type, te.row(next), D, hfx + (size_t)t * D);
-                }
-            }
-        }
-
-        M.T = t;
-        M.nseg = (int)ds.size();
-        M.nlog = M.nseg * (dfl::BS - 1);
-        M.n2 = M.nc = 0;
-        M.maxpos = t ? M.pos[t - 1] + 1 : 0;
-    }
 
     // the step's token rows t0 .. t1 - 1 into hR, the embedding in every branch
     void embed(const int* tok, const float* const* img, int t0, int t1) {
@@ -2477,25 +2665,8 @@ template <class Sh> struct PipeT {
             // scratch and unpacked from the receiving stage's
             if (l == m->l0 && l > 0) {
                 Model* src = &at(l - 1);
-                for (int k = 0; k < dfl::NT && m->df_on(); k++)   // into the last stage: the taps of the earlier ones
-                    if (m->df_taps[k] < l) {
-                        Model* fs = &at(m->df_taps[k]);
-                        const size_t o = (size_t)k * D, pitch = (size_t)dfl::NT * D * 4;
-                        auto copy2 = [&](Model& on, int dir, float* dst, const float* srcp) {
-                            Job* j = add_job(s, on.g, K_COPY, l, dir);
-                            j->what = C_RESIDUAL;
-                            j->aux = (uint32_t)((size_t)T * D * 4);
-                            j->gpu = [dst, srcp, pitch, T](Job&, void* st) {
-                                CK(cudaMemcpy2DAsync(dst, pitch, srcp, pitch, (size_t)D * 4, T, cudaMemcpyDefault, (cudaStream_t)st));
-                            };
-                            return j;
-                        };
-                        Job* fd = copy2(*fs, 2, m->hF + o, fs->taps + o);
-                        edge(prev, fd);
-                        Job* fu = copy2(*m, 1, m->taps + o, m->hF + o);
-                        edge(fd, fu);
-                        fups.push_back(fu);
-                    }
+                if (m->df_on())
+                    Dflash<dfl::A3B>::carry(s, *this, l, T, prev, fups);
                 const int rf = residual;
                 const size_t rb = (size_t)T * DR * (rf ? 2 : 4);
                 if (rf) {
@@ -2630,21 +2801,10 @@ template <class Sh> struct PipeT {
         for (Seg& g : sg)
             cand &= !g.sample || g.sq->plain(Model::CAND_K);
 
-        // the DFlash2 drafter's context of every row, behind the head (every step: a sequence never loses drafting)
-        Job* seed = nullptr;
+        Job* seed = nullptr;   // the DFlash2 drafter's context, behind the head
         auto df_seed = [&](Job* after) {
-            if (!h->df_on())
-                return;
-            seed = gpu(*h, K_MTP, -1, [h, T](cudaStream_t q) { h->run(NL * 8 + 1, T, q, [=](cudaStream_t sq) { h->df_seed(T, sq); }); });
-            edge(after, seed);
-            for (Job* f : fups)
-                edge(f, seed);
-            static const char* fdump = getenv("FB_DFLASH_DUMP");
-            if (fdump) {
-                Job* dj = cpu1(K_HEAD, -1, [h, tok, T] { h->df_dump(fdump, tok->data(), T); });
-                edge(seed, dj);
-                seed = dj;
-            }
+            if (h->df_on())
+                seed = Dflash<dfl::A3B>::seed_job(s, h, stages[0]->cpu, tok, T, NL * 8 + 1, after, fups);
         };
 
         if (!nlog)
@@ -2705,8 +2865,8 @@ template <class Sh> struct PipeT {
                 g.acc = (int)g.outs.size();
                 if (g.acc >= 2)
                     g.out2 = g.outs[1];
-                for (int k = 1; k < (int)g.tok.size() && k <= g.acc && h->df_on(); k++)   // each DFlash2 draft reached: whether it stood
-                    h->cal.add(h->fraw[g.sq->slot][k], g.outs[k - 1] == g.tok[k]);
+                if (h->df_on())
+                    h->df.stood(g);
             } else {
                 g.out = draw(g.nlog - 1);
             }
@@ -2716,88 +2876,10 @@ template <class Sh> struct PipeT {
         if (gate)
             edge(gate, smp);
 
-        // DFlash2: a block of drafts after each sampled segment's last kept token (drafting slots, up to NDM segments
-        // whose blocks stay inside the context); a segment's drafts are those, up to mtp_depth, whose chances' product
-        // (Calib) is mtp_min_p or more
         if (h->df_on()) {
             no_mtp();   // (the later step of a chain reads no state the drafts do)
-            auto ds = make_shared<vector<int>>();
-            for (int i = 0; i < (int)sg.size() && mtp; i++)
-                if (sg[i].sample && sg[i].sq->slot < h->n2 && sg[i].sq->mtp_ok && sg[i].p0 + (int)sg[i].tok.size() + dfl::BS < CTX &&
-                    (int)ds->size() < dfl::NDM)
-                    ds->push_back(i);
-            if (ds->empty())
-                return s;
-
-            const int nd = (int)ds->size();
-            Job* din = add_job(s, stages[0]->cpu, K_MTP, -1);
-            din->cpu = [h, segs, ds, s](Job&, int) {
-                s->mtp_t0 = now_ns();
-                h->df_plan(*segs, *ds);
-            };
-            edge(smp, din);
-            Job* dup = add_job(s, h->g, K_COPY, -1, 1);
-            dup->what = C_MTP;
-            dup->aux = (uint32_t)(sizeof(Meta) + (size_t)nd * dfl::BS * D * 4);
-            dup->gpu = [h, nd](Job&, void* q) {
-                const auto st = (cudaStream_t)q;
-                CK(cudaMemcpyAsync(h->fmd, h->hfm, meta_bytes(*h->hfm), cudaMemcpyHostToDevice, st));
-                CK(cudaMemcpyAsync(h->fx, h->hfx, (size_t)nd * dfl::BS * D * 4, cudaMemcpyHostToDevice, st));
-                CK(cudaMemcpyAsync(h->fdid, h->hfdid, dfl::NDM * 4, cudaMemcpyHostToDevice, st));
-            };
-            edge(din, dup);
-            Job* dp = gpu(*h, K_MTP, -1, [h, nd](cudaStream_t q) { h->run(NL * 8 + 2, nd * dfl::BS, q, [=](cudaStream_t sq) { h->df_pass(nd, sq); }); });
-            edge(dup, dp);
-            edge(seed, dp);
-            Job* drafts = add_job(s, h->g, K_COPY, -1, 2);
-            drafts->what = C_DRAFTS;
-            drafts->gpu = [h](Job&, void* q) {
-                CK(cudaMemcpyAsync(h->hfdid, h->fdid, dfl::BS * dfl::NDM * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
-                CK(cudaMemcpyAsync(h->hfconf, h->fconf, dfl::BS * dfl::NDM * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
-            };
-            edge(dp, drafts);
-            Job* to_segs = add_job(s, stages[0]->cpu, K_MTP, -1);
-            to_segs->cpu = [h, segs, ds, s](Job&, int) {
-                s->mtp_ns = now_ns() - s->mtp_t0;
-                for (int g = 0; g < (int)ds->size(); g++) {
-                    Seg& sq = (*segs)[(*ds)[g]];
-                    auto& raw = h->fraw[sq.sq->slot];
-                    double stand = 1;
-                    sq.mdraft = -1;
-                    sq.mmore.clear();
-                    sq.mstand.clear();
-                    for (int i = 1; i < dfl::BS; i++)
-                        raw[i] = h->hfconf[i * dfl::NDM + g];
-                    for (int i = 1; i <= mtp_depth && (stand *= h->cal.at(raw[i])) >= mtp_min_p; i++) {
-                        const int d = h->hfdid[i * dfl::NDM + g];
-                        if (i > 1)
-                            sq.mmore.push_back(d);
-                        else
-                            sq.mdraft = d;
-                        sq.mstand.push_back((float)stand);
-                    }
-                }
-
-                static const char* fdump = getenv("FB_DFLASH_DUMP");
-                static std::mutex dmu;   // (the waves' steps side by side)
-                if (fdump)
-                    if (lock_guard lk(dmu); FILE* f = fopen((string(fdump) + ".drafts").c_str(), "ab")) {
-                        for (int g = 0; g < (int)ds->size(); g++) {
-                            int32_t r[2 + dfl::BS];
-                            float c[dfl::BS - 1];
-                            r[0] = h->hfm->sslot[g];
-                            r[1] = h->hfm->pos[h->hfm->s0[g]];
-                            for (int i = 0; i < dfl::BS; i++)
-                                r[2 + i] = h->hfdid[i * dfl::NDM + g];
-                            for (int i = 1; i < dfl::BS; i++)
-                                c[i - 1] = h->hfconf[i * dfl::NDM + g];
-                            fwrite(r, 4, 2 + dfl::BS, f);
-                            fwrite(c, 4, dfl::BS - 1, f);
-                        }
-                        fclose(f);
-                    }
-            };
-            edge(drafts, to_segs);
+            if (mtp)
+                Dflash<dfl::A3B>::draft_jobs(s, h, stages[0]->cpu, segs, NL * 8 + 1, smp, seed);
             return s;
         }
 

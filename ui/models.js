@@ -1,7 +1,7 @@
 // Model page: a row per model with a cell per package (quant: its size, whether it fits this machine, installed,
-// loaded or downloading), the selected package's details and actions beside them (download with progress, cancel,
-// resume, load / unload / delete), and the folders for packages and the KV disk cache (the front end's /catalog)
-import { st, fmtBytes } from "./state.js";
+// loaded or downloading), and the selected package's details and actions beside them (download with progress, cancel,
+// resume, load / unload / delete), from the front end's /catalog. The loaded model's settings above them: settings.js
+import { st } from "./state.js";
 
 const ABOUT = {   // a model's tagline and its description
   qfn: ["125B MoE · 6B active", "125B hybrid MoE, 6B active per token. Experts that miss VRAM run on the CPU from RAM, so RAM plus VRAM sets its speed."],
@@ -131,7 +131,6 @@ export function modelsView(host) {
       u.append(button("Update", () => post("/update", {}), true));
       card.append(u);
     }
-    if (st.sys?.engine?.status === "error") card.append(el("div", `The engine stopped: ${st.sys.engine.error}`, "mdl-err"));
     if (message) card.append(el("div", message, "mdl-err"));
     const rows = el("div", undefined, "mdl-models");
     rows.style.setProperty("--quants", quants.length);
@@ -180,9 +179,8 @@ export function modelsView(host) {
     const loaded = data.packages.find((x) => x.loaded);
     if (stopped) {
       acts.append(button("Load again", () => post("/engine", { model: p.key }), true), button("Unload", () => post("/engine", { model: null })));
-      notes.push(el("div", "Its settings are on the Settings page, which can also put back the ones it last ran with.", "hint"));
     } else if (p.loaded) {
-      acts.append(button("Unload", () => post("/engine", { model: null })));
+      acts.append(button("Unload", () => post("/engine", { model: null })), button("Reload", () => post("/restart", {})));
     } else if (p.installed) {
       acts.append(button("Load", () => post("/engine", { model: p.key }), true),
         button("Delete", () => confirm(`Delete ${p.file}?`) && post("/catalog", { action: "delete", key: p.key })));
@@ -201,30 +199,6 @@ export function modelsView(host) {
     card.append(...notes);
     if (acts.childElementCount) card.append(acts);
     return card;
-  }
-
-  function folder(title, path, free, isDefault, key, note) {
-    const box = el("div", undefined, "mdl-folder");
-    const head = el("div", undefined, "mdl-fh");
-    head.append(el("b", title), el("span", `${fmtBytes(free)} free`, "mdl-muted"));
-    const line = el("div", undefined, "mdl-fl");
-    line.append(el("code", path), button("Change…", async () => {
-      const r = await post("/pick-folder", { start: path });
-      return r.path ? post("/paths", { key, dir: r.path }) : null;
-    }, false, `change-${key}`));
-    if (!isDefault) line.append(button("Default", () => post("/paths", { key, dir: "" }), false, `default-${key}`));
-    box.append(head, line, el("div", note, "hint"));
-    return box;
-  }
-
-  function storage() {
-    const s = el("div", undefined, "card"), sh = el("div", undefined, "card-h");
-    sh.append(el("h2", "Storage"));
-    s.append(sh, folder("Model packages", data.models_dir, data.free, data.models_default, "models_dir",
-      "Packages already in the old folder stay there when this changes; move them over to keep them."),
-    folder("KV disk cache", data.kv_dir, data.kv_free, data.kv_default, "kv_dir",
-      "Snapshots of conversations, so a returning prompt skips its prefill; safe to delete. Takes effect when the engine next starts."));
-    return s;
   }
 
   function draw() {
@@ -249,7 +223,7 @@ export function modelsView(host) {
     const layout = el("div", undefined, "mdl-layout"), p = visible.find((x) => x.key === sel);
     layout.append(models(list, quants));
     if (p) layout.append(detail(p));
-    host.replaceChildren(layout, storage());
+    host.replaceChildren(layout);
     if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
   }
 

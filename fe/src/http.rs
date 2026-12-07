@@ -191,7 +191,16 @@ async fn paths_post(State(app): State<Arc<App>>, request: JsonBody) -> Result<Js
 // the server settings (desktop.json): the port, the model alias /v1/models lists, and the Chat page's history
 async fn server_get(State(app): State<Arc<App>>) -> Json<Value> {
     let model = app.backend.ready().ok().map(|(s, _)| s.model.clone());
-    Json(json!({"port":crate::paths::port(), "serving":app.port.load(Ordering::Relaxed), "flag":app.port_flag,
+    let config = app.engine.lock().await.config.clone();
+    let mut command = vec![std::env::current_exe().unwrap_or_default()]; // what starts this app again
+    let mut args = std::env::args_os().skip_while(|a| a != "--root");
+    if let (Some(flag), Some(root)) = (args.next(), args.next()) {
+        command.extend([flag.into(), root.into()]);
+    }
+    if config != crate::paths::data().join("flashbang.yaml") {
+        command.extend(["--config".into(), config]);
+    }
+    Json(json!({"command":command, "port":crate::paths::port(), "serving":app.port.load(Ordering::Relaxed), "flag":app.port_flag,
         "alias":crate::paths::alias().unwrap_or_default(), "model":model, "chat_history":crate::chats::enabled(),
         "chats_dir":crate::chats::dir(), "chats_default":crate::paths::setting("chats_dir").is_none()}))
 }
@@ -242,7 +251,22 @@ async fn pick_folder(request: JsonBody) -> Result<Json<Value>> {
     Ok(Json(json!({"path":picked})))
 }
 // the selected model again (after an error: started again); {"undo":true}: first the settings it last ran with
+// until the engine has taken the setting changes sent: between steps, after its start or a rebuild of its memory
+async fn applied(app: &App) {
+    let wait = async {
+        while let Ok((session, _)) = app.backend.ready() {
+            let sent = session.sets.load(Ordering::Relaxed);
+            let config = app.backend.lock().frames.get(&ipc::CONFIG).and_then(|r| serde_json::from_slice::<Value>(&r.body).ok());
+            if sent == 0 || config.is_some_and(|c| c["applied"].as_u64() >= Some(sent)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(60), wait).await;
+}
 async fn restart(State(app): State<Arc<App>>, request: JsonBody) -> Result<Json<Value>> {
+    applied(&app).await;
     let model = {
         let mut engine = app.engine.lock().await;
         if request.is_ok_and(|Json(r)| r["undo"] == true) && !engine.running() {
@@ -323,6 +347,8 @@ async fn settings_post(State(app): State<Arc<App>>, request: JsonBody) -> Result
             &serde_json::to_vec(&Value::Object(values)).unwrap(),
         )
         .map_err(|e| ApiError::unavailable(e.to_string()))?;
+    session.sets.fetch_add(1, Ordering::Relaxed);
+    applied(&app).await;
     Ok(Json(json!({"ok":true})))
 }
 
@@ -1291,7 +1317,6 @@ fn asset(name: &str) -> Response {
         "models.js",
         "tensors.js",
         "speed.js",
-        "memory-config.js",
         "memory-plan.js",
         "settings.js",
         "state.js",

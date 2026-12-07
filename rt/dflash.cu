@@ -44,7 +44,8 @@ __device__ __forceinline__ void head_norm_rope(float* a, const float* w, float e
     rope_pair(a[1], a[3], l + 32, p, theta);
 }
 
-__global__ void k_tap(const float4* x, float* taps, int k, int T) {
+template <class S> __global__ void k_tap(const float4* x, float* taps, int k, int T) {
+    constexpr int D = S::D;
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)T * D / 4)
         return;
@@ -53,14 +54,16 @@ __global__ void k_tap(const float4* x, float* taps, int k, int T) {
     ((float4*)(taps + (t * NT + k) * D))[c] = x[i];
 }
 
-// a block of 4 warps a row and layer: K's heads normed and rotated, V's as they are
+// a block of 2 NKV warps a row and layer: K's heads normed and rotated, V's as they are
+template <class S>
 __global__ void k_ctx(const float* kv, size_t ls, DfNorms kn, float eps, float theta, __nv_bfloat16* ring, int nring, const Meta* m) {
+    constexpr int NKV = S::NKV, KVW = S::KVW;
     const int t = blockIdx.x, layer = blockIdx.y, w = threadIdx.x >> 5, l = threadIdx.x & 31;
     const int slot = m->slot[t], p = m->pos[t];
     if (slot >= nring)
         return;
 
-    const float* src = kv + layer * ls + (size_t)t * 2 * KVW + w * HD;   // warps 0, 1: K's heads; 2, 3: V's
+    const float* src = kv + layer * ls + (size_t)t * 2 * KVW + w * HD;   // the first NKV warps: K's heads; the others: V's
     float a[4];
     for (int i = 0; i < 4; i++)
         a[i] = src[l + 32 * i];
@@ -71,7 +74,8 @@ __global__ void k_ctx(const float* kv, size_t ls, DfNorms kn, float eps, float t
         dst[l + 32 * i] = __float2bfloat16(a[i]);
 }
 
-__global__ void k_conv(const float* x, const float* dyn, const float* base, int s, float* y, bool add, int n) {
+template <class S> __global__ void k_conv(const float* x, const float* dyn, const float* base, int s, float* y, bool add, int n) {
+    constexpr int D = S::D, DYN = S::DYN;
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)n * D)
         return;
@@ -85,7 +89,8 @@ __global__ void k_conv(const float* x, const float* dyn, const float* base, int 
 }
 
 // a block of 8 warps a row: warps over its NH q heads, then its NKV k heads
-__global__ void k_qk(float* qkv, const float* qn, const float* kn, float eps, float theta, const Meta* m) {
+template <class S> __global__ void k_qk(float* qkv, const float* qn, const float* kn, float eps, float theta, const Meta* m) {
+    constexpr int NH = S::NH, NKV = S::NKV, QKV = S::QKV;
     const int t = blockIdx.x, w = threadIdx.x >> 5, l = threadIdx.x & 31, p = m->pos[t];
     for (int h = w; h < NH + NKV; h += 8) {
         float* x = qkv + (size_t)t * QKV + h * HD;
@@ -98,22 +103,25 @@ __global__ void k_qk(float* qkv, const float* qn, const float* kn, float eps, fl
     }
 }
 
-// a block of 256 a draft block, KV head, half of its q heads and key split, as rt/ink.cu's k_sattn: its QR rows (block
-// row r / 4, head r % 4 of the half; warp w holds block row w), keys in tiles of SKT staged in shared memory (f16), the
+// a block of 256 a draft block, 4 q heads (of one KV head) and key split, as rt/ink.cu's k_sattn: its QR rows (block
+// row r / 4, head r % 4 of the 4; warp w holds block row w), keys in tiles of SKT staged in shared memory (f16), the
 // context's (from the ring) before the block's; scores 4 rows x 1 key a thread, the output 4 rows x 4 dims. The tiles
 // split over gridDim.z blocks, 2 tiles a block at least; each split's softmax partials (max, sum, values a row) into
-// part, merged by the last block of the (draft block, KV head, half) to finish: each row's split weights first
+// part, merged by the last block of the (draft block, q heads) to finish: each row's split weights first
 constexpr int QR = BS * 4, SKT = 32, KLD = HD + 2, SQ = HD + 4;
 static_assert(SPLIT <= 16 && QR * 8 == 256, "the merge: 8 threads a row, two splits each");
-__device__ unsigned g_cnt[NDM * NKV * 2];
+__device__ unsigned g_cnt[NDM * 8];   // (up to 32 q heads)
+template <class S>
 __global__ void __launch_bounds__(256) k_attn(const float* qkv, const __nv_bfloat16* ring, int layer, float* out, const Meta* m, float* part) {
+    constexpr int NH = S::NH, QKV = S::QKV, KVW = S::KVW;
+    static_assert(S::G % 4 == 0 && NH <= 32, "4 q heads a block, of one KV head");
     __shared__ __align__(16) float sq[QR][SQ];
     __shared__ __align__(16) __half sk[SKT][KLD], sv[SKT][KLD];
     __shared__ float ss[QR][SKT + 1];
     __shared__ float sm[QR], sl[QR], sa[QR];
     __shared__ int slo[BS];
     __shared__ float sf[QR][SPLIT];   // the merge: each split's weight in a row
-    const int g = blockIdx.x, y = blockIdx.y, kh = y / 2, h0 = kh * G + (y % 2) * 4, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int g = blockIdx.x, y = blockIdx.y, h0 = y * 4, kh = h0 / S::G, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     if (g >= m->nseg)
         return;
 
@@ -191,7 +199,7 @@ __global__ void __launch_bounds__(256) k_attn(const float* qkv, const __nv_bfloa
                 }
             }
             const int u = k0 + lane;
-            const bool ok = u < nk && (u < nc ? u >= slo[w] : u - nc <= w);
+            const bool ok = u < nk && (u < nc ? u >= slo[w] : !S::CAUSAL || u - nc <= w);
             for (int i = 0; i < 4; i++)
                 ss[4 * w + i][lane] = ok ? sc[i] : -INFINITY;
         }
@@ -237,7 +245,7 @@ __global__ void __launch_bounds__(256) k_attn(const float* qkv, const __nv_bfloa
         return;
     }
 
-    float* pb = part + (size_t)(g * gridDim.y + y) * gridDim.z * QR * (HD + 2);   // this (draft block, KV head, half)'s partials
+    float* pb = part + (size_t)(g * gridDim.y + y) * gridDim.z * QR * (HD + 2);   // this (draft block, q heads)'s partials
     float* pp = pb + (size_t)sp * QR * (HD + 2);
     for (int i = 0; i < 4; i++)
         for (int u = 0; u < 4; u++)
@@ -298,7 +306,8 @@ __global__ void __launch_bounds__(256) k_attn(const float* qkv, const __nv_bfloa
     }
 }
 
-__global__ void k_swiglu(const float* gu, float* h, int n) {
+template <class S> __global__ void k_swiglu(const float* gu, float* h, int n) {
+    constexpr int FF = S::FF;
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)n * FF)
         return;
@@ -398,29 +407,40 @@ __global__ void __launch_bounds__(256) k_walk(const float* cval, const int* cidx
 
 }   // namespace
 
-void df_tap(const float* x, float* taps, int k, int T, cudaStream_t st) {
-    cu_launch(k_tap, blocks((size_t)T * D / 4, 256), 256, 0, st, (const float4*)x, taps, k, T);
+template <class S> void df_tap(const float* x, float* taps, int k, int T, cudaStream_t st) {
+    cu_launch(k_tap<S>, blocks((size_t)T * S::D / 4, 256), 256, 0, st, (const float4*)x, taps, k, T);
 }
 
+template <class S>
 void df_ctx(const float* kv, size_t lstride, DfNorms kn, float eps, float theta, void* ring, int nring, int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_ctx, dim3(T, NL), 32 * 2 * NKV, 0, st, kv, lstride, kn, eps, theta, (__nv_bfloat16*)ring, nring, m);
+    cu_launch(k_ctx<S>, dim3(T, NL), 32 * 2 * S::NKV, 0, st, kv, lstride, kn, eps, theta, (__nv_bfloat16*)ring, nring, m);
 }
 
-void df_conv(const float* x, const float* dyn, const float* base, int s, float* y, bool add, int n, cudaStream_t st) {
-    cu_launch(k_conv, blocks((size_t)n * D, 256), 256, 0, st, x, dyn, base, s, y, add, n);
+template <class S> void df_conv(const float* x, const float* dyn, const float* base, int s, float* y, bool add, int n, cudaStream_t st) {
+    cu_launch(k_conv<S>, blocks((size_t)n * S::D, 256), 256, 0, st, x, dyn, base, s, y, add, n);
 }
 
-void df_qk(float* qkv, const float* qn, const float* kn, float eps, float theta, int n, const Meta* m, cudaStream_t st) {
-    cu_launch(k_qk, n, 256, 0, st, qkv, qn, kn, eps, theta, m);
+template <class S> void df_qk(float* qkv, const float* qn, const float* kn, float eps, float theta, int n, const Meta* m, cudaStream_t st) {
+    cu_launch(k_qk<S>, n, 256, 0, st, qkv, qn, kn, eps, theta, m);
 }
 
-void df_attn(const float* qkv, const void* ring, int layer, float* o, int nd, const Meta* m, float* part, cudaStream_t st) {
-    cu_launch(k_attn, dim3(nd, 2 * NKV, std::max(1, SPLIT / nd)), 256, 0, st, qkv, (const __nv_bfloat16*)ring, layer, o, m, part);
+template <class S> void df_attn(const float* qkv, const void* ring, int layer, float* o, int nd, const Meta* m, float* part, cudaStream_t st) {
+    cu_launch(k_attn<S>, dim3(nd, S::NH / 4, std::max(1, SPLIT / nd)), 256, 0, st, qkv, (const __nv_bfloat16*)ring, layer, o, m, part);
 }
 
-void df_swiglu(const float* gu, float* h, int n, cudaStream_t st) {
-    cu_launch(k_swiglu, blocks((size_t)n * FF, 256), 256, 0, st, gu, h, n);
+template <class S> void df_swiglu(const float* gu, float* h, int n, cudaStream_t st) {
+    cu_launch(k_swiglu<S>, blocks((size_t)n * S::FF, 256), 256, 0, st, gu, h, n);
 }
+
+#define DF_OPS(S)                                                                                                                  \
+    template void df_tap<S>(const float*, float*, int, int, cudaStream_t);                                                         \
+    template void df_ctx<S>(const float*, size_t, DfNorms, float, float, void*, int, int, const Meta*, cudaStream_t);              \
+    template void df_conv<S>(const float*, const float*, const float*, int, float*, bool, int, cudaStream_t);                      \
+    template void df_qk<S>(float*, const float*, const float*, float, float, int, const Meta*, cudaStream_t);                      \
+    template void df_attn<S>(const float*, const void*, int, float*, int, const Meta*, float*, cudaStream_t);                      \
+    template void df_swiglu<S>(const float*, float*, int, cudaStream_t);
+DF_OPS(A3B)
+DF_OPS(D27)
 
 void df_walk(const float* cval, const int* cidx, const int* ccnt, int ccap, const float* gate, const void* prev, const void* next, int* did,
              float* conf, int nd, cudaStream_t st) {

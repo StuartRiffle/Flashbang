@@ -492,7 +492,7 @@ export function chatView(host) {
       return a;
     };
     if (e.status === "loading") return [`Loading ${e.label}…`];
-    if (e.status === "error") return ["The engine stopped: see ", page("#settings", "Settings"), ", or load a model on the ", page("#model", "Model page"), "."];
+    if (e.status === "error") return ["The engine stopped: see the ", page("#model", "Model page"), "."];
     return ["No model loaded: choose one on the ", page("#model", "Model page"), "."];
   }
 
@@ -598,10 +598,9 @@ export function chatView(host) {
   function redraw(end) {
     const top = log.scrollTop, stick = end || atEnd();
     if (!chat.messages.length) {
-      const box = el("div", "chat-empty"), line = el("div");
-      if (ready()) line.append("Ask something small to see that the model works. Images and text files attach with the paperclip, by pasting or by dropping them here.");
-      else line.append(...notReady());
-      box.append(el("b", "", ready() ? `Chat with ${engine().label}` : "Nothing to chat with yet"), line);
+      const box = el("div", "chat-empty");
+      box.append(el("b", "", ready() ? `Chat with ${engine().label}` : "Nothing to chat with yet"));
+      if (!ready()) box.append(...notReady());
       log.replaceChildren(box);
     } else log.replaceChildren(...chat.messages.map(view));
     log.scrollTop = stick ? log.scrollHeight : top;

@@ -103,6 +103,15 @@ template <class S> void op_gr_write(float* R, const float* s, const float* y, in
 // causal depthwise conv (kernel 4) over each segment's tokens of C channels, then SiLU; the slot's tail (at
 // tail + slot * tstride) holds the 3 previous inputs, oldest first
 void op_conv_silu(float* x, float* tail, size_t tstride, const float* w, int T, int C, const Meta* m, cudaStream_t st);
+// the undo log of a slot's drafts (the dense models): the slot has one state buffer, and a segment with drafts leaves in it
+// the state after its first token, and its drafts' rows in the slot's log. The slot's next segment runs the log's first sbuf
+// rows, the drafts that stood, before its own. A row of one layer: [qkv after the convolution | b gv | a gv | qkv before it]
+struct UndoLog {
+    float* p = nullptr;   // the layer's first row of slot 0
+    size_t stride = 0;    // floats per slot
+    int row = 0;          // floats per row
+};
+void op_conv_silu(float* x, float* tail, size_t tstride, const float* w, int T, int C, const UndoLog& u, const Meta* m, cudaStream_t st);
 // L2-normalize `heads` heads of hd at the start of each token row (row stride ld)
 void op_l2heads(float* x, int T, int ld, int heads, int hd, cudaStream_t st);
 // gated delta rule over each segment's tokens with its slot's state (S + slot * sstride); qkv rows
@@ -110,6 +119,10 @@ void op_l2heads(float* x, int T, int ld, int heads, int hd, cudaStream_t st);
 // the state S is in format sfmt (0 f32, 1 f16, 2 bf16; the math is f32), sstride in elements
 void op_gdn(const float* qkv, const float* b, const float* a, const float* A, const float* dtb, void* S, int sfmt, size_t sstride, float* y,
             int gv, int T, const Meta* m, cudaStream_t st);
+void op_gdn(const float* qkv, const float* b, const float* a, const float* A, const float* dtb, void* S, int sfmt, size_t sstride, float* y,
+            int gv, int T, const UndoLog& u, const Meta* m, cudaStream_t st);
+// the drafts' rows into the log, after op_gdn (op_conv_silu logs its inputs itself)
+void op_undo_log(const float* qkv, const float* b, const float* a, int gv, int T, const UndoLog& u, const Meta* m, cudaStream_t st);
 void op_sigmul(float* y, const float* z, size_t n, cudaStream_t st);
 // NeoX rotary on the first rd (64) dims of each row; row r is token r / heads at its rotary position. Interleaved M-RoPE
 // (sections 11, 11, 10): pair i turns with the position's component i % 3 (t, row, col), one value for text

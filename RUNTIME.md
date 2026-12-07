@@ -101,9 +101,9 @@ the text manifest (llama.cpp's `graph_mtp`): `R'_c = W_eh [RMSNorm(E[next]; enor
 branch, the same two sublayers with blk.40's weights (its experts, gate and up apart, placed with the dense weights on
 the last GPU while it drafts: `TensorCache::nextn`), the mixer `nextn.hc_head_*`.
 
-DFlash2 (the 35B's, in place of its MTP layer with `dflash`; the package's `dflash.manifest.txt`, RadixArk's
-`Qwen4-35B-A3B-Dflash2` as `tool/dflash_pack.py --quant q8_0` converts it: its matrices Q8_0, the selector's codebooks
-bf16; `ModelT::df_*`, `rt/dflash.cu`): 5 layers of 2048 (16 q heads over 2 KV heads of 128, RoPE 1e7 NeoX on all 128
+DFlash2 (the 35B's, in place of its MTP layer with `dflash`; the 27B's: section 2.2; the package's
+`dflash.manifest.txt`, RadixArk's `Qwen4-35B-A3B-Dflash2` as `tool/dflash_pack.py --quant q8_0` converts it: its matrices
+Q8_0, the selector's codebooks bf16; `rt/qfn.h` `Dflash`, `rt/dflash.cu`): 5 layers of 2048 (16 q heads over 2 KV heads of 128, RoPE 1e7 NeoX on all 128
 dims, a window of 2048 positions, SwiGLU 6144, plain RMSNorm, eps 1e-6) draft a block of 8 rows a pass:
 
 ```
@@ -120,7 +120,7 @@ after sampling, for each sampled segment (P: the position after its last kept to
      d_i = C_i[argmax_c u_i[C_i[c]] + Σ_r A[d_i-1][r] g_i[r] B[C_i[c]][r]], d_0 = t     (A, B: [vocab][256] codebooks)
 ```
 
-A draft's chance to stand comes from its softmax probability over the 16 as Inkling's (`ModelT::Calib`, section 2.4),
+A draft's chance to stand comes from its softmax probability over the 16 as Inkling's (`Dflash::Calib`, section 2.4),
 and the conductor verifies drafts as DSF's (section 5): up to `mtp_depth` (auto 7) in a chain slot, one in another
 drafting slot. Taps of layers on earlier stages cross to the last one beside the residual. `FB_DFLASH_DUMP` writes the
 rows and drafts for `tool/dflash_ref.py`, a numpy reference of the drafter that checks the engine's drafts against its own
@@ -158,6 +158,11 @@ GDN as QFN's, but its gated norm uses SiLU(z); attention as QFN's (4 kv heads, n
 MTP from the nextn layer blk.<NL>: x = W_eh [RMSNorm(E[next]; enorm) | RMSNorm(RMSNorm(x_L; output_norm); hnorm)],
     one attention layer with its FFN, draft = argmax W_out RMSNorm(x; shared_head_norm)
 ```
+
+The 27B's DFlash2 drafter (`dflash`; z-lab's `Qwen3.8-27B-DFlash2`, its matrices in the types of z-lab's Q4_K_M GGUF, the
+selector's codebooks bf16) is section 2.1's with 32 q heads over 8 KV heads, width 5120 and SwiGLU 17408, its taps the
+residual ahead of its target layers, and a block that is not causal: each row attends to all 8. It takes 1.25 GiB on the
+last GPU and a ring of 45 MiB per drafting slot.
 
 ### 2.3 DSF forward pass (llama.cpp `deepseek41`, DeepSeek's `inference/model.py`)
 
@@ -282,7 +287,7 @@ after sampling, for each sampled segment (s: its last kept token's position, t: 
 
 Inkling's drafter has no confidence head: a draft's chance to stand is the share of verified drafts with its softmax
 probability (in tenths) that stood, learned as they are verified from a prior of p^2 (`Model::Calib`; the drafter's
-probabilities run high). The conductor verifies them as DSF's (section 5); `mtp_min_p` is 0.3 for Inkling. Features of visits on earlier stages cross to the last one with the stream.
+probabilities run high). The conductor verifies them as DSF's (section 5); `mtp_min_p` is 0.3 for Inkling (DFlash2 0.2, else 0.5). Features of visits on earlier stages cross to the last one with the stream.
 
 Vision (`rt/ink_vision.h`, llama.cpp's inkling2v): a ViT of 23 layers of 1024 over 20 x 20 patches (LayerNorm, a CLS
 token, 2-D rotary embedding, GELU), a 2 x 2 merge and a GELU MLP to 2304.
@@ -295,8 +300,8 @@ line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte bou
 of whole rows named `<entry>.0+<entry>.1+..` on its line, since Hub scanners flag members over 10 GB; `--split-parts`
 rewrites an older package so), `mtp.manifest.txt` (Flash
 Next; DSF's DSpark drafter with its tensors under `mtp.`; the dense models' and the 35B's MTP layer is the text's nextn
-layer), `dflash.manifest.txt` (the 35B's DFlash2 drafter, converted from RadixArk's pinned safetensors by
-`tool/dflash_pack.py`), `vision.manifest.txt`, `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
+layer), `dflash.manifest.txt` (the 35B's and the 27B's DFlash2 drafters, converted from RadixArk's and z-lab's pinned
+safetensors by `tool/dflash_pack.py`), `vision.manifest.txt`, `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
 config (a recipe may bring its own assets), the base model's `LICENSE`, provenance. Each model's quants share its
 vision encoder and MTP layer; Flash Next's and the 35B's Q2 - Q4 each share their n-gram table (the GGUFs' second
 shard; the 35B's Q6 has its own, Q8_0). A GGUF's first shard also loads directly (`--model
@@ -370,7 +375,7 @@ mixer L+1 ...
   MTP pass when drafting: the CPU lays out every row whose next token is now known with that token's embedding, the
   GPU runs the MTP layer (and the draft head on draft rows), drafts go back to their segments. Prompt-only steps
   still run MTP up to its KV append so its cache stays whole.
-- Candidates (QFN, `sample_candidates`): when every sampled row of a step draws from its best 256 logits with nothing
+- Candidates (QFN, the dense models, `sample_candidates`): when every sampled row of a step draws from its best 256 logits with nothing
   adjusting them (greedy, or top-k 1-256 without penalties or bias), the head picks each row's candidates on the GPU
   (a two-pass radix select over the top 22 bits of order-preserving keys, `op_sample_cand`: a superset of the best
   256) and only those cross instead of the rows; the CPU sorts them by value then id as the full-row sampler orders
@@ -445,11 +450,16 @@ loop:
   takes one more; otherwise it is parked (slot state and pages copied to a host blob, slot and pages freed) and
   waits at the back of the queue.
 - **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model and Inkling 64, every load). A
-  sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). Drafting
+  sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). QFN's drafting
   slots (the first `mtp_streams`) keep two recurrent-state buffers, the first `mtp_chain_streams` of them (chain
   slots) the larger of `mtp_depth` and `copy_drafts` (QFN) + 1: the kernels also write the state after each drafted step's tokens but its last to the next
   buffers in turn, and a step that keeps acc of its n tokens continues from buffer (sbuf + acc) % that count, so a rejected draft falls back to the state before it. Sampling each
   row normally and keeping its draft only if it comes out is exact for any sampling.
+- **Undo log** (the dense models, `UndoLog` in `rt/ops.h`): a slot has one state buffer whatever it drafts. A step with
+  drafts leaves in it the state after the segment's first token, and writes what each draft's row feeds the recurrence
+  (its q | k | v before and after the convolution, its gates) to the slot's log, `mtp_depth` rows a GDN layer. The slot's
+  next step first runs the rows that stood (`Seq::sbuf` of them) into the state, then its own. For the 27B a row of every
+  layer is 3.8 MiB, where a state buffer is 77.6. A copy of the state (a snapshot, parking) runs them first (`settle`).
 - **DSpark** (DSF; Inkling's and the 35B's DFlash2 the same way, and copied drafts, section 2.1): every slot may draft
   (DFlash2: the drafting slots), and the drafter's window latents (DFlash2: its context) run in every step, so a
   sequence never loses drafting. Its drafts come with their chances to stand (the confidence head's products;
@@ -460,17 +470,22 @@ loop:
   last hundred or so, a step counting three times the fit's prediction at most (one held up by something else moves it
   little); until the rows have varied, b is a fifth of a row's share, so drafts get tried and measured.
   Cheap rows (latency-bound steps) verify long blocks, dear ones (CPU experts reading DRAM) short or none. The draft
+  A dense model's steps do not cost a + b rows (its GEMMs change kernels at 5 and 33 rows), so its planner uses the measured
+  time of each row count instead (`RowCost`: a running mean, between two counts their line): with the sequences' drafts in
+  order of chance it takes the number with the most expected tokens a second. The draft
   pass itself costs d (its time is measured and kept out of the fit): a wave of n decoding sequences runs it while
   n (1 + g) / (a + b n (1 + k) + d) > n / (a + b n), with g the chance-weighted drafts a step verifies per sequence
   (what it expects to keep) and k their number, averaged; when it does not pay, one pass in 64 refreshes g and k.
 - **MTP chain** (QFN and the dense models, `mtp_depth` > 1, opt-in): the MTP pass runs the layer again on its own draft
   rows' output (QFN's residual; a dense model's after the head's norm, which is what vLLM's qwen3_5_mtp feeds back) and
-  their drafts' embeddings (the draft vocabulary's rows of `token_embd` in bf16 on the last GPU), one position further
+  their drafts' embeddings (the draft vocabulary's rows of `token_embd` in bf16: QFN's on the last GPU, a dense model's in pinned host memory,
+  which the GPU reads a 10 KB row a draft from), one position further
   each time, up to `mtp_depth` drafts; each draft after the first runs only while the draft head's probability is at
   least `mtp_min_p`. A level whose position its sequence's pages (or the step's attention) do not reach runs at
   position 0 of a trash page of the MTP KV cache and its draft is dropped. Not with presence or frequency penalties or
   a reasoning budget that may force a token. Faster for one stream, slower under load (TUNING.md 2.1): a step verifies
-  the drafts after the first only in a chain slot while at most `mtp_chain_streams` streams run, and a step with more
+  the drafts after the first only in a chain slot (a dense model: any drafting slot) while at most `mtp_chain_streams`
+  streams run, and a step with more
   draft rows than that runs the first level alone. New sequences take the lowest free slot, so the chain slots go
   first.
 - **Lighter MTP** (QFN, opt-in, output unchanged: drafts are verified): `mtp_q8` uses Q8_0 copies of Flash Next's MTP
@@ -491,8 +506,29 @@ space (observed growth during graph preparation). Host: pinned staging (mapped: 
 place), the load ring (released after loading), promotion staging, snapshot staging, per-wave upload buffers, and
 the full expert preload (pageable, one block per layer).
 
+The GPUs (`gpus`, by number in nvidia-smi's order) are chosen before CUDA starts, which then sees only those, the
+`head_gpu` last: without a list every one from compute capability 8.6 on with at least a third of the largest one's
+memory, read through NVML (`rt/gpus.h`); a `CUDA_VISIBLE_DEVICES` in the environment is the list the numbers count in.
+
 Sizing at startup: free VRAM per GPU, less `reserve_mib`, capped by `vram_limit_mib` and `expert_mib`; dense
-weights, workspaces and state first; the expert cache gets the rest. Under WDDM a process's free VRAM is its video
+weights, workspaces and state first; the expert cache gets the rest. `reserve_mib` is by default what the CUDA graphs of
+the GPU's layers may take (`waves` x (32 + 0.36 x `graphs` x layers) MiB; they grew by at most 87% of it) and 128 MiB, or
+1 GiB where a display is attached. What is left to auto of `context`, `slots` and `kv_pages` follows from whether the
+whole model fits (`size_state` in `rt/main.cpp`), always with 1 GiB to spare on every GPU:
+
+- **It fits** (a dense model and Inkling must): the longest context of 256K, 192K, 128K, 96K, 64K, 48K and 32K tokens
+  (at most the native one) whose pages fit beside 4 slots, 8 from 96K and 16 from 192K; then up to 64 slots while each
+  has 4096 tokens of pages; then pages in the rest, up to 8192 or a full context a slot. One wave per GPU (on
+  several). A dense model or Inkling that leaves less takes 2 slots and the longest context down to 4K tokens that
+  fits, or says how much is missing and exits.
+- **Some experts stay on the CPU**: every page costs resident experts, so the longest context whose pages take a tenth
+  of the VRAM, 32K at least; slots in about 1/8 of the smallest GPU (at most 32); pages in that tenth, up to 32 a slot,
+  12 a slot at least. A GPU without room for that halves the context and the slots, down to 4K tokens.
+
+An automatic split that leaves a GPU short of what its layers need moves stage boundaries while that makes the model
+fit. A reconfiguration (6.4) sizes slots and pages again, for the context of the start.
+
+Under WDDM a process's free VRAM is its video
 memory budget less its usage: Windows keeps part of each GPU (about 1 GiB on a 24 GiB card) out of the budget, and
 the Memory page shows the unused memory past the budget as OS. `rt/heap.h` replaces global `new`/`delete` and
 counts every C++ allocation by scoped tag (`heap::Scope`) for the Memory page; it does not see CUDA, CRT internals
@@ -528,10 +564,11 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
 - **upload / hybrid**: misses are uploaded on demand into LRU slots (hybrid: only for steps with a prompt segment of
   at least `expert_upload_min` tokens). `expert_upload_rows` / `expert_prefill_rows` leave thin misses on the CPU.
   `expert_host_copies` keeps uploaded bundles in DRAM so evictions need no d2h copy. Promotions are off.
-- **DRAM caches**: per CPU domain a cache of bundles `[gate | up | down]` (`expert_dram_mib` split evenly), filled by
-  IO reads (`fio::BlobLru`). `preload` fills them at startup with the hottest non-resident experts, on their domain's
-  CPUs (first touch). `expert_preload_all` instead loads every bundle into one immutable store (no cache). Under the
-  cpu policy:
+- **DRAM caches**: per CPU domain a cache of bundles `[gate | up | down]` (`expert_dram_mib` split evenly; -1, the
+  default: every CPU expert as far as the RAM available at the start allows beside the n-gram and snapshot caches and
+  a reserve of an eighth of RAM, at least 16 GiB or a quarter of a smaller RAM), filled by IO reads (`fio::BlobLru`).
+  `preload` fills them at startup with the hottest non-resident experts, on their domain's CPUs (first touch).
+  `expert_preload_all` instead loads every bundle into one immutable store (no cache). Under the cpu policy:
   - A miss of a step with prompt tokens evicts the lowest DRAM score (`drec`: the residency score with each step's
     units divided by its 1 + T / 32, so what a copy saves per unit of time), in order from a scan's 32 lowest. A
     prompt chunk uses nearly every expert of a layer, so an LRU cycles through them all; this way a prompt's experts
@@ -546,22 +583,22 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
 
 ### 6.4 Sequence state
 
-- **Slots** (`slots`, 0: auto): per stage the GDN states and conv tails of its layers, the n-gram history (QFN).
-  Slot s's first buffer: `s < nc ? nb s : s < n2 ? 2 s + nc (nb - 2) : s + n2 + nc (nb - 2)` (ops.h `sbuf_first`;
+- **Slots** (`slots`, 0: auto, 6.1): per stage the GDN states and conv tails of its layers, the n-gram history (QFN). A dense
+  model has one buffer a slot, and an undo log (section 5) for each that may draft. QFN's slot s's first buffer: `s < nc ? nb s : s < n2 ? 2 s + nc (nb - 2) : s + n2 + nc (nb - 2)` (ops.h `sbuf_first`;
   n2 drafting slots, the first nc of them chain slots with nb = max(`mtp_depth`, `copy_drafts`) + 1, the rest 2).
-  With DFlash2 the last stage also keeps each drafting slot's context ring (11.25 MiB, bf16).
-- **KV pages** (`kv_pages`, 0: 12 a slot, at least one full `context`): 128 tokens, the same page numbers on every
-  stage; a page holds that stage's attention layers' K/V rows, the MTP layer's rows, and QFN's indexer keys
-  (`IPAGE` floats a layer). A sequence's page table travels in `Meta`. A free page that held tokens keeps its page
-  key (section 7) in an LRU: a copy into VRAM (a restore, an unpark) takes back the pages that still hold its tokens
-  instead of copying them, and other uses take such pages only when no empty one is left, the longest free first (a
-  sequence's last pages before its first ones, which more prompts share). The empty pages are a stack, sorted whenever
-  every page is free so they are handed out from 0 again (the UI's page table stays tidy).
+  With DFlash2 the last stage also keeps each drafting slot's context ring (bf16; the 35B's 11.25 MiB, the 27B's 45).
+- **KV pages** (`kv_pages`, 0: auto, 6.1; at least one full `context` whatever it says): 128 tokens, the same page
+  numbers on every stage; a page holds that stage's attention layers' K/V rows, the MTP layer's rows, and QFN's
+  indexer keys (`IPAGE` floats a layer). A sequence's page table travels in `Meta`. A free page that held tokens keeps
+  its page key (section 7) in an LRU: a copy into VRAM (a restore, an unpark) takes back the pages that still hold its
+  tokens instead of copying them, and other uses take such pages only when no empty one is left, the longest free
+  first (a sequence's last pages before its first ones, which more prompts share). The empty pages are a stack, sorted
+  whenever every page is free so they are handed out from 0 again (the UI's page table stays tidy).
 - Formats: `state_format` (bf16 default; f32, f16), `kv_format` (f16 default; f32, bf16, e4m3; DeepSeek's and Inkling's
   kernels have no e4m3, so it is f16 for them).
-- Context: `context` up to 1048576 (`KPS` pages). Up to position 4096 the original attention/indexer kernels run;
-  beyond, dense attention uses tiled online softmax and QSA a global score pass with exact radix selection.
-  `yarn_factor` / `yarn_original` apply static YaRN to every rotation (attention, MTP, indexer).
+- Context: `context` up to 1048576 (`KPS` pages; 0: auto, 6.1). Up to position 4096 the original attention/indexer
+  kernels run; beyond, dense attention uses tiled online softmax and QSA a global score pass with exact radix
+  selection. `yarn_factor` / `yarn_original` apply static YaRN to every rotation (attention, MTP, indexer).
 - **Reconfiguration** (drain settings): with nothing in flight, graphs are destroyed, state and expert spaces are
   reallocated, residency refilled and uploaded, graphs prepared again, and running sequences prefilled again from
   their tokens. Dense models record drain settings as restart-only.
@@ -582,13 +619,16 @@ boundaries. Taken at the front end's cache points (a prompt chunk ends there), a
 of a prompt (streams of at least `kv_min_tokens`; not a prompt's end 16 tokens or less after a cache point, as a
 chat's generation prompt is). A full KV page is a function of the tokens up to its end, so it is stored once, keyed by
 their hash (its page key, which also says whether its MTP rows are whole), and shared by every snapshot that starts
-with those tokens. Keys are 128 bits, two independent hashes of the tokens (FNV-1a and a multiply-xorshift), and name
-the files (32 hex digits); a file's header holds its key, which a load checks. A snapshot's record holds its tokens, the slot's state (GDN states, conv tails, n-gram history, DFlash2's ring) and
-its last, partial page; a page holds every attention layer's K/V rows, the MTP layer's and QFN's indexer page; both in
-layer order (restores under any split). A save copies only the pages not stored yet and a restore only those not still
-in VRAM (section 6.4), so a tool loop's turn moves the slot state (59 MiB for QFN) and its new pages, not the whole
-context's KV. Records and pages share a DRAM LRU (`kv_dram_mib`) in front of a file each (`kv_dir`, by default
-`flashbang-kv` in the temporary folder; aged out by `kv_disk_days`,
+with those tokens. Keys are 128 bits, two independent hashes of the tokens (FNV-1a and a multiply-xorshift). A file's
+name says what it holds, `<fingerprint>-<key>.kvp` for a page and `<fingerprint>-<key>-<tokens>[m].kv` for a record
+(m: its MTP rows are whole), so a start lists the folder and opens nothing: the first open of a new file took 6 ms on
+the development PC (later ones 0.04 ms), a minute for 10,000 files. Its header holds the same, which a load checks. Files
+of other names (older versions') are deleted. A snapshot's record holds its tokens, the slot's state (GDN states, conv
+tails, n-gram history, DFlash2's ring) and its last, partial page; a page holds every attention layer's K/V rows, the
+MTP layer's and QFN's indexer page; both in layer order (restores under any split). A save copies only the pages not
+stored yet and a restore only those not still in VRAM (section 6.4), so a tool loop's turn moves the slot state (59
+MiB for QFN) and its new pages, not the whole context's KV. Records and pages share a DRAM LRU (`kv_dram_mib`) in
+front of a file each (`kv_dir`, by default `flashbang-kv` in the temporary folder; aged out by `kv_disk_days`,
 `kv_disk_gib`; a save touches the page files it refers to, at most hourly). One worker does the copies and, while no
 copy waits, the file writes. A request resumes from the longest snapshot that is a proper prefix of its prompt.
 `kv_fp` (model, formats, MTP, YaRN, layout) is hashed into every key: change it whenever what a page or snapshot holds
@@ -640,13 +680,16 @@ tokens.
   engine (stop old, then spawn new with a fresh shared-memory session). On Windows the engine runs in a
   kill-on-close Job Object; on Linux with a parent-death signal. Engine settings come from `flashbang.yaml` plus
   front end arguments after `--`; model, ipc, config and mode belong to the front end.
+- **A starting engine**: its stats name the phase of the start (`loading`: reading the weights, uploading experts, ..)
+  until its loop runs. Until then the status is `loading` and the dashboard's pill, the Model page and the tray's status
+  window show the phase; requests (the test query too) are taken and wait.
 - **A stopped engine**: when the engine exits (it refuses to start, or crashes), its model stays selected with the
-  status `error` and the last line the engine wrote (not a stats line) as the reason: the dashboard, the Settings
-  page and the tray's status window show it, and Restart or Load starts it again. While no engine runs, the front
+  status `error` and the last line the engine wrote (not a stats line) as the reason: the Model and Settings pages and
+  the tray's status window show it, and Restart engine or Load starts it again. While no engine runs, the front
   end reads and writes the settings with the engine executable's `--mode settings` (the same file, sections and
-  defaults), so the Settings page keeps working; the next start applies what changed. The front end remembers the
+  defaults), so both pages keep working; the next start applies what changed. The front end remembers the
   settings in force while a model last ran (a restart setting keeps its old value until the restart); when that
-  model stops with an error, the Settings page lists what differs now and offers to put it back and restart
+  model stops with an error, they list what differs now and offer to put it back and restart
   (`/restart` with `{"undo":true}`).
 - **Folders** (`fe/src/paths.rs`): the install folder (the executables; `rt/` beside the front end), the data folder
   (`flashbang.yaml`, `desktop.json` with the front end's own settings, logs in `local/flashbang/`) and the models
@@ -654,10 +697,10 @@ tokens.
   `%LOCALAPPDATA%\Flashbang`, which updates and uninstalls leave alone. The models folder is `models_dir`, else
   `FLASHBANG_MODEL_PATH`, else `.cache/flashbang/models` in the home folder (the engine looks there for a `model`
   given as a file name alone, and the tools default to it). `models_dir` and `kv_dir` (passed to the engine as
-  `--kv-dir`) are set on the Model page, `port`, `model_alias`, `chat_history` and `chats_dir` on the Settings
-  page's Server card (`/server`).
-- **Saved chats** (`fe/src/chats.rs`): while `chat_history` is on (off by default; the Chat page and the Server card
-  switch it), the Chat page saves each chat as `<id>.json` in `chats_dir`, else `chats` in the data folder: its
+  `--kv-dir`; `/paths`), `port`, `model_alias`, `chat_history` and `chats_dir` (`/server`) are set on the Settings
+  page.
+- **Saved chats** (`fe/src/chats.rs`): while `chat_history` is on (off by default; the Chat and Settings pages switch
+  it), the Chat page saves each chat as `<id>.json` in `chats_dir`, else `chats` in the data folder: its
   options, its messages and their attachments (images as data URLs, text files as text), the whole file written again
   through a `.part` file after each change. `/chats` lists them (title, time, message count; a JSON file without a
   `messages` list is not a chat), `/chats/<id>` reads, writes (PUT) and deletes them; ids are letters, digits, `-`
@@ -732,11 +775,12 @@ tokens.
 - **UI** (`ui/`, plain JS modules, Canvas 2D / WebGL 2, no build step; the front end embeds the files at build
   time): timeline of every lane, the experts' marks and the KV store's copies and files, load strip (right-click: the
   pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;
-  "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars, budgets
-  and DRAM caches; redrawn once a second, and when a memory report arrives), Model (a row per model with a cell per
-  package: size colored by fit, installed, loaded or a download's progress; the selected package's details and
-  actions: download, cancel, resume, load, unload, delete; folders; updates), Chat (below), Tensors (tensor viewer),
-  Settings (with the front end's Server card: port, model alias, chat history and its folder). During startup the
+  "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars; redrawn once a
+  second, and when a memory report arrives), Model (the loaded model's settings, section 10; a row per model with a
+  cell per package: size colored by fit, installed, loaded or a download's progress; the selected package's details and
+  actions: download, cancel, resume, load, unload, reload, delete; updates), Tensors (tensor viewer), Chat (below),
+  Settings (the machine's and the server's, section 10). While settings wait for a restart, or the engine stopped, the
+  header has Restart engine on every page. During startup the
   conductor keeps the telemetry going while a helper thread runs the long phases (`expert_preload_all`'s reads, a
   span per expert on the IO rows; building the stages), so the timeline moves. Telemetry arrives batched over
   `/ws?batch=1`; a browser that connects gets the latest machine metrics, hello, memory report, stats and settings,
@@ -766,19 +810,29 @@ the running model's section of it, then `--<key> <value>`. The UI changes them t
 running, through the engine executable's `--mode settings`, section 9) and every change is saved to the file; a
 setting at its default, the model's own (`model/*.h`) included, stays commented out. Classes:
 **live** (next step), **drain** (rebuilds memory with nothing in flight, see 6.4), **restart** (the front end
-restarts the engine). Every setting's help text is in the table in `rt/config.h`. The Settings page groups them by
-section with their own controls; a setting at its default shows as Auto (choosing Auto writes the default, which
-the file keeps commented out), restart settings are marked, and the Memory page owns the budgets and DRAM caches.
-`poll_spin_us`, `poll_max_us`, `stats` and `yarn_original` are only in the file and on the command line.
+restarts the engine; one changed back no longer waits for it). Every setting's help text is in the table in
+`rt/config.h`.
+
+The UI (`ui/settings.js`) has the per-model settings on the Model page, above the models while one is loaded, loading
+or stopped: a switch and a VRAM budget per GPU, the layer split, context, KV cache, streams, formats, drafts, images
+and the RAM caches, with scheduling, drafting and long context folded below. The Settings page has the rest: server,
+folders, CPU, prompt cache, serving, and the command line that starts the app with the values shown (every setting, or
+those changed; `/server` gives the executable). A setting at its default shows as Auto, with what it came to (choosing
+Auto writes the default, which the file keeps commented out), and restart settings are marked. `expert_policy` and its
+upload settings, `prefill_budget`, `prefill_workers`, `prefill_overlap`, `promote`, `sample_candidates`,
+`reserve_mib`, `poll_spin_us`, `poll_max_us`, `stats` and `yarn_original` are only in the file and on the command
+line. Where one is not at its default, its page lists it with a button to
+put it back.
 
 Per model: a section at the end of the file, named by the model's id (`qfn:`, `27b:`, `9b:`, model/models.h), holds
 its own values over the shared ones (indented `key: value` lines). The engine finds it by the package's file name
-(`settings:` at startup names the values in force) and checks that against the tensors once the model is open. The
-settings whose good value depends on the model's layers and KV page (`split`, `vram_limit_mib`, `reserve_mib`,
-`expert_mib`, `slots`, `kv_pages`, `waves`, `stage0_waves`, `graphs`, `mtp_streams`) are saved there when the UI
-changes them, and so is any setting the section already has; a value equal to the shared one leaves the section. The
-UI marks them with the model's id. What is shared is what describes the machine or the client (GPUs, workers, DRAM
-caches, context, formats): a split or KV page count tuned for QFN can keep a dense model from starting, or slow it.
+(`settings:` at startup names the values in force) and checks that against the tensors once the model is open. What
+describes the model (its GPUs, split and VRAM, context, slots and KV pages, formats, waves and graphs, drafts, images,
+expert and n-gram caches: the `per_model` list in `rt/config.h`) is saved there when the UI changes it, and so is any
+setting the section already has; a value equal to the shared one leaves the section. A shared value of such a setting
+holds for every model without its own. What is shared is what describes the machine or the clients: a split or KV page
+count tuned for QFN can keep a dense model from starting, or slow it. `gpus: 2` without brackets, a count in files of
+0.8, means the first two.
 
 ## 11. Correctness tools
 

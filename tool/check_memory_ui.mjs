@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { GiB, gpuLimits, cacheBytes, hostLimit, arenaSettings } from "../ui/memory-plan.js";
+import { GiB, gpuLimits, graphMargin, graphUse, cacheBytes, hostLimit, vramLimits } from "../ui/memory-plan.js";
 
 const v = { mtp: "1", vision: "1", slots: "64", waves: "4", graphs: "16", split: "24", expert_preload_all: "1",
   expert_dram_mib: "0", ngram_dram_mib: "64", kv_dram_mib: "0", context: "32768", kv_pages: "512" };
@@ -12,10 +12,9 @@ const spaces = [0,1].flatMap((device) => [
   { device, name: "experts", cap: 16 * GiB, parts: [] },
   { device, name: "state", cap: 4 * GiB, parts: [{label:"GDN recurrent state",bytes:3*GiB},{label:"KV cache: keys",bytes:GiB}] },
   { device, name: "VRAM", cap: 2 * GiB, parts: [{label:"dense weights",bytes:GiB},{label:"scratch",bytes:GiB}] }]);
-for (const budgets of [[8,8],[8,16],[12,12],[8,24],[16,16],[12,24],[16,24],[20,24],[24,24]]) {
-  const arenas = arenaSettings(v,h,budgets,gpuLimits(v,h,sys,spaces));
-  assert(arenas.vram_limit_mib.split(",").every((n,d) => +n > 0 && +n < budgets[d]*1024));
-}
+assert.equal(vramLimits({vram_limit_mib:""},1,16000,2),"0,16000","one GPU's budget leaves the other on auto");
+assert.equal(vramLimits({vram_limit_mib:"9000"},0,0,2),"0,9000","a value for every GPU is kept for the others");
+assert.equal(vramLimits({vram_limit_mib:"0,16000"},1,0,2),"","no budgets: the default");
 const single = {...h,gpus:1,bounds:[0,48],memory:{...h.memory,devices:[h.memory.devices[1]]}};
 const blocked = {...sys,gpus:[{pci:sys.gpus[0].pci,mem_used:24*GiB,display_active:true},{pci:sys.gpus[1].pci,mem_used:1*GiB,display_active:false}]};
 const limits = gpuLimits(v,single,blocked,[]);
@@ -23,12 +22,10 @@ assert(limits[0].base < 3*1024,"CUDA/NVML mapping must use PCI identity");
 assert(limits[0].min >= 2 && limits[0].max === 23, "an idle GPU offers its capacity less 512 MiB");
 const safe = gpuLimits(v,h,sys,spaces);
 for (let d=0;d<safe.length;d++) {
-  const alloc = arenaSettings(v,h,safe.map(l=>l.min),safe).vram_limit_mib.split(',').map(Number);
-  assert(alloc[d] >= safe[d].fixed+256, "minimum includes the fixed allocations");
+  assert(safe[d].min*1024-safe[d].base-graphUse(graphMargin(v,h,d)) >= safe[d].fixed+256, "minimum includes the fixed allocations");
   assert.equal(safe[d].max, 23, "a budget is the engine's own VRAM");
 }
-const reserve = arenaSettings(v,h,[22,24],safe).reserve_mib.split(',').map(Number);
-assert.equal(reserve[0]-reserve[1],256,"no extra idle cushion on the secondary GPU");
+assert.deepEqual(gpuLimits({...v,context:"0",kv_pages:"0"},h,sys,spaces),safe,"auto sizes are those in force");
 const reversed = gpuLimits(v,h,{...sys,gpus:sys.gpus.map(g=>({...g,display_active:!g.display_active}))},spaces);
 assert.deepEqual(reversed.map(l=>l.max),[23,23],"other apps, not the display, set the headroom");
 const apps = gpuLimits(v,h,{...sys,gpus:sys.gpus.map(g=>({...g,mem_used:26*GiB}))},spaces);

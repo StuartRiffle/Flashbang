@@ -31,6 +31,7 @@
 #include "ink.h"
 #include "dsf_vision.h"
 #include "config.h"
+#include "gpus.h"
 #include "net.h"
 #include "inspect.h"
 #include "../model/models.h"
@@ -163,9 +164,10 @@ static void host_memory(size_t& avail, size_t& total) {
 #endif
 }
 
-// what to keep free of RAM beside the engine: an eighth of it, at least 16 GiB (the OS, the other programs, no paging)
+// what to keep free of RAM beside the engine (the OS, the other programs, no paging): an eighth of it, at least 16 GiB or a
+// quarter of a smaller RAM
 static size_t ram_reserve(size_t total) {
-    return std::max<size_t>(16ull << 30, total / 8);
+    return std::max(std::min<size_t>(16ull << 30, total / 4), total / 8);
 }
 
 // Windows (WDDM): per GPU, this process's video memory budget and usage. The OS keeps part of each GPU out of the
@@ -252,6 +254,7 @@ struct Pump {
     int wrow = 0;   // wave 0's row (the other waves' follow)
     int waves = 1, workers = 0;
     int active = 0, queued = 0, slots = 0;   // sequences, set by the conductor
+    string phase;                            // what the start is doing (empty: requests run)
 
     vector<Ev> evs;                                               // telemetry drained for a frame
     string buf;                                                   // the frame
@@ -368,6 +371,10 @@ struct Pump {
             if (xc)
                 was_miss = xc->n_miss, was_promo = xc->n_promo;
             string record = js;
+            if (!phase.empty()) {
+                record.pop_back();
+                record += ",\"loading\":\"" + phase + "\"}";
+            }
             if (graph_stats) {
                 record.pop_back();
                 record += ",\"graphs\":" + graph_stats() + "}";
@@ -835,15 +842,16 @@ int main(int argc, char** argv) {
     printf("settings: %s%s%s\n", cfg.path.c_str(), had_file ? "" : " (written with the defaults)",
            own.empty() ? "" : ("; " + cfg.model + ": " + own).c_str());
 
-    context_tokens = cfg.i("context");
+    cfg.started();
+    bool auto_context = cfg.i("context") <= 0 && mode != "kbench";
+    if (cfg.i("context") > 0)
+        context_tokens = cfg.i("context");
     yarn_factor = strtof(cfg.s("yarn_factor").c_str(), nullptr);
     yarn_original = cfg.i("yarn_original");
     if (context_tokens < 1 || context_tokens > KP * KPS || !std::isfinite(yarn_factor) || yarn_factor < 1 || yarn_original < 1) {
         fprintf(stderr, "invalid context or YaRN settings\n");
         return 1;
     }
-
-    printf("context: %d tokens, YaRN factor %.3g (native %d)\n", context_tokens, yarn_factor, yarn_original);
 
     int waves = cfg.i("waves");
     int workers = cfg.i("workers");
@@ -852,36 +860,61 @@ int main(int argc, char** argv) {
     int prefill_budget = cfg.i("prefill_budget");
     int prefill_workers = cfg.i("prefill_workers"), pool_cap = 0;   // the CPU workers for prompt work, and those in force
     int prefill_kernels = cfg.i("prefill_kernels");                 // a prompt's kernels in flight on a GPU
-    int gpus = cfg.i("gpus");
 
-    // head_gpu: CUDA's devices reordered before CUDA starts, that GPU last (gperm[d]: device d's GPU number)
-    vector<int> gperm;
-    if (const int hg = cfg.i("head_gpu"); hg >= 0 && hg < gpus - 1) {
-        vector<string> ids;
-        const char* vis = getenv("CUDA_VISIBLE_DEVICES");
-        std::stringstream ss(vis ? vis : "");
-        for (string x; std::getline(ss, x, ',');)
-            ids.push_back(x);
-        if (ids.empty())
-            for (int i = 0; i < gpus; i++)
-                ids.push_back(to_string(i));
-        const int n = std::min(gpus, (int)ids.size());
-        if (hg < n) {
-            for (int i = 0; i < n; i++)
-                if (i != hg)
-                    gperm.push_back(i);
-            gperm.push_back(hg);
-            string order;
-            for (int i = 0; i < (int)ids.size(); i++)
-                order += (i ? "," : "") + ids[i < n ? gperm[i] : i];
-#ifdef _WIN32
-            _putenv_s("CUDA_VISIBLE_DEVICES", order.c_str());
-#else
-            setenv("CUDA_VISIBLE_DEVICES", order.c_str(), 1);
-#endif
-            printf("head_gpu %d: CUDA_VISIBLE_DEVICES=%s, GPU%d's stage last\n", hg, order.c_str(), hg);
-        }
+    // the GPUs, set for CUDA before it starts, in stage order (gperm[d]: device d's GPU number): the gpus setting's, else those
+    // that suit, head_gpu last. A CUDA_VISIBLE_DEVICES in the environment is the list the numbers count in
+    const vector<Gpu> machine = list_gpus();
+    vector<int> gperm = cfg.list("gpus");
+    vector<string> ids;
+    const char* visible = getenv("CUDA_VISIBLE_DEVICES");
+    std::stringstream vs(visible ? visible : "");
+    for (string x; std::getline(vs, x, ',');)
+        ids.push_back(x);
+    if (ids.empty())
+        for (size_t i = 0; i < machine.size(); i++)
+            ids.push_back(to_string(i));
+    auto gpu_info = [&](int g) {   // (a UUID in CUDA_VISIBLE_DEVICES: unknown)
+        const int i = g < (int)ids.size() && ids[g].find_first_not_of("0123456789") == string::npos ? atoi(ids[g].c_str()) : -1;
+        return i >= 0 && i < (int)machine.size() ? machine[i] : Gpu{};
+    };
+    if (gperm.empty()) {
+        size_t most = 0;
+        for (auto& g : machine)
+            most = std::max(most, g.cc >= 806 ? g.total : 0);
+        for (int i = 0; i < (int)ids.size(); i++)
+            if (visible || (gpu_info(i).cc >= 806 && gpu_info(i).total >= most / 3))
+                gperm.push_back(i);
     }
+
+    if (!ids.empty()) {
+        std::erase_if(gperm, [&](int g) {
+            const bool none = g < 0 || g >= (int)ids.size();
+            if (none)
+                printf("gpus: there is no GPU%d\n", g);
+            return none;
+        });
+        if (gperm.empty()) {
+            fprintf(stderr, "no GPU to run on: the kernels need compute capability 8.6 or later (GeForce RTX 30 series)\n");
+            return 1;
+        }
+
+        if (auto it = std::find(gperm.begin(), gperm.end(), cfg.i("head_gpu")); it != gperm.end())
+            std::rotate(it, it + 1, gperm.end());
+        string order;
+        for (int g : gperm)
+            order += (order.empty() ? "" : ",") + ids[g];
+#ifdef _WIN32
+        if (!visible)
+            _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+        _putenv_s("CUDA_VISIBLE_DEVICES", order.c_str());
+#else
+        if (!visible)
+            setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
+        setenv("CUDA_VISIBLE_DEVICES", order.c_str(), 1);
+#endif
+        printf("GPUs: %s of %zu%s\n", order.c_str(), machine.size(), cfg.s("gpus").empty() ? " (auto)" : "");
+    }
+
     auto by_gpu = [&](vector<int> v) {   // a per-GPU list (by GPU number) in device order
         if (gperm.empty() || v.empty())
             return v;
@@ -936,13 +969,21 @@ int main(int argc, char** argv) {
     // ---- memory and formats
     string manifest = model_path(cfg.s("model")), stats = cfg.s("stats");
     const bool direct = cfg.b("direct_io");
+    size_t ram_avail = 0, ram_total = 0;
+    host_memory(ram_avail, ram_total);
+    auto ngram_mib = [&] {   // -1: 1/32 of RAM, 512 to 4096
+        const int v = cfg.i("ngram_dram_mib");
+        return v >= 0 ? v : (int)std::clamp<size_t>(ram_total >> 25, 512, 4096);
+    };
+    auto snapshot_mib = [&] {   // -1: 1/16 of RAM, 1024 to 16384
+        const int v = cfg.i("kv_dram_mib");
+        return v >= 0 ? v : (int)std::clamp<size_t>(ram_total >> 24, 1024, 16384);
+    };
     vector<int> reserve_mib, expert_mib, vram_limit;   // per GPU (the last value for the rest)
     auto mem_settings = [&] {
         reserve_mib = by_gpu(cfg.list("reserve_mib"));
         expert_mib = by_gpu(cfg.list("expert_mib"));
         vram_limit = by_gpu(cfg.list("vram_limit_mib"));
-        if (reserve_mib.empty())
-            reserve_mib = { 0 };
     };
 
     mem_settings();
@@ -951,11 +992,14 @@ int main(int argc, char** argv) {
 
     int ndev = 0;
     CK(cudaGetDeviceCount(&ndev));
-    ndev = std::min(ndev, gpus);
     if (ndev == 0) {
         fprintf(stderr, "no CUDA device\n");
         return 1;
     }
+
+    for (int d = (int)gperm.size(); d < ndev; d++)   // (no NVML: CUDA's list as it is)
+        gperm.push_back(d);
+    ndev = std::min(ndev, (int)gperm.size());
 
     if (mode == "kbench") {   // fast startup: a small expert cache, one wave, two slots (for this run only)
         if (expert_mib.empty())
@@ -1012,6 +1056,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    int native = 262144;   // the model's native context
+    for (auto& [k, v] : tc.model.hp)
+        if (k.ends_with(".context_length"))
+            native = atoi(v[0].c_str());
+
     // the KV format (the choices are in KV_* order): DeepSeek's and Inkling's kernels have no FP8 KV, so e4m3 is f16 there
     // (they had written f32 elements into pages sized for e4m3, four times past them)
     auto kv_format = [&] {
@@ -1062,21 +1111,25 @@ int main(int argc, char** argv) {
         has_mtp = tc.model.load(mp, false, direct) && tc.model.hp.count("dflash.target_layers");
         printf("DSpark: %s\n", has_mtp ? mp.c_str() : ("no manifest at " + mp + ", drafts off").c_str());
     }
-    // the DFlash2 drafter (Qwen4 35B A3B's): its manifest joins the model's (on the last GPU, beside the head), in place
-    // of the MTP layer; its shape must be the one rt/dflash.cu's kernels are for
+    // the DFlash2 drafter (Qwen4 35B A3B's, Qwen3.8 27B's): its manifest joins the model's (on the last GPU, beside the
+    // head), in place of the MTP layer; its shape must be the one rt/dflash.cu's kernels are for
     bool has_df = false;
-    if (A::qfn && !dense && cfg.b("mtp") && cfg.b("dflash") && mode != "kbench") {
+    if (A::qfn && cfg.b("mtp") && cfg.b("dflash") && mode != "kbench") {
         const string dp = fbr::model_part(manifest, "dflash");
         const bool got = tc.model.load(dp, false, direct);
         auto is = [&](const char* k, int64_t v) { return tc.model.hp.count(k) && tc.model.hpi(k) == v; };
-        has_df = got && A::D == dfl::D && is("dflash2.width", dfl::D) && is("dflash2.layers", dfl::NL) && is("dflash2.heads", dfl::NH) &&
-                 is("dflash2.kv_heads", dfl::NKV) && is("dflash2.head_dim", dfl::HD) && is("dflash2.ffn", dfl::FF) &&
+        auto fits = [&]<class S>(S) {
+            return (dense ? dn::D : A::D) == S::D && is("dflash2.width", S::D) && is("dflash2.heads", S::NH) && is("dflash2.kv_heads", S::NKV) &&
+                   is("dflash2.ffn", S::FF) && (tc.model.hp.count("dflash2.causal") ? tc.model.hpi("dflash2.causal") : 1) == (int)S::CAUSAL;
+        };
+        has_df = got && (dense ? fits(dfl::D27{}) : fits(dfl::A3B{})) && is("dflash2.layers", dfl::NL) && is("dflash2.head_dim", dfl::HD) &&
                  is("dflash2.block_size", dfl::BS) && is("dflash2.window", dfl::WIN) && is("dflash2.conv_kernel", 2) &&
                  is("dflash2.conv_group", dfl::CG) && is("dflash2.selector_rank", dfl::RANK) && is("dflash2.selector_top_k", dfl::TOPK) &&
-                 is("dflash2.vocab", A::NV) && tc.model.hp["dflash2.target_layers"].size() == dfl::NT;
-        if (got && !has_df)   // not this drafter: its tensors leave the model
+                 is("dflash2.vocab", dense ? dn::NV : A::NV) && tc.model.hp["dflash2.target_layers"].size() == dfl::NT;
+        const string out = !has_df ? "dflash." : dense ? "blk." + to_string(dn::NL) + "." : "";
+        if (got && !out.empty())   // not this drafter, or a dense model's MTP layer beside it: its tensors leave the model
             for (auto it = tc.model.t.begin(); it != tc.model.t.end();)
-                it = it->first.rfind("dflash.", 0) == 0 ? tc.model.t.erase(it) : std::next(it);
+                it = it->first.rfind(out, 0) == 0 ? tc.model.t.erase(it) : std::next(it);
         printf("DFlash2: %s\n", has_df ? dp.c_str() : got ? "not a drafter for this model, MTP instead" : ("no manifest at " + dp + ", MTP instead").c_str());
     }
     if (cfg.b("mtp") && mode != "kbench" && A::qfn && !has_df) {
@@ -1111,12 +1164,16 @@ int main(int argc, char** argv) {
     qfn::mtp_depth = has_mtp && !dvoc.empty() ? std::clamp(depth, 1, 4) : has_df ? depth > 0 ? std::min(depth, dfl::BS - 1) : dfl::BS - 1 : 1;
     qfn::dflash = has_df;
     qfn::mtp_min_p = (float)atof(cfg.s("mtp_min_p").c_str());
-    auto set_chain = [&] { qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? 16 : qfn::mtp_depth > 1 ? 4 : 1; };
+    if (qfn::mtp_min_p <= 0)
+        qfn::mtp_min_p = has_df ? 0.2f : 0.5f;
+    auto set_chain = [&] {
+        qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? 16 : qfn::mtp_depth > 1 ? 4 : 1;
+    };
     set_chain();
+    qfn::sample_cands = cfg.b("sample_candidates");
     if (!dense) {
         qfn::mtp_q8 = cfg.b("mtp_q8");
         qfn::mtp_head_q4 = cfg.b("mtp_head_q4") && !dvoc.empty();
-        qfn::sample_cands = cfg.b("sample_candidates");
     }
     if (has_df)
         printf("DFlash2 drafts: up to %d a step, each while the chance that it and every one before it stand is %.2f or more\n",
@@ -1142,11 +1199,8 @@ int main(int argc, char** argv) {
             return v;
         };
 
-        venc.dev = cfg.i("vision_gpu");
-        for (int d = 0; d < (int)gperm.size(); d++)
-            if (gperm[d] == cfg.i("vision_gpu"))
-                venc.dev = d;
-        if (venc.dev < 0 || venc.dev >= ndev) {   // the GPU with the most SMs
+        venc.dev = (int)(std::find(gperm.begin(), gperm.end(), cfg.i("vision_gpu")) - gperm.begin());
+        if (venc.dev >= ndev) {   // the GPU with the most SMs
             venc.dev = 0;
             for (int d = 1; d < ndev; d++)
                 if (sms(d) > sms(venc.dev))
@@ -1197,8 +1251,9 @@ int main(int argc, char** argv) {
     auto set_n2 = [&] { n2 = has_mtp || has_df ? A::qfn ? std::min(slots, mtp_streams()) : slots : 0; };   // (DSF: no state buffers)
 
     // At least one full context, including when sizing the slots and expert cache.
-    auto pages_per = [&](int ns) { return std::max(cfg.i("kv_pages") > 0 ? cfg.i("kv_pages") : 12 * ns, (context_tokens + KP - 1) / KP); };
-    auto pages_for = [&](int ns) { return pages_per(ns); };
+    int auto_pages = 0;   // kv_pages 0: the sizing's choice (size_whole, size_part)
+    auto context_pages = [&] { return (context_tokens + KP - 1) / KP; };
+    auto kv_pages = [&] { return std::max(cfg.i("kv_pages") > 0 ? cfg.i("kv_pages") : auto_pages, context_pages()); };
 
     // ---- layer split and expert residency: the free VRAM of each GPU, less its reserve, dense weights and stage
     // buffers, holds experts. Default split: layers in proportion to each GPU's speed on a decode-sized GEMV over real
@@ -1249,10 +1304,24 @@ int main(int argc, char** argv) {
     vector<size_t> dl(A::NL + 1, 0);     // QFN: dense bytes per layer, [NL]: the head
     function<vector<size_t>()> caps;       // QFN: each GPU's expert cache under the current settings
     function<vector<int>()> gpu_of;        // QFN: each layer's GPU
-    function<void()> grow_slots = [] {};   // QFN, auto slots: more when every expert fits
     auto per_gpu = [&](const vector<int>& v, int d, int none) { return d < (int)v.size() ? v[d] : v.empty() ? none : v.back(); };
+    vector<int> bnd;   // layer ranges, GPU d: bnd[d] to bnd[d + 1] - 1
 
-    // sequence state (about 60 MB a slot over all layers with a bf16 GDN state, and 12 KV pages of 3 MB in f16) in
+    // GPU d's VRAM outside the arenas: reserve_mib, else room for the graphs of its layers (they grew by at most 87% of this) and
+    // the 128 MiB below which none are captured (rt/graphs.h), 1 GiB where a display takes its share
+    auto reserve = [&](int d) {
+        if (!reserve_mib.empty())
+            return (int64_t)per_gpu(reserve_mib, d, 0) << 20;
+        const int graphs = (int)(waves * (32 + 0.36 * graph_max * (bnd[d + 1] - bnd[d])));
+        return (int64_t)(graphs + (gpu_info(gperm[d]).display ? 1024 : 128)) << 20;
+    };
+    auto usable = [&](int d) {   // its free VRAM less the reserve, within its limit
+        const int64_t f = (int64_t)freeb[d] - reserve(d), lim = (int64_t)per_gpu(vram_limit, d, 0) << 20;
+        return lim > 0 ? std::min(f, lim) : f;
+    };
+
+    // a partly resident model's slots: their state (about 60 MB each over all layers with a bf16 GDN state, and 12 KV pages of 3
+    // MB in f16) in
     // about 1/8 of the smallest GPU's free VRAM (or its limit), at most 32: 8 a wave at 4 waves, one GEMV pass (16 slots
     // made 4-token steps; 32 measured 22% more tokens/s under load, 48 less: two passes, fewer resident experts)
     auto auto_slots = [&] {
@@ -1266,12 +1335,11 @@ int main(int argc, char** argv) {
         return (int)std::clamp<size_t>(f / 8 / per, 2, 32);
     };
 
-    // layer ranges, GPU d: bnd[d] to bnd[d + 1] - 1. From the split setting (each GPU's first layer after GPU0's), else
-    // in proportion to the GPUs' speed, the head counting as hl layers on the last
+    // the layer ranges from the split setting (each GPU's first layer after GPU0's), else in proportion to the GPUs' speed, the
+    // head counting as hl layers on the last
     vector<double> gemv_ms(ndev, 1.0);   // per GPU: the startup GEMV benchmark
     const vector<int> sp = cfg.list("split");
     const bool auto_split = (int)sp.size() != ndev - 1 || std::any_of(sp.begin(), sp.end(), [](int v) { return v <= 0; });
-    vector<int> bnd;
     auto set_bounds = [&](int nl, double hl) {
         bnd.assign(1, 0);
         if (!auto_split) {
@@ -1317,6 +1385,145 @@ int main(int argc, char** argv) {
     if (ndev > 1 && auto_split)
         bench_gemv(tc, ndev, gemv_ms, A::gemv_weight());
 
+    // ---- the context, the slots and the KV pages, those left to auto (0). spare(d): GPU d's VRAM beside the whole model, its
+    // workspaces and state, and slack (negative: that much short)
+    function<int64_t(int)> spare;
+    int64_t slack = 1ll << 30;
+    const bool must_fit = dense || A::ink;   // no CPU experts
+    auto layout = [&](int ctx, int ns, int np) {   // these where they are auto (np 0: one context's pages)
+        if (auto_context)
+            context_tokens = ctx;
+        if (cfg.i("slots") > 0 || mode != "kbench")
+            slots = cfg.i("slots") > 0 ? cfg.i("slots") : ns;
+        auto_pages = np ? np : context_pages();
+        set_n2();
+        int64_t least = INT64_MAX;
+        for (int d = 0; d < ndev; d++)
+            least = std::min(least, spare(d));
+        return least >= 0;
+    };
+    auto most = [](int lo, int hi, auto ok) {   // the most of lo .. hi that is ok (lo is)
+        while (lo < hi) {
+            const int m = (lo + hi + 1) / 2;
+            if (ok(m))
+                lo = m;
+            else
+                hi = m - 1;
+        }
+        return lo;
+    };
+    const int longest = (int)std::min<double>(KP * KPS, native * (double)yarn_factor);
+    static constexpr int kContexts[] = { 262144, 196608, 131072, 98304, 65536, 49152, 32768 };
+
+    // every weight on the GPUs: the longest context whose pages fit beside 4 slots, 8 from 98304 tokens and 16 from 196608; then
+    // up to 64 slots of 4096 tokens each, and KV pages in the rest. tight: the longest that fits at all, with 2 slots. False:
+    // the model does not fit
+    auto size_whole = [&](bool tight) {
+        bool ok = false;
+        slack = tight ? 256ll << 20 : 1ll << 30;
+        if (tight) {
+            for (int c = 32768; c >= 4096 && !ok; c /= 2)
+                ok = layout(c, 2, 0);
+            return ok;
+        }
+
+        for (int c : kContexts)
+            if (c <= longest && (ok = layout(c, c >= 196608 ? 16 : c >= 98304 ? 8 : 4, 0)))
+                break;
+        if (!ok)
+            return false;
+
+        const int c = context_tokens, p0 = auto_pages, s0 = slots;
+        auto pages = [&](int n) { return n > s0 ? std::max(p0, 32 * n) : p0; };
+        const int ns = most(s0, std::max(s0, 64), [&](int n) { return layout(c, n, pages(n)); }), np = pages(ns);
+        layout(c, ns, most(np, std::clamp(ns * context_pages(), np, std::max(np, 8192)), [&](int n) { return layout(c, ns, n); }));
+        return true;
+    };
+
+    // some experts on the CPU: every page costs residency, so a context's pages (32768 tokens at least) and up to 32 a slot in
+    // a tenth of the VRAM, 12 a slot at least; a GPU without room for that: shorter contexts, fewer slots
+    function<int64_t(int)> room;   // GPU d's VRAM for experts
+    auto size_part = [&] {
+        int64_t all = 0;
+        for (int d = 0; d < ndev; d++)
+            all += usable(d);
+        const int tenth = (int)(all / 10 / (int64_t)(A::token_bytes(kvt) * KP + A::page_extra()));
+        int c = 32768, ns = auto_slots();
+        for (int x : kContexts)
+            if (x <= longest && x / KP <= tenth) {
+                c = x;
+                break;
+            }
+        for (;; c /= 2, ns = std::max(2, ns / 2)) {
+            layout(c, ns, std::max(std::min(tenth, 32 * ns), 12 * ns));
+            bool ok = true;
+            for (int d = 0; d < ndev; d++)
+                ok &= room(d) >= 256ll << 20;
+            if (ok || c <= 4096)
+                return;
+        }
+    };
+
+    // a layer split by speed that leaves a GPU short: stage boundaries moved, from one of cuts to the next, while less is
+    // missing; as it was if that does not make the model fit
+    auto balance = [&](const vector<int>& cuts) {
+        auto missing = [&] {
+            int64_t n = 0;
+            for (int d = 0; d < ndev; d++)
+                n += std::max<int64_t>(0, -spare(d));
+            return n;
+        };
+        const vector<int> speed = bnd;
+        int64_t m = missing();
+        for (bool moved = true; m && moved;) {
+            moved = false;
+            const vector<int> was = bnd;
+            vector<int> best = bnd;
+            for (int d = 1; d < ndev; d++)
+                for (int step : { -1, 1 }) {
+                    const int i = (int)(std::find(cuts.begin(), cuts.end(), was[d]) - cuts.begin()) + step;
+                    if (i < 0 || i >= (int)cuts.size() || cuts[i] <= was[d - 1] || cuts[i] >= was[d + 1])
+                        continue;
+
+                    bnd = was;
+                    bnd[d] = cuts[i];
+                    if (const int64_t n = missing(); n < m)
+                        m = n, best = bnd, moved = true;
+                }
+            bnd = best;
+        }
+
+        if (m)
+            bnd = speed;
+    };
+
+    // the sizes: the whole model where it fits (at the start, start: with one wave a GPU, and an automatic split moved to make it
+    // fit)
+    auto size_state = [&](bool start, const vector<int>& cuts) {
+        const int w = waves;
+        if (start && cfg.i("waves") <= 0 && waves == 2 * ndev && ndev > 1)
+            waves = ndev;   // (no CPU legs to hide, bigger batches)
+        bool whole = size_whole(false);
+        if (!whole && start && auto_split && ndev > 1) {
+            layout(32768, 4, 0);
+            balance(cuts);
+            whole = size_whole(false);
+        }
+
+        if (!whole && must_fit && !size_whole(true) && start && auto_split && ndev > 1) {
+            layout(4096, 2, 0);
+            balance(cuts);
+            size_whole(true);
+        }
+
+        if (!whole && !must_fit) {
+            waves = w;
+            size_part();
+        }
+
+        auto_context = false;   // (the rest of the engine is built for it)
+    };
+
     if (dense) {
         for (int d = 0; d < ndev; d++) {
             size_t tot;
@@ -1349,44 +1556,39 @@ int main(int argc, char** argv) {
 
         set_bounds(dn::NL, hl);
 
-        // auto slots: what fits on each GPU beside its weights, its waves' workspaces, the drafting slots' second state
-        // and 1 GB
-        if (slots <= 0) {
-            slots = 64;
-            for (int d = 0; d < ndev; d++) {
-                const int a = bnd[d], b = bnd[d + 1];
-                auto sb = [&](int ns, int n2_) {   // the state of ns slots, n2_ of them drafting
-                    dn::Model m(tc, nullptr, nullptr, a, b, ns);
-                    m.npage = pages_per(ns);
-                    m.kvt = kvt;
-                    m.sfmt = sfmt;
-                    m.n2 = n2_;
-                    m.has_mtp = has_mtp && d == ndev - 1;
-                    m.dvoc = dvoc;
-                    return m.state_bytes();
-                };
-
-                dn::Model wm(tc, nullptr, nullptr, a, b, 1);
-                wm.has_mtp = has_mtp && d == ndev - 1;
-                size_t wts = 0;
-                for (auto& [name, t] : tc.model.t) {
-                    const int l = layer_of(name);
-                    if (TensorCache::dense(name) && (l >= 0 ? stage_of(l) : ndev - 1) == d)
-                        wts += t.size;
-                }
-
-                const int lim = per_gpu(vram_limit, d, 0);
-                const size_t f = lim > 0 ? std::min(freeb[d], (size_t)lim << 20) : freeb[d];
-                const size_t fixed = wts + waves * wm.vram_bytes() + ((size_t)per_gpu(reserve_mib, d, 0) << 20) + (1ull << 30) +
-                                     (d == venc.dev ? vis_bytes : 0);
-                while (slots > 2 && fixed + sb(slots, has_mtp ? std::min(slots, mtp_streams()) : 0) > f)
-                    slots--;
+        spare = [&](int d) {
+            dn::Model m(tc, nullptr, nullptr, bnd[d], bnd[d + 1], slots);
+            m.npage = kv_pages();
+            m.kvt = kvt;
+            m.sfmt = sfmt;
+            m.n2 = n2;
+            m.has_mtp = has_mtp && d == ndev - 1;
+            m.dvoc = dvoc;
+            int64_t used = waves * m.vram_bytes() + m.state_bytes() + (d == venc.dev ? vis_bytes : 0);
+            for (auto& [name, t] : tc.model.t) {
+                const int l = layer_of(name);
+                if (TensorCache::dense(name) && (l >= 0 ? stage_of(l) : ndev - 1) == d)
+                    used += t.size;
             }
 
-            slots = std::max(slots, 2);
+            return usable(d) - used - slack;
+        };
+
+        vector<int> cuts;
+        for (int l = 1; l < dn::NL; l++)
+            cuts.push_back(l);
+        size_state(true, cuts);
+        int64_t missing = 0;
+        slack = 0;
+        for (int d = 0; d < ndev; d++)
+            missing += std::max<int64_t>(0, -spare(d) - reserve(d));
+        if (missing) {   // (the front end shows this line)
+            fprintf(stderr, "%s does not fit on %d GPU%s: %.1f GiB short. To free VRAM: a smaller context (the KV cache takes %.1f GiB), fewer "
+                    "slots%s, more GPUs or a smaller quant\n", info->name, ndev, ndev == 1 ? "" : "s", missing / 1073741824.0,
+                    (double)dn::NATT * 2 * dn::AKV * dn::AD * kv_bytes(kvt) * KP * kv_pages() / 1073741824.0, vis_bytes ? ", vision off" : "");
+            return 1;
         }
 
-        set_n2();
         printf("layers %s; %d slots\n", ranges().c_str(), slots);
     }
 
@@ -1407,7 +1609,7 @@ int main(int argc, char** argv) {
         if (tc.model.find("per_layer_token_embd.weight")) {   // the n-gram rows: the whole table when the cache holds it and
             // it is preloaded, else an LRU of rows
             const fbr::Tensor& tab = tc.model.get("per_layer_token_embd.weight");
-            const size_t ncap = (size_t)std::max(0, cfg.i("ngram_dram_mib")) << 20;
+            const size_t ncap = (size_t)ngram_mib() << 20;
             if (cfg.s("preload") != "off" && ncap >= tab.size)
                 tc.ngram.init_flat(tab.nb1(), tab.size);
             else
@@ -1430,41 +1632,44 @@ int main(int argc, char** argv) {
             CK(cudaMemGetInfo(&freeb[d], &tot));
         }
 
-        const bool more_slots = slots <= 0;
-        if (slots <= 0)   // INK: from 2, as many as fit beside every expert (grow_slots)
-            slots = A::ink ? 2 : auto_slots();
-        set_n2();
         for (auto& [name, t] : tc.model.t)
             if (TensorCache::dense(name))
                 dl[name.rfind("blk.", 0) == 0 ? atoi(name.c_str() + 4) : A::NL] += (t.size + 255) / 256 * 256 + 64;
 
-        // the expert cache per GPU: what is free less the reserve, the dense weights, workspaces and state; within the
-        // GPU's VRAM limit and expert cap
+        // the VRAM for experts per GPU: what is free less the reserve, the dense weights, workspaces and state; within the GPU's
+        // VRAM limit, and for the cache within its expert cap
+        room = [&](int d) {
+            const int a = bnd[d], b = bnd[d + 1];
+            typename A::Model qm(tc, nullptr, nullptr, &xc, a, b, slots);
+            qm.npage = kv_pages();
+            qm.kvt = kvt;
+            qm.sfmt = sfmt;
+            qm.n2 = n2;
+            qm.has_mtp = has_mtp && b == A::NL;
+            qm.dvoc = dvoc;
+            size_t used = waves * qm.vram_bytes() + qm.state_bytes() + (d == ndev - 1 ? dl[A::NL] + spark_gpu + dsf::SNB * 4096 : 0) +
+                          (size_t)A::NL * 4096 + (d == venc.dev ? vis_bytes : 0);
+            for (int l = a; l < b; l++)
+                used += dl[l];
+            return usable(d) - (int64_t)used;
+        };
         caps = [&] {
             vector<size_t> c(ndev);
             for (int d = 0; d < ndev; d++) {
-                const int a = bnd[d], b = bnd[d + 1];
-                typename A::Model qm(tc, nullptr, nullptr, &xc, a, b, slots);
-                qm.npage = pages_for(slots);
-                qm.kvt = kvt;
-                qm.sfmt = sfmt;
-                qm.n2 = n2;
-                qm.has_mtp = has_mtp && b == A::NL;
-                qm.dvoc = dvoc;
-                size_t used = waves * qm.vram_bytes() + qm.state_bytes() + (d == ndev - 1 ? dl[A::NL] + spark_gpu + dsf::SNB * 4096 : 0) +
-                              (size_t)A::NL * 4096 + (d == venc.dev ? vis_bytes : 0);
-                for (int l = a; l < b; l++)
-                    used += dl[l];
-                const size_t rsv = (size_t)per_gpu(reserve_mib, d, 0) << 20;
-                c[d] = freeb[d] > used + rsv ? freeb[d] - used - rsv : 0;
-                const int lim = per_gpu(expert_mib, d, 0), vl = per_gpu(vram_limit, d, 0);
+                const int lim = per_gpu(expert_mib, d, 0);
+                c[d] = (size_t)std::max<int64_t>(0, room(d));
                 if (lim > 0)
                     c[d] = std::min(c[d], (size_t)lim << 20);
-                if (vl > 0)
-                    c[d] = std::min(c[d], ((size_t)vl << 20) > used ? ((size_t)vl << 20) - used : 0);
             }
 
             return c;
+        };
+        spare = [&](int d) {
+            const int64_t lim = (int64_t)per_gpu(expert_mib, d, 0) << 20, r = room(d);
+            int64_t n = (int64_t)A::NL * 4096;
+            for (int l = bnd[d]; l < bnd[d + 1]; l++)
+                n += (int64_t)A::NE * xc.L[l].bytes;
+            return (lim > 0 ? std::min(r, lim) : r) - n - slack;
         };
 
         gpu_of = [&] {
@@ -1486,12 +1691,14 @@ int main(int argc, char** argv) {
         }
 
         set_bounds(A::NL, hl);
-        if constexpr (!A::qfn) {   // DSF: each stage boundary where no later layer reads an earlier stage's latents or picks
+        vector<int> cuts;   // the stage boundaries allowed: DSF's where no later layer reads an earlier stage's latents or picks
+        {
             typename A::Model probe(tc, nullptr, nullptr, &xc, 0, A::NL, 1);
-            vector<int> cuts;   // the boundaries allowed
             for (int c = 1; c < A::NL; c++)
                 if (A::cut_ok(probe, c))
                     cuts.push_back(c);
+        }
+        if constexpr (!A::qfn) {
             for (size_t d = 1; d + 1 < bnd.size(); d++) {   // the nearest that leaves one for each later boundary
                 const size_t later = bnd.size() - 2 - d;
                 int best = -1;
@@ -1504,50 +1711,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // every expert of GPU d's layers, and 1 GB
-        auto need = [&xc, &bnd](int d) {
-            size_t n = (size_t)A::NL * 4096 + (1ull << 30);
-            for (int l = bnd[d]; l < bnd[d + 1]; l++)
-                n += (size_t)A::NE * xc.L[l].bytes;
-            return n;
-        };
-
-        if (cfg.i("waves") <= 0 && waves == 2 * ndev && ndev > 1) {
-            // every expert fits beside two waves per GPU: one wave per GPU (no CPU legs to hide, bigger batches)
-            const vector<size_t> c = caps();
-            bool all = true;
-            for (int d = 0; d < ndev; d++)
-                all &= c[d] >= need(d);
-            if (all)
-                waves = ndev;
-        }
-
-        grow_slots = [&, need] {
-            // every expert fits with room to spare (4 x 24 GB): more slots in what is left (and 1 GB), up to 64
-            const vector<size_t> c0 = caps();
-            slots++;
-            const vector<size_t> c1 = caps();
-            slots--;
-            int add = 64 - slots;
-            for (int d = 0; d < ndev; d++)
-                add = std::min(add, c0[d] > need(d) ? (int)((c0[d] - need(d)) / std::max<size_t>(c0[d] - c1[d], 1)) : 0);
-            // then fewer while they do not fit: past the context's minimum the KV pages grow too (12 a slot)
-            const int s0 = slots;
-            for (; add > 0; add--) {
-                slots = s0 + add;
-                const vector<size_t> c = caps();
-                bool fit = true;
-                for (int d = 0; d < ndev; d++)
-                    fit &= c[d] >= need(d);
-                if (fit)
-                    break;
-            }
-            slots = s0 + add;
-            set_n2();
-        };
-
-        if (more_slots)
-            grow_slots();
+        size_state(true, cuts);
 
         // the residency: the hottest experts that fit (INK: every expert, or nothing runs)
         cap = caps();
@@ -1561,7 +1725,7 @@ int main(int argc, char** argv) {
                 short_b += x > cap[d] ? x - cap[d] : 0;
             }
 
-            const double gib = 1073741824.0, kv_b = (double)(A::token_bytes(kvt) * KP + A::page_extra()) * pages_for(slots);
+            const double gib = 1073741824.0, kv_b = (double)(A::token_bytes(kvt) * KP + A::page_extra()) * kv_pages();
             char more[96] = "";
             if (vis_bytes)
                 snprintf(more, sizeof more, ", vision off (%.1f GiB)", vis_bytes / gib);
@@ -1589,6 +1753,10 @@ int main(int argc, char** argv) {
                slots, xc.resident(), A::NL * A::NE, tot ? 100.0 * hit / tot : 0.0, (unsigned long long)tot, stats.c_str());
     }
 
+    printf("context: %d tokens%s, %d KV pages (%.1f contexts), YaRN factor %.3g (native %d)\n", context_tokens,
+           cfg.i("context") > 0 ? "" : " (auto)", kv_pages(), (double)kv_pages() / context_pages(), yarn_factor, native);
+    if (context_tokens > native * (double)yarn_factor)
+        printf("context: past the %d tokens the model knows: yarn_factor extends them\n", (int)(native * yarn_factor));
     tc.assign(bnd);
 
     // ---- memory spaces
@@ -1598,7 +1766,7 @@ int main(int argc, char** argv) {
     auto state_bytes = [&](int d) {   // GPU d's sequence state
         if (dense) {
             dn::Model dm(tc, nullptr, nullptr, bnd[d], bnd[d + 1], slots);
-            dm.npage = pages_for(slots);
+            dm.npage = kv_pages();
             dm.kvt = kvt;
             dm.sfmt = sfmt;
             dm.n2 = n2;
@@ -1608,7 +1776,7 @@ int main(int argc, char** argv) {
         }
 
         typename A::Model qm(tc, nullptr, nullptr, &xc, bnd[d], bnd[d + 1], slots);
-        qm.npage = pages_for(slots);
+        qm.npage = kv_pages();
         qm.kvt = kvt;
         qm.sfmt = sfmt;
         qm.n2 = n2;
@@ -1723,15 +1891,13 @@ int main(int argc, char** argv) {
         dlanes.push_back(make_unique<CpuLane>(ndev + 2 + (int)d, "CPU d" + to_string(d), &cpool, 1 + (int)d, dworkers[d]));
     // the expert DRAM cache: expert_dram_mib, or (-1) every CPU expert as far as the RAM available at the start allows
     // beside the n-gram and snapshot caches (which fill as they go) and the reserve
-    size_t ram_avail = 0, ram_total = 0;
-    host_memory(ram_avail, ram_total);
     auto expert_dram = [&]() -> size_t {
         if (cfg.i("expert_dram_mib") >= 0)
             return (size_t)cfg.i("expert_dram_mib") << 20;
         size_t cpu = 0;   // the non-resident experts' bundles
         for (int l = 0; l < A::NL; l++)
             cpu += (size_t)(A::NE - xc.resident_of(l)) * xc.L[l].bytes;
-        const size_t other = (((size_t)std::max(0, cfg.i("ngram_dram_mib")) + std::max(0, cfg.i("kv_dram_mib"))) << 20) + (spark ? spark_bytes() : 0);
+        const size_t other = ((size_t)(ngram_mib() + snapshot_mib()) << 20) + (spark ? spark_bytes() : 0);
         const size_t room = ram_avail > ram_reserve(ram_total) + other ? ram_avail - ram_reserve(ram_total) - other : 0;
         return std::max<size_t>(std::min(cpu, room), 2ull << 30);
     };
@@ -1881,7 +2047,8 @@ int main(int argc, char** argv) {
         for (int l = 0; l < A::NL; l++)
             expert_bytes += xc.L[l].bytes * A::NE;
     const auto* ng_table = tc.model.find("per_layer_token_embd.weight");
-    memory_info += "],\"expert_bytes\":" + to_string(expert_bytes) + ",\"ngram_bytes\":" + to_string(ng_table ? ng_table->size : 0) + "}";
+    memory_info += "],\"expert_bytes\":" + to_string(expert_bytes) + ",\"ngram_bytes\":" + to_string(ng_table ? ng_table->size : 0) +
+                   ",\"layer_experts\":" + to_string(dense ? 0 : A::NE) + "}";
     fio::BlobLru* snapshot_cache = nullptr;
     pump.graph_stats = [&] {
         string r = "[";
@@ -1934,6 +2101,9 @@ int main(int argc, char** argv) {
                ",\"snapshot_cap\":" + to_string(kv_cap) + "}";
     };
 
+    vector<uint8_t> dfm;   // the package's DFlash2 manifest, if it has one
+    if (A::qfn)
+        tc.model.asset("dflash.manifest.txt", dfm);
     auto hello_frame = [&] {
         // for the UI's KV viewers: slots, KV pages and their tokens, context, KV bytes per token (K and V of the attention
         // layers) and the recurrent state per slot (GDN state and conv tails in f32, the n-gram history)
@@ -1942,12 +2112,13 @@ int main(int argc, char** argv) {
         string bounds;
         for (size_t d = 0; d < bnd.size(); d++)
             bounds += (d ? "," : "") + to_string(bnd[d]);
-        const string extra = ",\"slots\":" + to_string(slots) + ",\"kv_pages\":" + to_string(pages_for(slots)) +
-                             ",\"kv_page_tokens\":" + to_string(KP) + ",\"ctx\":" + to_string(qfn::CTX) +
+        const string extra = ",\"slots\":" + to_string(slots) + ",\"kv_pages\":" + to_string(kv_pages()) +
+                             ",\"kv_page_tokens\":" + to_string(KP) + ",\"ctx\":" + to_string(qfn::CTX) + ",\"native_ctx\":" + to_string(native) +
                              ",\"kv_token_bytes\":" + to_string(kvtb) + ",\"kv_format\":\"" + kv_name(kvt) +
                              "\",\"state_bytes\":" + to_string(st) + ",\"gpus\":" + to_string(ndev) + ",\"bounds\":[" + bounds + "]" +
                              ",\"vision\":" + to_string(vis_bytes ? venc.max_tok : 0) +
-                             ",\"mtp_streams\":" + to_string(has_mtp || has_df ? mtp_streams() : 0) + ",\"model\":\"" +
+                             ",\"mtp_streams\":" + to_string(has_mtp || has_df ? mtp_streams() : 0) + ",\"dflash\":" + to_string(!dfm.empty()) +
+                             ",\"model\":\"" +
                              std::filesystem::absolute(manifest).generic_string() + "\"";
         string j = hello_json(mode, extra + memory_info + tensor_info);
         return frame(F_HELLO, j.data(), j.size());
@@ -1993,7 +2164,7 @@ int main(int argc, char** argv) {
            cfg.s("ipc").empty() ? "no front end" : cfg.s("ipc").c_str());
     if (!dense) {
         printf("DRAM caches: experts %s, n-gram rows %d MiB%s; %s; preload %s\n",
-               xc.full ? "fully preloaded (no LRU)" : (to_string(cfg.i("expert_dram_mib")) + " MiB").c_str(), cfg.i("ngram_dram_mib"),
+               xc.full ? "fully preloaded (no LRU)" : (to_string(expert_dram() >> 20) + " MiB").c_str(), ngram_mib(),
                tc.ngram.flat_n ? " (the whole table)" : "", direct ? "direct IO (no OS file cache)" : "buffered IO",
                cfg.s("preload").c_str());
     }
@@ -2006,11 +2177,13 @@ int main(int argc, char** argv) {
 
     // ---- the weights
     uint32_t next_id = 0;   // step ids
+    pump.phase = "reading the weights";
     load_weights(tc, spaces, &io, gpu, ring, pump, next_id++);
 
     if (!dense && xc.full) {
         const uint64_t t0 = now_ns();
         const uint32_t id = next_id++;
+        pump.phase = "reading every expert into RAM";
         pump.during([&] { xc.preload_all(spaces, dcpus, id, io.pool->row0, io.workers); });
         printf("preloaded all experts: %.2f GiB in %.2f s; no expert DRAM cache\n", xc.dram_bytes() / 1073741824.0, (now_ns() - t0) / 1e9);
         pump.note(F_MEM, spaces.json());
@@ -2024,6 +2197,7 @@ int main(int argc, char** argv) {
 
     // the resident experts: from preloaded DRAM or their files through the ring
     if (!dense) {
+        pump.phase = "uploading experts to the GPUs";
         Step* s = xc.plan_load(&io, gpu, ring, next_id++, ring_ch);
         double sec = 0;
         if (!s->jobs.empty()) {
@@ -2085,6 +2259,7 @@ int main(int argc, char** argv) {
                 done();
             }).detach();
         } else {
+            pump.phase = "reading the CPU's experts into RAM";
             pump.during([&] {
                 for (auto& t : pre)
                     t.join();
@@ -2094,6 +2269,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- the stages of each wave, [wave][GPU]; wave 0's Models own the sequence state
+    pump.phase = "preparing the GPUs";
     vector<unique_ptr<typename A::Model>> stages;
     vector<typename A::Pipe> pipes(waves);
     vector<unique_ptr<dn::Model>> dstages;   // the same for a dense model
@@ -2105,7 +2281,7 @@ int main(int argc, char** argv) {
             for (int d = 0; d < ndev; d++) {
                 dstages.push_back(make_unique<dn::Model>(tc, gpu[d], &cpu, bnd[d], bnd[d + 1], slots));
                 dn::Model& m = *dstages.back();
-                m.npage = pages_for(slots);
+                m.npage = kv_pages();
                 m.kvt = kvt;
                 m.sfmt = sfmt;
                 m.n2 = n2;
@@ -2124,7 +2300,7 @@ int main(int argc, char** argv) {
             for (int d = 0; d < ndev; d++) {
                 stages.push_back(make_unique<typename A::Model>(tc, gpu[d], &cpu, &xc, bnd[d], bnd[d + 1], slots));
                 auto& m = *stages.back();
-                m.npage = pages_for(slots);
+                m.npage = kv_pages();
                 m.kvt = kvt;
                 m.sfmt = sfmt;
                 m.n2 = n2;
@@ -2154,8 +2330,8 @@ int main(int argc, char** argv) {
     {
         const size_t kvtb = dense ? (size_t)dn::NATT * 2 * dn::AKV * dn::AD * kv_bytes(kvt) : A::token_bytes(kvt);
         const size_t pgb = kvtb * KP + (dense ? 0 : A::page_extra());   // a page: K and V (DSF: latents), QFN's indexer keys
-        printf("KV cache: %d pages of %d tokens, %.0f MiB over the GPUs\n", pages_for(slots), KP,
-               (double)pgb * pages_for(slots) / 1048576.0);
+        printf("KV cache: %d pages of %d tokens, %.0f MiB over the GPUs\n", kv_pages(), KP,
+               (double)pgb * kv_pages() / 1048576.0);
     }
 
     // ---- KV snapshots (rt/kvstore.h), serving only, in layer order so they restore under any split: a slot's state
@@ -2172,27 +2348,24 @@ int main(int argc, char** argv) {
         const size_t oC = ng * M::SW * sb;       // the offsets of the conv tails, the n-gram history
         const size_t oP = oC + ng * M::CW * 4;
         size_t rb = 0;                           // after them, a drafting slot's DFlash2 context ring
-        if constexpr (requires(M * x) { x->dring; })
-            rb = qfn::dflash ? (size_t)dfl::NL * dfl::RING * 2 * dfl::KVW * 2 : 0;
+        if constexpr (requires(M * x) { x->df; })
+            rb = qfn::dflash ? std::is_same_v<M, dn::Model> ? dfl::D27::RB : dfl::A3B::RB : 0;
         for (M* m : st0) {
             if (!ps)
                 continue;
 
             const int dev = m->g->device, g0 = M::gdn_before(m->l0);
-            int nb = 2, nc = 0;   // a chain slot's buffers, the chain slots
-            if constexpr (requires(M * x) { x->nbuf; }) {
-                nb = m->nbuf;
-                nc = m->nc();
-            }
-            const size_t b = sbuf_first(slot, m->n2, nc, nb) + sbuf % sbuf_count(slot, m->n2, nc, nb);   // the current buffer
+            size_t b = slot;   // the current buffer
+            if constexpr (requires(M * x) { x->nbuf; })
+                b = sbuf_first(slot, m->n2, m->nc(), m->nbuf) + sbuf % sbuf_count(slot, m->n2, m->nc(), m->nbuf);
             ps->push_back({ dev, (uint8_t*)m->S + b * m->sS * sb, m->sS * sb, h + g0 * M::SW * sb });
             ps->push_back({ dev, (uint8_t*)(m->ctail + b * m->sC), m->sC * 4, h + oC + g0 * M::CW * 4 });
             if constexpr (M::PB > 0)
                 if (m->sP)
                     ps->push_back({ dev, (uint8_t*)(m->phist + b * m->sP), m->sP * 4, h + oP });
-            if constexpr (requires(M * x) { x->dring; })
-                if (m->dring && slot < m->n2)
-                    ps->push_back({ dev, (uint8_t*)m->dring + slot * rb, rb, h + oP + M::PB });
+            if constexpr (requires(M * x) { x->df; })
+                if (m->df.ring && slot < m->n2)
+                    ps->push_back({ dev, (uint8_t*)m->df.ring + slot * rb, rb, h + oP + M::PB });
         }
 
         return oP + M::PB + rb;
@@ -2244,7 +2417,7 @@ int main(int argc, char** argv) {
     };
 
     auto kv_sizes = [&] {   // the DRAM caches' live settings
-        kv.dram.set_cap((size_t)std::max(0, cfg.i("kv_dram_mib")) << 20);
+        kv.dram.set_cap((size_t)snapshot_mib() << 20);
         kv.days = cfg.i("kv_disk_days");
         kv.gib = cfg.i("kv_disk_gib");
         if (!xc.dram.empty())
@@ -2259,6 +2432,13 @@ int main(int argc, char** argv) {
         kv.ctx = qfn::CTX;
         kv.kp = KP;
         kv.row = kv_row;
+        if (dense)
+            kv.settle = [&](int slot, int sbuf, const vector<cudaStream_t>& st) {
+                for (auto* m : dpipes[0].stages) {
+                    cudaSetDevice(m->g->device);
+                    m->settle(slot, sbuf, st[m->g->device]);
+                }
+            };
         kv.state = [&](int slot, int sbuf, uint8_t* h, vector<kvs::Piece>* ps) {
             return dense ? kv_state(dpipes[0].stages, slot, sbuf, h, ps) : kv_state(pipes[0].stages, slot, sbuf, h, ps);
         };
@@ -2379,6 +2559,26 @@ int main(int argc, char** argv) {
         double a() const { return n < 1 ? 1 : std::max(0.0, (y - b() * x) / n); }
     } vcost;
 
+    // a dense model's by its rows, which its GEMM's row tiles make a stair (a 3090, 27B Q4: 25 ms for 1, 46 for 5, 48 for 8, 76
+    // for 32): the average of the latest steps of each count, a line between the counts seen, flat past them (so more get tried)
+    struct RowCost {
+        double ms[qfn::LMAX + 1] = {};
+        void add(int r, double t) {
+            if (r <= qfn::LMAX)
+                ms[r] = ms[r] ? 0.9 * ms[r] + 0.1 * std::min(t, 2 * ms[r]) : t;
+        }
+        double at(int r) const {
+            int lo = std::min(r, qfn::LMAX), hi = lo;
+            while (lo > 0 && !ms[lo])
+                lo--;
+            while (hi < qfn::LMAX && !ms[hi])
+                hi++;
+            if (!lo || !ms[hi])
+                return std::max(1.0, ms[lo ? lo : hi]);
+            return hi == lo ? ms[lo] : ms[lo] + (ms[hi] - ms[lo]) * (r - lo) / (hi - lo);
+        }
+    } rcost;
+
     // whether DSpark's draft pass pays (DSF, INK): per decoding sequence, g the chance-weighted drafts a step verifies (what
     // it expects to keep) and k their number, averaged; d the pass's time. A wave of n runs it while (n + n g) /
     // (a + b n (1 + k) + d) > n / (a + b n); when it does not, one pass in 64 refreshes g and k
@@ -2390,17 +2590,17 @@ int main(int argc, char** argv) {
     auto spark_pays = [&](int n) {
         if (!(A::dsf || A::ink || has_df) || !n || df_dump)
             return true;
-        const double a = vcost.a(), b = vcost.b();
-        if (n * (1 + sgate.g) / (a + b * n * (1 + sgate.k) + sgate.d) > n / (a + b * n)) {
+        const double a = vcost.a(), b = vcost.b(), all = n * (1 + sgate.k);   // its rows with the drafts
+        if (n * (1 + sgate.g) / ((dense ? rcost.at((int)std::lround(all)) : a + b * all) + sgate.d) > n / (dense ? rcost.at(n) : a + b * n)) {
             sgate.off = 0;
             return true;
         }
         return ++sgate.off % 64 == 0;
     };
 
-    // an MTP chain's drafts are verified, and the chain runs, only in a chain slot while at most mtp_chain_streams of
-    // the nact streams run
-    auto chains = [&](const qfn::Seq* q, size_t nact) { return (int)nact <= qfn::mtp_chain && q->slot < std::min(n2, qfn::mtp_chain); };
+    // an MTP chain's drafts are verified, and the chain runs, only in a chain slot (a dense model: any drafting slot)
+    // while at most mtp_chain_streams of the nact streams run
+    auto chains = [&](const qfn::Seq* q, size_t nact) { return (int)nact <= qfn::mtp_chain && q->slot < (dense ? n2 : std::min(n2, qfn::mtp_chain)); };
 
     // copied drafts (rt/copy.h) in place of a sequence's drafter's where they are expected to bring more tokens a
     // millisecond, in a step of m sequences like it that costs a + b rows (vcost): (1 + the chances of the drafts it
@@ -2462,7 +2662,8 @@ int main(int argc, char** argv) {
         };
 
         // drafts with their chances to stand (DSpark's, DFlash2's, copied): the wave's, in order of that chance, each
-        // while it raises the expected tokens a second of a step that costs a + b rows (vcost)
+        // while it raises the expected tokens a second of a step that costs a + b rows (vcost; a dense model: the number of
+        // them that does most, by the measured time of each row count, rcost)
         std::unordered_map<const qfn::Seq*, int> verify;
         if (sample && (A::dsf || A::ink || has_df || qfn::copy_depth)) {
             vector<pair<float, const qfn::Seq*>> cand;
@@ -2478,8 +2679,17 @@ int main(int argc, char** argv) {
             std::stable_sort(cand.begin(), cand.end(), [](auto& x, auto& y) { return x.first > y.first; });
             const double a = vcost.a(), b = vcost.b(), n = tok;
             double rows = tok;
+            size_t take = 0;   // dense: the drafts that make the most of the step's time and the draft pass's
+            if (dense) {
+                double sum = tok, best = tok / (rcost.at((int)tok) + sgate.d);
+                for (size_t k = 1; k <= cand.size() && n + k <= qfn::LMAX; k++) {
+                    sum += cand[k - 1].first;
+                    if (const double r = sum / (rcost.at((int)(n + k)) + sgate.d); r > best)
+                        best = r, take = k;
+                }
+            }
             for (auto& [p, q] : cand) {
-                if (p * (a + b * rows) <= b * tok)
+                if (dense ? (size_t)(rows - n) >= take : p * (a + b * rows) <= b * tok)
                     break;
                 verify[q]++;
                 tok += p;
@@ -2664,6 +2874,8 @@ int main(int argc, char** argv) {
         if (!s->prefill && s->tokens > 0) {
             const double t = (now_ns() - s->t0 - s->mtp_ns) / 1e6;
             vcost.add(s->tokens, vcost.n >= 10 ? std::min(t, 3 * (vcost.a() + vcost.b() * s->tokens)) : t);
+            if (dense)
+                rcost.add(s->tokens, t);
             if (qfn::copy_depth)
                 ccal.age();
         }
@@ -2694,9 +2906,12 @@ int main(int argc, char** argv) {
                     pump.all_copy += nd;
                     pump.all_copy_acc += g.acc - 1;
                 }
-                if (g.acc <= nd)   // the state after its last kept token
+                if (!dense && g.acc <= nd)   // the state after its last kept token
                     g.sq->sbuf = (g.sq->sbuf + g.acc) % sbuf_count(g.sq->slot, n2, std::min(n2, qfn::mtp_chain), nbuf);
             }
+
+            if (dense)   // the drafts that stood, in its log
+                g.sq->sbuf = g.draft >= 0 ? g.acc - 1 : 0;
 
             // calibration, from the kept rows' samples: a draft reached (every one before it equal to its row's sample)
             // stands where it equals its own row's sample, so the drafter's first draft and the copied drafts found count
@@ -2747,11 +2962,11 @@ int main(int argc, char** argv) {
     vector<kvs::Key> pkey;                                                     // per page in cold: its key
     auto reset_pages = [&] {
         free_pages.clear();
-        for (int i = pages_for(slots) - 1; i >= 0; i--)
+        for (int i = kv_pages() - 1; i >= 0; i--)
             free_pages.push_back(i);
         cold.clear();
         cached.clear();
-        pkey.assign(pages_for(slots), kvs::Key{});
+        pkey.assign(kv_pages(), kvs::Key{});
     };
 
     reset_pages();
@@ -2818,7 +3033,7 @@ int main(int argc, char** argv) {
             kept.push_back(pages[k]);
         }
 
-        if (nfree() == pages_for(slots))   // every page free: the empty ones from page 0 again (a tidy page table)
+        if (nfree() == kv_pages())   // every page free: the empty ones from page 0 again (a tidy page table)
             std::sort(free_pages.rbegin(), free_pages.rend());
         if (!kept.empty())   // for the UI: pages that keep their tokens
             pump.note(F_SEQ, "{\"ev\":\"cache\",\"pages\":" + page_list(kept) + "}");
@@ -3177,19 +3392,17 @@ int main(int argc, char** argv) {
                 kv_sizes();
                 if (kv.on && (p->key == "kv_disk_days" || p->key == "kv_disk_gib"))
                     kv.sweep_later();
-            } else if (p->cls == "drain" && !dense) {
+            } else if (p->cls == "drain" && !dense) {   // (a dense model has no live memory rebuild yet)
                 reconf_pending = true;
-            } else if (p->cls == "drain") {
-                cfg.restart.push_back(p->key);   // a dense model has no live memory rebuild yet
-            } else if (std::find(cfg.restart.begin(), cfg.restart.end(), p->key) == cfg.restart.end()) {
-                cfg.restart.push_back(p->key);
             }
         }
 
         if (changed) {
+            cfg.pending(dense);
             cfg.save();
-            publish(false);
         }
+        cfg.applied++;
+        publish(false);
     };
 
     // drain-class settings, with nothing in flight: the sequence state and the expert cache are reallocated for the
@@ -3205,11 +3418,8 @@ int main(int argc, char** argv) {
         kvt = kv_format();
         sfmt = cfg.choice("state_format");
         graph_max = cfg.i("graphs");
-        slots = cfg.i("slots") > 0 ? cfg.i("slots") : auto_slots();
         set_chain();
-        set_n2();
-        if (cfg.i("slots") <= 0)
-            grow_slots();
+        size_state(false, {});
 
         // the sequences, running and waiting: everything they ran becomes pending again (a parked one's saved state
         // too); in order, the running ones take the new slots and pages while those last, the rest wait at the head of
@@ -3330,7 +3540,7 @@ int main(int argc, char** argv) {
                 m->cache_buffers();
             m->graph_max = graph_max;
             m->nslot = slots;
-            m->npage = pages_for(slots);
+            m->npage = kv_pages();
             m->kvt = kvt;
             m->sfmt = sfmt;
             m->n2 = n2;
@@ -3359,6 +3569,7 @@ int main(int argc, char** argv) {
 #endif
 
     // ---- the conductor's loop
+    pump.phase.clear();
     for (;;) {
         if (auto value = inspector.take(); !value.empty())
             net.send(F_TENSOR, value.data(), value.size());
@@ -3703,7 +3914,7 @@ int main(int argc, char** argv) {
                     const vector<int> kt = q->keyed(q->toks);
                     claim_pages(q, kt, mtp, pk, have);
                     kept = (int)std::count(have.begin(), have.end(), 1);
-                    q->kv = kv.restore(q->slot, q->pages, std::move(pk), std::move(have), k, kt);
+                    q->kv = kv.restore(q->slot, q->pages, std::move(pk), std::move(have), k, kt, mtp);
                 }
 
                 take_pages(q, need(q) - (int)q->pages.size());

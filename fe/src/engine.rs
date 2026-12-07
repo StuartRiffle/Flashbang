@@ -234,13 +234,21 @@ impl Engine {
         line.unwrap_or_default().chars().take(600).collect()
     }
 
-    fn ready(&self) -> bool {
+    // what the engine's start is doing, from its stats ("" once requests run; None before the first)
+    fn phase(&self) -> Option<String> {
         let state = self.backend.lock();
-        self.child.is_some() && state.meta.is_some() && state.frames.contains_key(&ipc::STATS)
+        state.meta.as_ref()?;
+        let stats: Value = serde_json::from_slice(&state.frames.get(&ipc::STATS)?.body).ok()?;
+        Some(stats["loading"].as_str().unwrap_or_default().to_owned())
+    }
+
+    fn ready(&self) -> bool {
+        self.child.is_some() && self.phase().is_some_and(|p| p.is_empty())
     }
 
     pub fn state(&self) -> Value {
-        let ready = self.ready();
+        let phase = self.phase();
+        let ready = self.child.is_some() && phase.as_deref() == Some("");
         let status = if !self.error.is_empty() {
             "error"
         } else if ready {
@@ -262,7 +270,7 @@ impl Engine {
             .collect::<Vec<_>>();
         // stopped with an error: the settings it last ran with that differ now (what Undo puts back)
         let undo = if status == "error" { self.undo() } else { BTreeMap::new() };
-        json!({"model":self.model, "label":label, "status":status, "pid":self.child.as_ref().map(|c| c.pid),
+        json!({"model":self.model, "label":label, "status":status, "phase":phase, "pid":self.child.as_ref().map(|c| c.pid),
                "error":self.error, "undo":undo, "models":list})
     }
 
