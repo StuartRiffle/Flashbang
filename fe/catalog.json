@@ -66,27 +66,27 @@
     {
       "key": "27b-q2",
       "file": "Qwen-3.8-27B-Q2.flashbang.zip",
-      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang/resolve/70fec1a90419480d1a13d107319a2017801b20f4/Qwen-3.8-27B-Q2.flashbang.zip",
-      "size": 10562444557,
-      "sha256": "892856aa9695a60d2b50bc23624babc6b9085dba4ad816c45f889cd204ef387d",
+      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang/resolve/93ff659cdd92a0854f073202f413edeef823ec62/Qwen-3.8-27B-Q2.flashbang.zip",
+      "size": 11906563737,
+      "sha256": "0150ad3840d792bf092d947e10ce2eb18f18a154e052a3ef936620a88f1a47f0",
       "core": 10528111552,
       "source": "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF Qwen3.8-27B-GSQ-RCO-IQ2_S-mtp"
     },
     {
       "key": "27b-q3",
       "file": "Qwen-3.8-27B-Q3.flashbang.zip",
-      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang/resolve/4b1189d09fee8265b91aff649faacec2c3a5b72b/Qwen-3.8-27B-Q3.flashbang.zip",
-      "size": 13074464915,
-      "sha256": "7fb40742f1cb46d814315cfea5dc11e024a6bf7bc633ae9e36969b24a7d6e8ce",
+      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang/resolve/7116a4cb80e4210f7764c1483c61387435914143/Qwen-3.8-27B-Q3.flashbang.zip",
+      "size": 14418584095,
+      "sha256": "97d3c8e5d887099900d8688adc173b4d5ed59a0d81f7fda3f0596c2449e9af7c",
       "core": 13040147392,
       "source": "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp"
     },
     {
       "key": "27b-q4",
       "file": "Qwen-3.8-27B-Q4.flashbang.zip",
-      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang/resolve/474051dbaf52217da5cf848e35a94b9a9912370c/Qwen-3.8-27B-Q4.flashbang.zip",
-      "size": 17764578967,
-      "sha256": "dd80cf82a85967f8ddd660da78b44ced9180e11ba19dd8ef3a323d8544cedabb",
+      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-27B-Flashbang/resolve/33bc9f7ef101eda7e5430a20b4f43dcacc02e181/Qwen-3.8-27B-Q4.flashbang.zip",
+      "size": 19108698147,
+      "sha256": "c551372bd4b52eda14261593048f8c6a900b6fb7ce463de188959d64fcaf5c02",
       "core": 17730845632,
       "source": "lmstudio-community/Qwen3.8-27B-GGUF Qwen3.8-27B-Q4_K_M"
     },
