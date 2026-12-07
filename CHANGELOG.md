@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-07
+
 ### Changed
 
 - The dense models' matrix products of up to 64 rows run in a new tensor-core kernel (`k_few`), where up to 8 rows cost
