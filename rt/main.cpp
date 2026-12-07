@@ -1159,15 +1159,16 @@ int main(int argc, char** argv) {
         }
     }
 
-    // the MTP chain (QFN and dense models): its drafts' embeddings are the draft vocabulary's rows
+    // the MTP chain (QFN and dense models): its drafts' embeddings are the draft vocabulary's rows. By default only the 27B's:
+    // the 9B's steps are too short for its passes
     const int depth = cfg.i("mtp_depth");   // (0: auto)
-    qfn::mtp_depth = has_mtp && !dvoc.empty() ? std::clamp(depth, 1, 4) : has_df ? depth > 0 ? std::min(depth, dfl::BS - 1) : dfl::BS - 1 : 1;
+    qfn::mtp_depth = has_mtp && !dvoc.empty() ? std::clamp(depth > 0 ? depth : dense && dn::NL >= 64 ? 3 : 1, 1, 4) : has_df ? depth > 0 ? std::min(depth, dfl::BS - 1) : dfl::BS - 1 : 1;
     qfn::dflash = has_df;
     qfn::mtp_min_p = (float)atof(cfg.s("mtp_min_p").c_str());
     if (qfn::mtp_min_p <= 0)
         qfn::mtp_min_p = has_df ? 0.2f : 0.5f;
     auto set_chain = [&] {
-        qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? 16 : qfn::mtp_depth > 1 ? 4 : 1;
+        qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? has_df ? 16 : 8 : qfn::mtp_depth > 1 ? 4 : 1;
     };
     set_chain();
     qfn::sample_cands = cfg.b("sample_candidates");

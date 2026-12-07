@@ -136,25 +136,52 @@ python tool\load.py --n 16                                        the same throu
   coding prompts of about 1.6K tokens, 512 tokens greedy, 32 slots, 576 KV pages, tok/s while every stream decodes)
   with a cutoff of 8 against 64: 470 / 571 against 533 / 575 at 16 / 32 streams; `bench --streams 16 --gen 256`
   (auto slots) 22.7 against 24.4 tok/s a stream. `mtp_depth` 2-4 chains more drafts
-  a step. Until
+  a step, up to 3 by default with the 27B, whose rows are cheap (Dense GEMM below), while at most 8 streams run. Its Q4
+  on a 3090 at 300 W (through the front end, 160K context, KV in e4m3, 8 slots, no vision, 512 greedy tokens), tok/s a
+  stream at 1 / 2 / 4 / 8 streams:
+
+  | `mtp_depth` | code | prose |
+  |---|---|---|
+  | 1 | 62.6 / 59.6 / 55.6 / 45.8 | 62.4 / 60.9 / 58.0 / 51.2 |
+  | 2 | 78.4 / 74.0 / 65.5 / 50.2 | 69.6 / 66.1 / 61.3 / 48.7 |
+  | 3 | 84.6 / 77.4 / 71.4 / 52.5 | 73.2 / 67.7 / 63.4 / 48.5 |
+
+  4 was no faster than 3 on prose. At 16 streams (`bench --slots 16 --gen 256`, 32K context) depth 3 ran prose at 30.1
+  against 37.2 and code at 16.5 against 16.3 (with its long prompts' processing). The 9B Q4's steps are too short for the
+  chain's passes to pay on prose (`bench --gen 256`, 1 / 4 / 8 / 16 streams): 153 / 139 / 114 / 78 at depth 3 against 167
+  / 142 / 123 / 96 at 1, code 170 / 113 / 74 / 47 against 153 / 105 / 72 / 47. Until
   its copies became kernels (graphs replay kernels only) the chain ran on stale rows (65% of its drafts kept, against
   85% after): QFN Q3 on a 4090 + 3090, one stream, greedy, `bench --streams 1 --gen 1024 --preload wait` over the
   goldens, two runs each: depth 1 92 / 104 tok/s, 2 115 / 118, 3 129 / 133, 4 133 / 132; at 8 streams (`--gen 512`)
   depth 1 247 / 231 tok/s aggregate and depth 3 225 / 218 (its state buffers and draft embeddings cost resident
   experts, its rows verify drafts that do not pay under load). Older numbers (4x RTX 4090, before the fix): 123.5
   tok/s fell to 117-119.
-  Only QFN's first `mtp_chain_streams` slots keep a state buffer per chained draft (a dense model's none), and a step runs the
-  chain only for sequences that may verify it. The 27B Q4 on a 4090 + 3090 through the front end (`tool/bench_api.py`: coding
-  prompts of about 1.3K tokens, 512 tokens greedy, tok/s while every stream decodes, 1 / 2 / 4 / 8 / 16 / 32 streams,
-  `mtp_streams 64`): depth 1 69 / 123 / 226 / 271 / 603 / 930, depth 3 84 / 154 / 252 / 429 / 687 / 923. With the
-  chain's passes run for every drafting stream, 32 streams ran 814. QFN Q3 the same way (`waves 2`, its split and limits pinned): depth 1 93 / 144 /
-  221 / 303 / 346 / 386, depth 3 119 / 168 / 246 / 301 / 327 / 360 (its draft embeddings cost resident experts).
+  Only QFN's first `mtp_chain_streams` slots keep a state buffer per chained draft (a dense model's none), and a step runs
+  the chain only for sequences that may verify it. The 27B Q4 through the front end (`tool/bench_api.py`: coding prompts
+  of about 1.3K tokens, 512 tokens greedy, automatic sizes, the 3090 at 300 W), tok/s a stream at 1 / 4 / 8 streams: on
+  a 4090 + 3090 102 / 89 / 84 with the defaults and 136 / 114 / 88 with DFlash2 (90 / 68 / 61 at depth 3 before `k_few`),
+  on the 4090 alone 106 / 100 / 83 and 136 / 122 / 95 (DFlash2's 8 streams with `slots 8`, `vision 0` and a 64K context:
+  with the automatic sizes 5 slots fit). QFN Q3 on both the same way (`waves 2`, its split and limits pinned, the 3090 at
+  280 W), tok/s in all at 1 / 2 / 4 / 8 / 16 / 32 streams: depth 1 93 / 144 / 221 / 303 / 346 / 386, depth 3 119 / 168 /
+  246 / 301 / 327 / 360 (its draft embeddings cost resident experts).
   `mtp_q8` / `mtp_head_q4` cut the MTP pass about a fifth (0.72 -> 0.57 ms on a 3090, one row) without changing the
   output; the Q4_0 head may draft slightly worse.
-- **Dense GEMM** (the 27B, the 9B): GEMV up to 4 rows, then split-K MMA in 32-row tiles up to 32 rows (`rt/dense.h`
-  `gemm`). The 128-row tile costs as much at 9 rows as at 128, and from 5 rows the 32-row tile beats the GEMV: the
-  27B Q4 with depth-3 drafts went from 29.5 to 40.3 tok/s a stream at 8 streams and 48.8 to 54.8 at 4 (`bench --gen
-  256`); the 9B Q3 (defaults, `bench --streams 32 --gen 256`) from 40.4 to 48.1 at 32 streams, within 1% at 1 - 16.
+- **Dense GEMM** (the 27B, the 9B; `rt/dense.h` `gemm`): `k_few` up to 64 rows (`cu_few`: from 1 row for q4_K and q6_K,
+  2 for q2_K, iq3_s and iq4_xs, 3 for the other IQ types), 128-row MMA tiles above; types it does not take in GEMVs up
+  to 4 rows and 32-row tiles up to 32. ms a step of the 27B on a 3090 at 300 W, against the GEMV and the 32-row tiles
+  alone (`bench --mtp 0 --copy-drafts 0 --gen 128`, short prompts, 32K context, KV in e4m3):
+
+  | rows | Q2 | Q3 | Q4 |
+  |---|---|---|---|
+  | 1 | 20.2 / 20.5 | 22.0 / 22.2 | 24.8 / 25.3 |
+  | 2 | 24.2 / 24.7 | 25.4 / 26.3 | 25.1 / 29.2 |
+  | 4 | 27.2 / 33.4 | 27.3 / 35.1 | 25.7 / 40.7 |
+  | 8 | 29.5 / 42.4 | 29.4 / 43.5 | 28.0 / 47.8 |
+  | 16 | 37.0 / 48.1 | 37.6 / 49.3 | 33.6 / 54.3 |
+  | 32 | 52.4 / 60.2 | 52.1 / 61.7 | 48.1 / 71.4 |
+
+  With `k_few` from 1 row also for the types that tie the GEMV in `fbcu` (q2_K, iq3_s, iq4_xs) a step of one row took 4 to
+  7% longer.
 - **DSpark** (DSF): `tool/dspark_ref.py` over a dump of six greedy chats (Q2 target, Unsloth's MXFP4 drafter):
   the first draft stands 71% of the time, a whole block keeps 2.1 of 5, and the confidence head is calibrated (its
   chances 0.77 / 0.55 / 0.38 / 0.26 / 0.18 against 0.71 / 0.53 / 0.39 / 0.28 / 0.20 measured). What a block buys
@@ -196,10 +223,10 @@ python tool\load.py --n 16                                        the same throu
   The 27B's (`tool/dflash_ref.py` over a dump of 44 blocks: the engine's drafts are the reference's in all of them for the
   first and 84% for all seven, 2.4 of 7 kept): the Q4 on one RTX 3090 at 300 W (through the front end, 160K context, KV in
   e4m3, 8 slots, no vision, 512 greedy tokens; `misc/qwen-3.8-27b-q4-3090.md`), tok/s a stream at 1 / 2 / 4 / 8 streams: code
-  73.3 / 60.1 / 50.2 / 35.9 against MTP's (depth 1) 55.5 / 40.6 / 33.7 / 26.9, prose 50.3 / 37.5 / 37.8 / 29.8 against 54.0 /
-  39.0 / 32.9 / 30.0. `mtp_min_p` 0.1 / 0.2 / 0.5 over 16 coding prompts: 75.8 / 79.3 / 74.3 at one stream, 50.5 / 53.8 / 44.4
-  at four. Choosing its drafts by the measured time of each row count ran 8 streams at 35.9 against 32.4 with a line (a + b
-  rows), and within noise at 1 and 4.
+  104.0 / 93.9 / 77.0 / 53.4 against MTP's (depth 3) 85.2 / 80.5 / 69.4 / 51.3, prose 71.9 / 69.2 / 60.7 / 46.7 against 72.3 /
+  69.9 / 62.1 / 49.0. On code `mtp_min_p` 0.05 to 0.3 was within noise at 1 and 4 streams; at 8, 0.1 ran 53.7 and 0.2 55.5.
+  Choosing its drafts by the measured time of each row count ran 8 streams 11% faster than a line (a + b rows) did, and
+  within noise at 1 and 4 (before `k_few`).
 - **Copied drafts** (`copy_drafts`, Flash Next and the 35B, with MTP): one stream, `bench --streams 1 --gen 512
   --preload wait --promote 0` (greedy, thinking off) over 6 prompts of about 1.3K tokens (`tool/coding_prompts.py`: a
   source excerpt and a task, either the complete updated code, edits, or new code beside it), each prompt with

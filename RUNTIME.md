@@ -476,18 +476,17 @@ loop:
   pass itself costs d (its time is measured and kept out of the fit): a wave of n decoding sequences runs it while
   n (1 + g) / (a + b n (1 + k) + d) > n / (a + b n), with g the chance-weighted drafts a step verifies per sequence
   (what it expects to keep) and k their number, averaged; when it does not pay, one pass in 64 refreshes g and k.
-- **MTP chain** (QFN and the dense models, `mtp_depth` > 1, opt-in): the MTP pass runs the layer again on its own draft
+- **MTP chain** (`mtp_depth` > 1: the 27B's default, 3; else opt-in): the MTP pass runs the layer again on its own draft
   rows' output (QFN's residual; a dense model's after the head's norm, which is what vLLM's qwen3_5_mtp feeds back) and
-  their drafts' embeddings (the draft vocabulary's rows of `token_embd` in bf16: QFN's on the last GPU, a dense model's in pinned host memory,
-  which the GPU reads a 10 KB row a draft from), one position further
-  each time, up to `mtp_depth` drafts; each draft after the first runs only while the draft head's probability is at
-  least `mtp_min_p`. A level whose position its sequence's pages (or the step's attention) do not reach runs at
-  position 0 of a trash page of the MTP KV cache and its draft is dropped. Not with presence or frequency penalties or
-  a reasoning budget that may force a token. Faster for one stream, slower under load (TUNING.md 2.1): a step verifies
-  the drafts after the first only in a chain slot (a dense model: any drafting slot) while at most `mtp_chain_streams`
-  streams run, and a step with more
-  draft rows than that runs the first level alone. New sequences take the lowest free slot, so the chain slots go
-  first.
+  their drafts' embeddings (the draft vocabulary's rows of `token_embd` in bf16: QFN's on the last GPU, a dense model's
+  in pinned host memory, which the GPU reads a 10 KB row a draft from), one position further each time, up to
+  `mtp_depth` drafts; each draft after the first runs only while the draft head's probability is at least `mtp_min_p`. A
+  level whose position its sequence's pages (or the step's attention) do not reach runs at position 0 of a trash page of
+  the MTP KV cache and its draft is dropped. Not with presence or frequency penalties or a reasoning budget that may
+  force a token. QFN's is faster for one stream and slower under load (TUNING.md 2.1). A step verifies the drafts after
+  the first only in a chain slot (a dense model: any drafting slot) while at most `mtp_chain_streams` streams run, and a
+  step with more draft rows than that runs the first level alone. New sequences take the lowest free slot, so the chain
+  slots go first.
 - **Lighter MTP** (QFN, opt-in, output unchanged: drafts are verified): `mtp_q8` uses Q8_0 copies of Flash Next's MTP
   layer's bf16 matrices (not the K = 320 hyper-connection ones), `mtp_head_q4` a Q4_0 copy of the draft head, both
   made at load from the package. The draft argmax over the vocabulary runs in many blocks a row (`ARGMAX_SCRATCH`).
@@ -645,8 +644,11 @@ tokens.
 - `cuda/fbcu.cu` (fbcu): quantized GEMV (M <= 8 rows a pass) and int8 `mma.sync` GEMM over the GGUF integer
   formats, GPU activation quantization (`cu_quant`), the grouped expert GEMV. `Model::gemm` picks GEMV up to 16
   rows (32 for outputs <= 4096 wide), MMA above; Inkling's GEMV up to 8 rows, MMA in 32-row tiles up to 32
-  (`CU_MMA32`), 128-row tiles above; the dense models' the same tiles from 5 rows. `cu_quant` needs
-  `M * K % 256 == 0`.
+  (`CU_MMA32`), 128-row tiles above. The dense models' (`dn::Model::gemm`) takes the matrices of one input together: up
+  to 64 rows of q2_K, q4_K, q6_K and the IQ types but iq4_nl run in `k_few` (`cu_gemm_few`; from 1, 2 or 3 rows by type:
+  `cu_few`), 8 in about the time of one, with one quantization an input and a launch per type (GDN's qkv and gates,
+  attention's q, k and v, the FFN's gate and up); the rest in GEMVs up to 4 rows, 32-row tiles up to 32 and 128-row
+  tiles above. `cu_quant` needs `M * K % 256 == 0`.
 - `rt/ink.cu`: Inkling's ops. Decode attention splits a row's keys over up to 32 blocks (4 on a window visit), a key
   a lane, and the last block to finish merges the splits; the depth mix is a block a token with every state in
   registers; decode rows' loop gates run in three kernels a set (down with the norms, up, norm; the q, k and v gates

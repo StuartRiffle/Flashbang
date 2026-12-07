@@ -572,22 +572,56 @@ struct Model {
 
     // ---- GPU pieces (on the lane's compute stream)
 
-    // Y[M][N] = Xi[M][K] W^T: float weights by op_gemvf, quantized ones by fbcu
-    void gemm(const Wt& wt, const float* Xi, float* Y, int M, cudaStream_t st) {
-        if (wt.type == fb::T_F32 || wt.type == fb::T_F16 || wt.type == fb::T_BF16) {
-            const int ft = wt.type == fb::T_F32 ? 0 : wt.type == fb::T_F16 ? 1 : 2;
-            op_gemvf(wt.p, ft, Xi, Y, M, wt.N, wt.K, st);
-            return;
+    struct Mul {
+        const Wt* w;
+        float* Y;
+    };
+
+    // Y[M][N] = Xi[M][K] w^T for every matrix in ms: float weights by op_gemvf, quantized ones by fbcu. Where cu_few takes
+    // them (up to 64 rows) they share one quantization of Xi, and those of one type (up to 4) a launch; else GEMV up to 4
+    // rows, then split-K MMA (N % 128 == 0), in tiles of 32 rows up to 32
+    void gemm(vector<Mul> ms, const float* Xi, int M, cudaStream_t st) {
+        int fmt = -1;   // what act holds: cu_act's value, 0: CU_FEW's
+        for (size_t i = 0; i < ms.size(); i++) {
+            const Wt& wt = *ms[i].w;
+            if (!ms[i].Y)
+                continue;   // done in an earlier one's launch
+
+            if (wt.type == fb::T_F32 || wt.type == fb::T_F16 || wt.type == fb::T_BF16) {
+                const int ft = wt.type == fb::T_F32 ? 0 : wt.type == fb::T_F16 ? 1 : 2;
+                op_gemvf(wt.p, ft, Xi, ms[i].Y, M, wt.N, wt.K, st);
+                continue;
+            }
+
+            const int Mp = M * wt.K % 256 ? (M + 1) & ~1 : M;   // cu_quant: M K % 256 == 0
+            const bool few = cu_few(wt.type, Mp, wt.K);
+            const int path = few ? CU_FEW : Mp <= 4 || wt.N % 128 ? CU_GEMV : Mp <= 32 ? CU_MMA32 : CU_MMA;
+            const int f = few ? 0 : cu_act(wt.type);
+            if (f != fmt)
+                cu_quant(wt.type, Xi, Mp, wt.K, act, path);
+            fmt = f;
+
+            if (!few) {
+                cu_gemm(wt.type, wt.p, wt.ld, act, ms[i].Y, Mp, wt.N, wt.K, path);
+                continue;
+            }
+
+            CuMats c = {};
+            for (size_t j = i, n = 0; j < ms.size() && n < 4; j++) {
+                const Wt& o = *ms[j].w;
+                if (!ms[j].Y || o.type != wt.type || o.ld != wt.ld)
+                    continue;
+                c.W[n] = o.p;
+                c.C[n] = ms[j].Y;
+                c.N[n++] = o.N;
+                ms[j].Y = nullptr;
+            }
+            cu_gemm_few(wt.type, c, wt.ld, act, M, wt.K);
         }
+    }
 
-        const int Mp = M * wt.K % 256 ? (M + 1) & ~1 : M;   // cu_quant: M K % 256 == 0
-        cu_quant(wt.type, Xi, Mp, wt.K, act);
-
-        // GEMV up to 4 rows, then split-K MMA, in tiles of 32 rows up to 32: the 128-row tile costs as much at 9 rows as at
-        // 128, and from 5 rows the 32-row tile beats the GEMV (27B Q4 on a 4090 + 3090, depth-3 drafts, bench --gen 256,
-        // tok/s a stream: 8 streams 29.5 -> 40.3, 4 streams 48.8 -> 54.8; GEMV passes up to 16 rows, QFN's, 25.8; GEMV only
-        // up to 2 rows 74.6 instead of 78.3 for one stream); its tiles: 128 columns
-        cu_gemm(wt.type, wt.p, wt.ld, act, Y, Mp, wt.N, wt.K, Mp <= 4 || wt.N % 128 ? CU_GEMV : Mp <= 32 ? CU_MMA32 : CU_MMA);
+    void gemm(const Wt& wt, const float* Xi, float* Y, int M, cudaStream_t st) {
+        gemm({ { &wt, Y } }, Xi, M, st);
     }
 
     // layer l: the mixer (GDN, or attention every 4th layer) and the FFN, each a pre-norm residual sublayer
@@ -600,9 +634,7 @@ struct Model {
             const size_t ko = (size_t)(att_before(l) - att_before(l0)) * npage * sKV * kv_bytes(kvt);
             void* Kl = (uint8_t*)Kc + ko;
             void* Vl = (uint8_t*)Vc + ko;
-            gemm(lw.q, H, qg, T, st);
-            gemm(lw.k, H, kk, T, st);
-            gemm(lw.v, H, vv, T, st);
+            gemm({ { &lw.q, qg }, { &lw.k, kk }, { &lw.v, vv } }, H, T, st);
             op_rms(qg, 2 * AD, q, AD, (const float*)lw.q_norm.p, 1, T * AH, AD, eps, st);
             op_rms(kk, AD, kk, AD, (const float*)lw.k_norm.p, 1, T * AKV, AD, eps, st);
             op_rope(q, T * AH, AD, AH, 64, rope_base, md, st);
@@ -613,10 +645,7 @@ struct Model {
         } else {
             const int gi = gdn_before(l) - gdn_before(l0);   // this stage's GDN layer
             const UndoLog u = undo(gi);
-            gemm(lw.qkv, H, qkvb, T, st);
-            gemm(lw.gate, H, z, T, st);
-            gemm(lw.beta, H, bb, T, st);
-            gemm(lw.alpha, H, aa, T, st);
+            gemm({ { &lw.qkv, qkvb }, { &lw.gate, z }, { &lw.beta, bb }, { &lw.alpha, aa } }, H, T, st);
             op_conv_silu(qkvb, ctail + (size_t)gi * 3 * QKV, sC, (const float*)lw.conv.p, T, QKV, u, md, st);
             op_l2heads(qkvb, T, QKV, 32, GD, st);
             op_gdn(qkvb, bb, aa, (const float*)lw.A.p, (const float*)lw.dtb.p, state(gi), sfmt, sS, yb, GV, T, u, md, st);
@@ -630,8 +659,7 @@ struct Model {
         op_add(X, y, (size_t)T * D, st);
 
         op_rms(X, D, H, D, (const float*)lw.ffn_norm.p, 1, T, D, eps, st);
-        gemm(lw.ffn_gate, H, fg, T, st);
-        gemm(lw.ffn_up, H, fu, T, st);
+        gemm({ { &lw.ffn_gate, fg }, { &lw.ffn_up, fu } }, H, T, st);
         op_swiglu(fg, fu, (size_t)T * FF, st);
         gemm(lw.ffn_down, fg, y, T, st);
         op_add(X, y, (size_t)T * D, st);
@@ -695,9 +723,7 @@ struct Model {
 
         // attention, over the MTP layer's own KV cache
         op_rms(xm, D, H, D, (const float*)mtp.attn_norm.p, 1, T, D, eps, st);
-        gemm(mtp.q, H, qg, T, st);
-        gemm(mtp.k, H, kk, T, st);
-        gemm(mtp.v, H, vv, T, st);
+        gemm({ { &mtp.q, qg }, { &mtp.k, kk }, { &mtp.v, vv } }, H, T, st);
         op_rms(qg, 2 * AD, q, AD, (const float*)mtp.q_norm.p, 1, T * AH, AD, eps, st);
         op_rms(kk, AD, kk, AD, (const float*)mtp.k_norm.p, 1, T * AKV, AD, eps, st);
         op_rope(q, T * AH, AD, AH, 64, rope_base, m, st);
@@ -711,8 +737,7 @@ struct Model {
 
         // FFN
         op_rms(xm, D, H, D, (const float*)mtp.ffn_norm.p, 1, T, D, eps, st);
-        gemm(mtp.ffn_gate, H, fg, T, st);
-        gemm(mtp.ffn_up, H, fu, T, st);
+        gemm({ { &mtp.ffn_gate, fg }, { &mtp.ffn_up, fu } }, H, T, st);
         op_swiglu(fg, fu, (size_t)T * FF, st);
         gemm(mtp.ffn_down, fg, y, T, st);
         op_add(xm, y, (size_t)T * D, st);

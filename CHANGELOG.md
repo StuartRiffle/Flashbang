@@ -6,6 +6,17 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Changed
+
+- The dense models' matrix products of up to 64 rows run in a new tensor-core kernel (`k_few`), where up to 8 rows cost
+  little more than one, so drafts and more streams cost little. A step of the 27B Q4 on a 3090 at 300 W takes 25.7 ms
+  instead of 40.7 at 4 rows and 28.0 instead of 47.8 at 8, its Q3 27.3 instead of 35.1 and 29.4 instead of 43.5, its Q2
+  27.2 instead of 33.4 and 29.5 instead of 42.4; one row takes what it did.
+- Qwen3.8 27B: up to 3 MTP drafts a step by default (`mtp_depth`; it was 1) while at most 8 streams run
+  (`mtp_chain_streams`, 16 before for the dense models, still so with DFlash2). They take 1 GiB of RAM. With both changes
+  its Q4 on a 3090 at 300 W writes prose with MTP at 72 tok/s instead of 55 for one stream and 49 instead of 30 for each of
+  8, and code with DFlash2 at 104 instead of 76 and 53 instead of 38 (`misc/qwen-3.8-27b-q4-3090.md`).
+
 ## [0.8.4] - 2026-12-06
 
 ### Added
