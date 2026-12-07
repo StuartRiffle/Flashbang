@@ -6,6 +6,61 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-06
+
+### Added
+
+- The loaded model's settings on the Model page, above the models: a switch and a VRAM budget for each GPU, the layer
+  split, context, KV cache, streams, formats, MTP, DFlash2 and DSpark drafts, images and the RAM caches, with scheduling
+  and drafting folded below. They are saved for that model only (`gpus`, `context`, the formats, the draft and vision
+  settings and the expert and n-gram caches used to be shared by every model). Each shows what Auto came to, and the KV
+  cache how many full contexts it holds, with a warning when it is smaller than one.
+- Restart engine in the header, on every page, while changed settings wait for it or the engine has stopped. A setting
+  changed back no longer waits.
+- The Settings page ends with the command line that starts the app with the current settings, to copy.
+- While a model loads, the dashboard and the tray say what the engine is doing, and a queued stream that it waits for that.
+- A dense model that does not fit says how much VRAM is missing.
+- Qwen3.8 27B: DFlash2 drafts (`dflash`), z-lab's 5-layer block drafter (Apache-2.0) over the model's hidden states, in the
+  Q2, Q3 and Q4 packages (1.25 GiB of VRAM while it is on). Up to 7 drafts a step; faster than MTP, which stays the
+  default, on code.
+- `tool/bench_api.py`: `--prose` asks for stories instead of code, `--rounds` repeats a run with the next prompts.
+
+### Changed
+
+- A dense model's slots keep one recurrent state whatever they draft, and a log of each step's drafts that undoes the
+  rejected ones: 3.8 MiB a draft and slot for the 27B, where a second state took 77.6 MiB. More slots fit, and every
+  drafting slot may verify more than one draft. The embeddings chained MTP drafts need (`mtp_depth` above 1; 1 GiB for the
+  27B) are in RAM instead of VRAM.
+- With DFlash2 a dense model's drafts are chosen by the measured time of each row count instead of a straight line, and its
+  sampling candidates are picked on the GPU (`sample_candidates`), as Qwen Flash Next's.
+- The Settings page has only what does not depend on the model, the server first; the folders moved there from the Model
+  page, and the Memory page shows only what takes the memory.
+- `gpus` lists the GPUs to use by their number in nvidia-smi (`0,1`), by default every one from the RTX 30 series on with
+  at least a third of the largest one's memory (it was a count, 2 by default; `gpus: 2` in a file still means the first
+  two). Per-GPU settings follow that order too, where CUDA used to put the fastest GPU first.
+- Automatic sizes follow the machine. `context` is 0, auto: 32K to 256K tokens by the free VRAM (it was 32768). Where
+  the whole model fits on the GPUs, the KV cache takes what VRAM is left (it was 1536 tokens a stream), and an automatic
+  split moves layers if a GPU would fall short. Where some experts run on the CPU the longer context costs a few
+  resident ones (Flash Next with short prompts 6 to 13% slower on two 24 GB GPUs; `context: 32768` gets it back).
+  `reserve_mib` is by default what the CUDA graphs need, and 1 GiB where a display is attached (it was 2048,512, too
+  little for Flash Next's graphs on the second GPU). The expert DRAM cache holds every CPU expert the RAM allows (it was
+  16 GiB), and `kv_dram_mib` and `ngram_dram_mib` follow the RAM.
+- `mtp_min_p` is 0, auto: 0.2 with DFlash2, where 0.5 was slower (6% at one stream and 17% at four for the 27B on code), else
+  as it was.
+- Restart engine, and a setting's change, wait until the engine has taken the changes before them.
+- KV snapshot files have new names; those of older versions are deleted at the first start.
+
+### Fixed
+
+- A model took a minute or more to start after the KV disk cache had grown: the engine opened every file in it first
+  (10,000 files, at 6 ms for the first open of each). It now reads only their names.
+
+### Removed
+
+- From the UI: the Snapshot button (`POST /snapshot` stays), and settings that are rarely worth changing: the expert miss
+  policy (uploading misses to the GPU was slower in all four cases measured: TUNING.md), promotions, the prompt chunk limits and
+  other internals. They remain in the file and on the command line.
+
 ## [0.8.3] - 2026-12-06
 
 ### Fixed
