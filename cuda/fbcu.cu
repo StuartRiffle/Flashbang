@@ -59,8 +59,8 @@ enum {
     } while (0)
 
 // the IQ codebooks, copied from iq_grids.h by cu_init
-__device__ uint64_t g_iq2xxs[256], g_iq2xs[512], g_iq2s[1024], g_iq1s[2048];
-__device__ uint32_t g_iq3xxs[256], g_iq3s[512];
+__device__ __align__(16) uint64_t g_iq2xxs[256], g_iq2xs[512], g_iq2s[1024], g_iq1s[2048];
+__device__ __align__(16) uint32_t g_iq3xxs[256], g_iq3s[512];
 
 // ---------------------------------------------------------------------------------------------
 // formats: elements and bytes per block, scale group G (16 / 32), span SG of one float scale, has min, and
@@ -555,7 +555,13 @@ template <int T> __device__ __forceinline__ Q32 dec_at(const uint8_t* row, int k
 // ---------------------------------------------------------------------------------------------
 // activations: int8 with scale amax / 127 per AQ elements (stored per 32), plus scale * sum per MG (formats with mins)
 
-template <int AQ, int MG> __global__ void __launch_bounds__(256) k_quant(const float* __restrict__ A, CuAct a) {
+// cu_quant's order for k_few: lane t of an MMA (4 of its 16 elements of K) reads 16 bytes of each 64 elements, its 4 in each
+// 16. The sums of every 16 as 64 hi + lo in two bytes, a block's 16 hi then its 16 lo
+__device__ __forceinline__ int few_pos(int i) {
+    return (i & ~63) + i % 16 / 4 * 16 + i % 64 / 16 * 4 + i % 4;
+}
+
+template <int AQ, int MG, bool FEW = false> __global__ void __launch_bounds__(256) k_quant(const float* __restrict__ A, CuAct a) {
     __shared__ float wmax[8];
     const int i = blockIdx.x * 256 + threadIdx.x, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const float x = A[i];
@@ -572,15 +578,22 @@ template <int AQ, int MG> __global__ void __launch_bounds__(256) k_quant(const f
 
     const float s = amax / 127.0f;
     const int q = s > 0 ? __float2int_rn(x / s) : 0;
-    a.q[i] = (int8_t)q;
+    a.q[FEW ? few_pos(i) : i] = (int8_t)q;
     if (lane == 0)
         a.s[i / 32] = s;
     if (MG) {
         int sum = q;
         for (int o = MG / 2; o; o >>= 1)
             sum += __shfl_xor_sync(0xffffffff, sum, o);
-        if ((lane & (MG - 1)) == 0)
-            a.m[i / (MG ? MG : 1)] = s * (float)sum;
+        if ((lane & (MG - 1)) == 0) {
+            if (FEW) {
+                int8_t* m = (int8_t*)a.m + i / 256 * 32 + i % 256 / 16;
+                m[0] = (int8_t)(sum >> 6);
+                m[16] = (int8_t)(sum & 63);
+            } else {
+                a.m[i / (MG ? MG : 1)] = s * (float)sum;
+            }
+        }
     }
 }
 
@@ -1123,11 +1136,570 @@ template <int T, bool GR = false, int BMT = BM> __global__ void __launch_bounds_
 }
 
 // ---------------------------------------------------------------------------------------------
+static float* g_ws[16];
+static int* g_cnt[16];
+static int g_sms[16];
+
+// few rows (M <= 8 MC) on the tensor cores: W is the MMA's 16-row operand, the activations (cu_quant's CU_FEW order) its 8
+// columns. One block an SM, 8 warps of 16 W rows that step through K together, 256 elements at a time, the raw weights and
+// the activations of the steps ahead copied meanwhile. The steps of all 128-row groups of the matrices form one line, cut
+// evenly between the blocks; blocks that share a group leave their sums in ws, and the last one adds them up.
+
+constexpr int FW = 8, FN = 16 * FW;   // warps, a group's W rows
+
+__device__ __forceinline__ void mma_u32(const uint32_t* a, uint32_t b0, uint32_t b1, int* c) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// __byte_perm with the selectors' sign bits (8: the byte's sign, eight times), which it masks
+__device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
+    uint32_t y;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(y) : "r"(a), "r"(b), "r"(sel));
+    return y;
+}
+
+// byte i of x, extended by zeros or its sign
+__device__ __forceinline__ int ubyte(uint32_t x, int i) {
+    return __byte_perm(x, 0, 0x4440 + i);
+}
+__device__ __forceinline__ int sbyte(uint32_t x, int i) {
+    return prmt(x, 0, 0x8880 + 0x1111 * i);
+}
+
+// a step's activations: in shared memory their rows of 256 bytes, every other one turned by 64 (conflict-free loads); this
+// lane's operands of columns 8 c .., their scales and the groups' sums
+template <int MC> struct FewAct {
+    const uint8_t* p;
+    int g, t;
+    float s[MC][2];
+
+    static __device__ __forceinline__ int at(int m, int i) { return m * 256 + (16 * i ^ (m & 1) * 64); }
+    __device__ __forceinline__ uint4 q(int c, int j) const { return *(const uint4*)(p + at(8 * c + g, 4 * j + t)); }   // elements 64 j ..
+    __device__ __forceinline__ uint32_t sum(int c, int lo) const {
+        return ((const uint32_t*)(p + 8 * MC * 256))[(8 * c + g) * 8 + 4 * lo + t];
+    }
+
+    // acc += s_a (d x - dm (mins . sums)); m: this lane's 4 mins of rows g and g + 8
+    template <bool MIN>
+    __device__ __forceinline__ void add(float (*acc)[4], int (*x)[4], const float* d, const float* dm, const uint32_t* m) const {
+        for (int c = 0; c < MC; c++) {
+            int hi[4] = {}, lo[4] = {};
+            if (MIN) {
+                mma_k16(m[0], m[1], sum(c, 0), hi);
+                mma_k16(m[0], m[1], sum(c, 1), lo);
+            }
+            for (int e = 0; e < 4; e++) {
+                float v = d[e >> 1] * (float)x[c][e];
+                if (MIN)
+                    v -= dm[e >> 1] * (float)(hi[e] * 64 + lo[e]);
+                acc[c][e] += s[c][e & 1] * v;
+            }
+        }
+    }
+};
+
+// what lane t decodes of a weight block: word(c, h), its elements 32 c + 16 h + 4 t .. (ZIP: those of h 0 and 1 in turns), and
+// their sub-scale is(c, h) (G 16: one per h; 0: in the words), the block's float scale d; with mins their scale dm and the
+// lane's 4 of them m. TB: the bytes of the type's codebook, tab its copy in shared memory
+template <int T> struct FewDec;
+
+struct FewD {
+    static constexpr int TB = 0, G = 32;
+    static constexpr bool ZIP = false;
+    static __device__ __forceinline__ const void* grid() { return nullptr; }
+    float d, dm;
+    uint32_t t, m;
+};
+
+template <> struct FewDec<T_Q2_K> : FewD {
+    static constexpr int G = 0;
+    uint32_t v[4], s[4];
+
+    __device__ __forceinline__ void load(const uint8_t* b, int t) {
+        const uint32_t* p = (const uint32_t*)b;
+        for (int i = 0; i < 4; i++) {
+            v[i] = p[4 + 4 * i + t];
+            s[i] = p[i] & 0x0f0f0f0f;
+        }
+        m = p[t] >> 4 & 0x0f0f0f0f;
+        d = h2f(b + 80);
+        dm = h2f(b + 82);
+    }
+    __device__ __forceinline__ uint32_t word(const uint8_t*, int c, int h) const {
+        return (v[c / 4 * 2 + h] >> 2 * (c % 4) & 0x03030303) * ubyte(s[c / 2], c % 2 * 2 + h);
+    }
+    __device__ __forceinline__ int is(int, int) const { return 1; }
+};
+
+template <> struct FewDec<T_Q6_K> : FewD {   // 4 (q - 32)
+    static constexpr int G = 16;
+    const uint32_t* p;
+    uint32_t o, s[4];
+
+    __device__ __forceinline__ uint32_t at(int i) const { return __funnelshift_r(p[i], p[i + 1], o); }   // blocks are 2-byte aligned
+    __device__ __forceinline__ void load(const uint8_t* b, int t_) {
+        t = t_;
+        o = ((uint32_t)(uintptr_t)b & 2) * 8;
+        p = (const uint32_t*)(b - o / 8);
+        for (int i = 0; i < 4; i++)
+            s[i] = at(48 + i);
+        d = h2f(b + 208) * 0.25f;
+    }
+    __device__ __forceinline__ uint32_t word(const uint8_t*, int c, int h) const {
+        const uint32_t l = at(c / 4 * 16 + c % 2 * 8 + 4 * h + t), u = at(32 + c / 4 * 8 + 4 * h + t);
+        return (((c % 4 < 2 ? l << 2 : l >> 2) & 0x3c3c3c3c) | (u << (6 - 2 * (c % 4)) & 0xc0c0c0c0)) ^ 0x80808080;
+    }
+    __device__ __forceinline__ int is(int c, int h) const { return sbyte(s[c / 2], c % 2 * 2 + h); }
+};
+
+template <> struct FewDec<T_IQ4_XS> : FewD {
+    static constexpr bool ZIP = true;
+    uint32_t v[8], sl, sh;
+
+    __device__ __forceinline__ void load(const uint8_t* b, int t) {
+        const uint32_t* p = (const uint32_t*)b;
+        for (int i = 0; i < 8; i++)
+            v[i] = p[2 + 4 * i + t];
+        sh = p[0] >> 16;
+        sl = p[1];
+        d = h2f(b);
+    }
+    __device__ __forceinline__ uint32_t word(const uint8_t*, int c, int h) const {   // a nibble selects its value's byte
+        const uint32_t n = v[c] >> 16 * h, s = n & 0x7777, neg = prmt(0x55555555, 0x55555555, n) * 3;
+        return (prmt(B4(-127, -104, -83, -65), B4(-49, -35, -22, -10), s) & neg) | (prmt(B4(1, 13, 25, 38), B4(53, 69, 89, 113), s) & ~neg);
+    }
+    __device__ __forceinline__ int is(int c, int) const { return ((sl >> 4 * c & 15) | (sh >> 2 * c & 3) << 4) - 32; }
+};
+
+template <> struct FewDec<T_IQ3_S> : FewD {
+    static constexpr int TB = 2048;
+    static __device__ __forceinline__ const void* grid() { return g_iq3s; }
+    uint32_t v[27], q[2][2];
+
+    __device__ __forceinline__ void load(const uint8_t* b, int t_) {
+        t = t_;
+        ldw<27>(b + 2, v);
+        d = h2f(b);
+        for (int i = 0; i < 2; i++)
+            for (int h = 0; h < 2; h++)
+                q[h][i] = v[16 + i] >> t >> 4 * h & 0x01010101;   // the indices' high bits
+    }
+    __device__ __forceinline__ uint32_t word(const uint8_t* tab, int c, int h) const {
+        const uint32_t i = prmt(v[2 * c + h], q[h][c / 4], 0xcc40 + (c % 4 << 4) + t);
+        return sgn4(((const uint32_t*)tab)[i], v[18 + c] >> 4 * t >> 16 * h);
+    }
+    __device__ __forceinline__ int is(int c, int) const { return 1 + 2 * (v[26] >> 4 * c & 15); }
+};
+
+template <> struct FewDec<T_IQ3_XXS> : FewD {
+    static constexpr int TB = 1024;
+    static __device__ __forceinline__ const void* grid() { return g_iq3xxs; }
+    uint32_t v[24];
+
+    __device__ __forceinline__ void load(const uint8_t* b, int t_) {
+        t = t_;
+        ldw<24>(b + 2, v);
+        d = h2f(b) * 0.25f;
+    }
+    __device__ __forceinline__ uint32_t word(const uint8_t* tab, int c, int h) const {
+        return sgn4(((const uint32_t*)tab)[ubyte(v[2 * c + h], t)], sign7(v[16 + c] >> 14 * h >> 7 * (t / 2) & 127) >> 4 * (t & 1));
+    }
+    __device__ __forceinline__ int is(int c, int) const { return 2 * (v[16 + c] >> 28) + 1; }
+};
+
+// codebooks of 8 elements: entry 2 h + t / 2 of chunk c, its half t % 2
+template <> struct FewDec<T_IQ2_XXS> : FewD {
+    static constexpr int TB = 2048;
+    static __device__ __forceinline__ const void* grid() { return g_iq2xxs; }
+    uint32_t v[16];
+
+    __device__ __forceinline__ void load(const uint8_t* b, int t_) {
+        t = t_;
+        ldw<16>(b + 2, v);
+        d = h2f(b) * 0.125f;
+    }
+    __device__ __forceinline__ uint32_t word(const uint8_t* tab, int c, int h) const {
+        const uint32_t sg = sign7(v[2 * c + 1] >> 14 * h >> 7 * (t / 2) & 127);
+        return sgn4(((const uint32_t*)tab)[2 * ubyte(v[2 * c], 2 * h + t / 2) + (t & 1)], sg >> 4 * (t & 1));
+    }
+    __device__ __forceinline__ int is(int c, int) const { return 2 * (v[2 * c + 1] >> 28) + 1; }
+};
+
+template <> struct FewDec<T_IQ2_XS> : FewD {
+    static constexpr int TB = 4096, G = 16;
+    static __device__ __forceinline__ const void* grid() { return g_iq2xs; }
+    uint32_t v[18];
+
+    __device__ __forceinline__ void load(const uint8_t* b, int t_) {
+        t = t_;
+        ldw<18>(b + 2, v);
+        d = h2f(b) * 0.125f;
+    }
+    __device__ __forceinline__ uint32_t word(const uint8_t* tab, int c, int h) const {
+        const uint32_t e = v[2 * c + h] >> 16 * (t / 2);
+        return sgn4(((const uint32_t*)tab)[2 * (e & 511) + (t & 1)], sign7(e >> 9 & 127) >> 4 * (t & 1));
+    }
+    __device__ __forceinline__ int is(int c, int h) const { return 2 * (v[16 + c / 4] >> (c % 4 * 8 + 4 * h) & 15) + 1; }
+};
+
+template <> struct FewDec<T_IQ2_S> : FewD {
+    static constexpr int TB = 8192, G = 16;
+    static __device__ __forceinline__ const void* grid() { return g_iq2s; }
+    uint32_t v[20];
+
+    __device__ __forceinline__ void load(const uint8_t* b, int t_) {
+        t = t_;
+        ldw<20>(b + 2, v);
+        d = h2f(b) * 0.125f;
+    }
+    __device__ __forceinline__ uint32_t word(const uint8_t* tab, int c, int h) const {
+        const int l = 2 * h + t / 2;
+        const uint32_t i = ubyte(v[c], l) | (v[16 + c / 4] >> c % 4 * 8 >> 2 * l & 3) << 8;
+        return sgn4(((const uint32_t*)tab)[2 * i + (t & 1)], v[8 + c] >> 4 * t >> 16 * h);
+    }
+    __device__ __forceinline__ int is(int c, int h) const { return 2 * (v[18 + c / 4] >> (c % 4 * 8 + 4 * h) & 15) + 1; }
+};
+
+template <> struct FewDec<T_IQ1_S> : FewD {
+    static constexpr int TB = 16384;
+    static __device__ __forceinline__ const void* grid() { return g_iq1s; }
+    uint32_t v[12];
+
+    __device__ __forceinline__ void load(const uint8_t* b, int t_) {
+        t = t_;
+        ldw<12>(b + 2, v);
+        d = h2f(b) * 0.125f;
+    }
+    __device__ __forceinline__ uint32_t word(const uint8_t* tab, int c, int h) const {
+        const int l = 2 * h + t / 2;
+        const uint32_t q = v[8 + c / 2] >> 16 * (c % 2), i = ubyte(v[c], l) | (q >> 3 * l & 7) << 8;
+        return iq1w(((const uint32_t*)tab)[2 * i + (t & 1)], q & 0x8000 ? 0xfefefeffu : 0x01010101u);
+    }
+    __device__ __forceinline__ int is(int c, int) const { return 2 * (v[8 + c / 2] >> (16 * (c % 2) + 12) & 7) + 1; }
+};
+
+template <> struct FewDec<T_IQ1_M> : FewD {
+    static constexpr int TB = 16384, G = 16;
+    static __device__ __forceinline__ const void* grid() { return g_iq1s; }
+    uint32_t v[14];
+
+    __device__ __forceinline__ void load(const uint8_t* b, int t_) {
+        t = t_;
+        ldw<14, 8>(b, v);
+        const uint32_t dh = (v[12] >> 12 & 0xf) | (v[12] >> 24 & 0xf0) | (v[13] >> 4 & 0xf00) | (v[13] >> 16 & 0xf000);
+        d = __half2float(__ushort_as_half((unsigned short)dh)) * 0.125f;
+    }
+    __device__ __forceinline__ uint32_t word(const uint8_t* tab, int c, int h) const {
+        const int l = 2 * h + t / 2;
+        const uint32_t q = v[8 + c / 2] >> 16 * (c % 2) >> 4 * l, i = ubyte(v[c], l) | (q & 7) << 8;
+        return iq1w(((const uint32_t*)tab)[2 * i + (t & 1)], q & 8 ? 0xfefefeffu : 0x01010101u);
+    }
+    __device__ __forceinline__ int is(int c, int h) const { return 2 * (v[12 + c / 4] >> (c / 2 % 2 * 16 + c % 2 * 6 + 3 * h) & 7) + 1; }
+};
+
+// one step of a warp's 16 rows, row(r) the block of row r
+template <int T, int MC> struct FewStep {
+    template <class R> static __device__ __forceinline__ void add(R row, const uint8_t* tab, const FewAct<MC>& a, int, float (*acc)[4]) {
+        using F = FewDec<T>;
+        F r[2];
+        for (int e = 0; e < 2; e++)
+            r[e].load(row(a.g + 8 * e), a.t);
+
+        int x[MC][4] = {};
+#pragma unroll
+        for (int j = 0; j < 4; j++) {   // 64 elements
+            uint4 y[MC];
+            for (int c = 0; c < MC; c++)
+                y[c] = a.q(c, j);
+#pragma unroll
+            for (int f = 0; f < 2; f++) {
+                const int ch = 2 * j + f;
+                const uint32_t w[4] = { r[0].word(tab, ch, 0), r[1].word(tab, ch, 0), r[0].word(tab, ch, 1), r[1].word(tab, ch, 1) };
+                const int s[2][2] = { { r[0].is(ch, 0), r[1].is(ch, 0) }, { r[0].is(ch, 1), r[1].is(ch, 1) } };
+                for (int c = 0; c < MC; c++) {
+                    const uint32_t b0 = f ? y[c].z : y[c].x, b1 = f ? y[c].w : y[c].y;
+                    if (F::G == 0) {
+                        mma_k32(w, b0, b1, x[c]);
+                        continue;
+                    }
+                    int z[2][4] = {};
+                    if (F::G == 16) {
+                        mma_k16(w[0], w[1], b0, z[0]);
+                        mma_k16(w[2], w[3], b1, z[1]);
+                    } else {
+                        mma_k32(w, F::ZIP ? __byte_perm(b0, b1, 0x5140) : b0, F::ZIP ? __byte_perm(b0, b1, 0x7362) : b1, z[0]);
+                    }
+                    for (int h = 0; h < (F::G == 16 ? 2 : 1); h++)
+                        for (int e = 0; e < 4; e++)
+                            x[c][e] += s[h][e >> 1] * z[h][e];
+                }
+            }
+        }
+
+        const float d[2] = { r[0].d, r[1].d }, dm[2] = { r[0].dm, r[1].dm };
+        const uint32_t m[2] = { r[0].m, r[1].m };
+        a.template add<Fmt<T>::MIN>(acc, x, d, dm, m);
+    }
+};
+
+template <> struct FewDec<T_Q4_K> : FewD {};
+template <int MC> struct FewStep<T_Q4_K, MC> {
+    template <class R> static __device__ __forceinline__ void add(R row, const uint8_t*, const FewAct<MC>& a, int lane, float (*acc)[4]) {
+        const uint8_t *p = row((lane & 7) + (lane >> 4) * 8) + 16 + (lane >> 3 & 1) * 16, *pr[2] = { row(a.g), row(a.g + 8) };
+        uint32_t sc[2][2], mn[2];
+        float d[2], dm[2];
+        for (int e = 0; e < 2; e++) {
+            const uint4 h = *(const uint4*)pr[e];
+            sc[e][0] = h.y & 0x3f3f3f3f;
+            sc[e][1] = (h.w & 0x0f0f0f0f) | (h.y >> 2 & 0x30303030);
+            const uint32_t m = a.t < 2 ? h.z & 0x3f3f3f3f : (h.w >> 4 & 0x0f0f0f0f) | (h.z >> 2 & 0x30303030);
+            mn[e] = __byte_perm(m, 0, a.t & 1 ? 0x3322 : 0x1100);
+            d[e] = __half2float(__ushort_as_half((unsigned short)h.x)) * 0.0625f;
+            dm[e] = __half2float(__ushort_as_half((unsigned short)(h.x >> 16)));
+        }
+
+        int x[MC][4] = {};
+#pragma unroll
+        for (int j = 0; j < 4; j++) {   // 64 elements: 32 bytes a row
+            uint4 y[MC];
+            for (int c = 0; c < MC; c++)
+                y[c] = a.q(c, j);
+            uint32_t v[4];
+            ldsm4(v, p + 32 * j);
+#pragma unroll
+            for (int f = 0; f < 2; f++) {   // the low nibbles, then the high ones, times 16
+                const uint32_t mk = f ? 0xf0f0f0f0 : 0x0f0f0f0f, w[4] = { v[0] & mk, v[2] & mk, v[1] & mk, v[3] & mk };
+                const int s0 = ubyte(sc[0][j / 2], j % 2 * 2 + f) << (4 - 4 * f), s1 = ubyte(sc[1][j / 2], j % 2 * 2 + f) << (4 - 4 * f);
+                for (int c = 0; c < MC; c++) {
+                    int z[4] = {};
+                    mma_u32(w, f ? y[c].z : y[c].x, f ? y[c].w : y[c].y, z);
+                    for (int e = 0; e < 4; e++)
+                        x[c][e] += (e < 2 ? s0 : s1) * z[e];
+                }
+            }
+        }
+
+        a.template add<true>(acc, x, d, dm, mn);
+    }
+};
+
+// the shape for weight type T: copies of D blocks of each row, in NP 16-byte pieces, two of them in shared memory, with
+// D + 1 steps' activations and the codebook
+template <int T, int MC> struct FewS {
+    using F = Fmt<T>;
+    static constexpr int pieces(int d) { return F::BY * d % 16 ? (F::BY * d + 14 + 15) / 16 : F::BY * d / 16; }
+    static constexpr int SQ = 8 * MC * 256, SA = SQ + (F::MIN ? 8 * MC * 32 : 0), TB = FewDec<T>::TB;
+    static constexpr int smem(int d) { return 2 * FN * pieces(d) * 16 + (d + 1) * SA + TB; }
+    static constexpr int D = smem(2) <= 101376 ? 2 : 1, BY = F::BY, RB = BY * D, NP = pieces(D), SW = FN * NP * 16, SMEM = smem(D);
+    static constexpr bool V16 = RB % 16 == 0;
+};
+
+template <int T, int MC> __global__ void __launch_bounds__(FW * 32)
+    k_few(CuMats ms, size_t ldw, CuAct a, int M, int K, float* ws, int* cnt) {
+    using S = FewS<T, MC>;
+    constexpr int D = S::D, NP = S::NP, NA = D + 1, NW = (16 * NP + 31) / 32, NQ = (8 * MC * 16 + FW * 32 - 1) / (FW * 32);
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint8_t *sA = smem + 2 * S::SW, *tab = sA + NA * S::SA;
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, g = lane >> 2, t = lane & 3, kb = K / 256;
+    auto groups = [&](int i) { return (ms.N[i] + FN - 1) / FN; };
+    const int B = gridDim.x, tot = (groups(0) + groups(1) + groups(2) + groups(3)) * (kb / D);   // copies of D blocks
+    auto start = [&](int i) { return i * tot / B * D; };
+    auto owner = [&](int x) { return ((x / D + 1) * B - 1) / tot; };   // the block that takes step x
+    const int x0 = start(blockIdx.x), x1 = start(blockIdx.x + 1);
+
+    // group gr: its matrix (by constant indices: others would copy ms to the stack), this warp's first row and how many of
+    // its 16 exist
+    struct At {
+        const uint8_t* W;
+        float* C;
+        int N, r, n;
+    };
+    auto at = [&](int gr) {
+        At q = {};
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            if (gr >= 0 && gr < groups(i))
+                q = { ms.W[i] + (size_t)(gr * FN + wid * 16) * ldw, ms.C[i], ms.N[i], gr * FN + wid * 16, 0 };
+            gr -= groups(i);
+        }
+        q.n = max(0, min(16, q.N - q.r));
+        return q;
+    };
+
+    // the copies: their group, block and buffer; each thread's pieces are the same in every one
+    int wg = x0 / kb, wk = x0 % kb, ak = wk, wst = 0, ast = 0, ow[NW], oa[NQ], da[NQ], wl = 0;
+    bool ma[NQ];
+    const uint8_t* w = nullptr;
+    for (int u = 0; u < NW; u++)
+        ow[u] = (lane + 32 * u) / NP * (int)ldw + (S::V16 ? (lane + 32 * u) % NP * 16 : 0);
+    for (int u = 0; u < NQ; u++) {
+        const int i = tid + FW * 32 * u, m = i / 16;
+        ma[u] = m < M;
+        oa[u] = (m < M ? m : 0) * K + 16 * (i % 16);
+        da[u] = FewAct<MC>::at(m, i % 16);
+    }
+    const int om = (tid / 2 < M ? tid / 2 : 0) * kb * 32 + tid % 2 * 16;
+    int os[MC][2];   // this lane's scales
+    for (int c = 0; c < MC; c++)
+        for (int e = 0; e < 2; e++)
+            os[c][e] = (8 * c + 2 * t + e < M ? 8 * c + 2 * t + e : 0) * (K / 32);
+    auto lead = [&](const uint8_t* q) { return S::V16 ? 0 : (int)((uintptr_t)q & 15); };
+    auto load_w = [&]() {
+        if (!w) {
+            const At q = at(wg);
+            w = q.W + wk * S::BY;
+            wl = q.n * (int)ldw;
+        }
+        uint8_t* d = smem + wst * S::SW + (wid * 16 * NP + lane) * 16;
+#pragma unroll
+        for (int u = 0; u < NW; u++)
+            if (16 * NP % 32 == 0 || lane + 32 * u < 16 * NP) {
+                const uint8_t* q = w + ow[u];
+                cp16(d + 512 * u, S::V16 ? q : q - lead(q) + (lane + 32 * u) % NP * 16, ow[u] < wl);
+            }
+        wst ^= 1;
+        w += S::RB;
+        if ((wk += D) == kb) {
+            wk = 0;
+            wg++;
+            w = nullptr;
+        }
+    };
+    auto load_a = [&]() {
+#pragma unroll
+        for (int u = 0; u < NQ; u++)
+            if (8 * MC * 16 % (FW * 32) == 0 || tid + FW * 32 * u < 8 * MC * 16)
+                cp16(sA + ast * S::SA + da[u], a.q + oa[u] + 256 * ak, ma[u]);
+        if (Fmt<T>::MIN && tid < 8 * MC * 2)
+            cp16(sA + ast * S::SA + S::SQ + 16 * tid, (const uint8_t*)a.m + om + 32 * ak, tid / 2 < M);
+        ast = ast == NA - 1 ? 0 : ast + 1;
+        ak = ak == kb - 1 ? 0 : ak + 1;
+    };
+
+    for (int i = tid; i < S::TB / 16; i += FW * 32)
+        ((uint4*)tab)[i] = ((const uint4*)FewDec<T>::grid())[i];
+    float acc[MC][4] = {};
+    load_w();
+    for (int i = 0; i < D; i++) {
+        load_a();
+        cp_commit();
+    }
+    FewAct<MC> y = { sA, g, t };
+    float sn[MC][2];   // the next step's scales
+    for (int c = 0; c < MC; c++)
+        for (int e = 0; e < 2; e++) {
+            y.s[c][e] = __ldg(a.s + os[c][e] + 8 * (x0 % kb));
+            sn[c][e] = __ldg(a.s + os[c][e] + 8 * ((x0 + 1) % kb));
+        }
+    int gr = x0 / kb;
+    At q = at(gr);
+    const uint8_t* wr = q.W + x0 % kb * S::BY;   // the copy's source (for the rows' alignment)
+    for (int x = x0, k = x0 % kb, st = 0, sta = 0; x < x1; x++, k++) {
+        __syncthreads();   // step x - 1 is done with its memory
+        if (x + D < x1) {
+            if ((x - x0) % D == 0)
+                load_w();
+            load_a();
+        }
+        cp_commit();
+        cp_wait<D>();
+        __syncthreads();
+
+        y.p = sA + sta * S::SA;
+        const uint8_t* p = smem + st * S::SW + wid * 16 * NP * 16 + (x - x0) % D * S::BY;
+        FewStep<T, MC>::add([&](int r) { return p + r * NP * 16 + lead(wr + r * ldw); }, tab, y, lane, acc);
+        sta = sta == NA - 1 ? 0 : sta + 1;
+        for (int c = 0; c < MC; c++)
+            for (int e = 0; e < 2; e++) {
+                y.s[c][e] = sn[c][e];
+                sn[c][e] = __ldg(a.s + os[c][e] + 8 * (k + 2 < kb ? k + 2 : k + 2 - kb));
+            }
+        if ((x - x0) % D == D - 1) {
+            st ^= 1;
+            wr += S::RB;
+        }
+        if (x + 1 < x1 && k < kb - 1)
+            continue;
+
+        // the group's last step here
+        const int i0 = owner(gr * kb), i1 = owner(gr * kb + kb - 1);
+        bool out = i0 == i1;
+        if (!out) {
+            auto part = [&](int i) { return (float4*)(ws + (size_t)(2 * i + (gr != start(i) / kb)) * FN * 8 * MC) + tid; };
+            for (int c = 0; c < MC; c++)
+                part(blockIdx.x)[c * FW * 32] = make_float4(acc[c][0], acc[c][1], acc[c][2], acc[c][3]);
+            __threadfence();
+            __syncthreads();
+            out = __syncthreads_or(tid == 0 && atomicAdd(cnt + gr, 1) == i1 - i0);
+            if (out && tid == 0)
+                cnt[gr] = 0;
+            for (int i = i0; i <= i1 && out; i++) {
+                if (i == (int)blockIdx.x)
+                    continue;
+#pragma unroll
+                for (int c = 0; c < MC; c++) {   // (unrolled: acc stays in registers)
+                    const float4 v = part(i)[c * FW * 32];
+                    acc[c][0] += v.x;
+                    acc[c][1] += v.y;
+                    acc[c][2] += v.z;
+                    acc[c][3] += v.w;
+                }
+            }
+        }
+
+        for (int c = 0; c < MC; c++)
+            for (int e = 0; e < 4; e++) {
+                const int m = 8 * c + 2 * t + (e & 1), r = g + 8 * (e >> 1);
+                if (m < M && out && r < q.n)
+                    q.C[(size_t)m * q.N + q.r + r] = acc[c][e];
+                acc[c][e] = 0;
+            }
+        if (x + 1 < x1) {
+            k = -1;
+            q = at(++gr);
+            wr = q.W;
+        }
+    }
+}
+
+template <int T, int MC> static void few_mc(const CuMats& ms, size_t ldw, CuAct a, int M, int K) {
+    using S = FewS<T, MC>;
+    static bool set[16] = {};   // per device
+    int dev = 0, n = 0;
+    CK(cudaGetDevice(&dev));
+    if (!set[dev])
+        CK(cudaFuncSetAttribute(k_few<T, MC>, cudaFuncAttributeMaxDynamicSharedMemorySize, S::SMEM));
+    set[dev] = true;
+    for (int i = 0; i < 4; i++)
+        n += (ms.N[i] + FN - 1) / FN * (K / 256 / S::D);
+    cu_launch(k_few<T, MC>, std::min(n, g_sms[dev]), FW * 32, S::SMEM, cu_default_stream, ms, ldw, a, M, K, g_ws[dev], g_cnt[dev]);
+}
+
+constexpr bool few_type(int t) {
+    return t == T_Q2_K || t == T_Q4_K || t == T_Q6_K || (t >= T_IQ1_S && t <= T_IQ3_S) || t == T_IQ4_XS;
+}
+
+template <int T> static void few(const CuMats& ms, size_t ldw, CuAct a, int M, int K) {
+    if constexpr (few_type(T)) {
+        if (M <= 8)
+            few_mc<T, 1>(ms, ldw, a, M, K);
+        else if (M <= 16)
+            few_mc<T, 2>(ms, ldw, a, M, K);
+        else if (M <= 32)
+            few_mc<T, 4>(ms, ldw, a, M, K);
+        else
+            few_mc<T, 8>(ms, ldw, a, M, K);
+        if (!cu_recorder)
+            CK(cudaGetLastError());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 
 // split-K partials, per device (fbcu kernels run on one compute stream per device), and its SM count
 constexpr size_t kWs = 32u << 20;
-static float* g_ws[16];
-static int g_sms[16];
 
 #define CU_TYPES(X)                                                                                                                        \
     X(T_Q1_0)                                                                                                                              \
@@ -1150,6 +1722,8 @@ void cu_init() {
     if (!g_ws[dev]) {
         CK(cudaDeviceGetAttribute(&g_sms[dev], cudaDevAttrMultiProcessorCount, dev));
         CK(cudaMalloc((void**)&g_ws[dev], kWs));
+        CK(cudaMalloc((void**)&g_cnt[dev], 4 << 16));
+        CK(cudaMemset(g_cnt[dev], 0, 4 << 16));
     }
 
     CK(cudaMemcpyToSymbol(g_iq2xxs, fb::iq2xxs_grid, sizeof(fb::iq2xxs_grid)));
@@ -1177,17 +1751,38 @@ __global__ void k_ksum(const float* __restrict__ P, float* __restrict__ C, size_
     *(float4*)(C + i) = s;
 }
 
-template <int T> static void quant(const float* A, int M, int K, CuAct a) {
+template <int T> static void quant(const float* A, int M, int K, CuAct a, int path) {
     using F = Fmt<T>;
-    cu_launch(k_quant < F::SG < 32 ? 32 : F::SG, F::MIN ? F::G : 0 >, M * K / 256, 256, 0, cu_default_stream, A, a);
+    constexpr int AQ = F::SG < 32 ? 32 : F::SG, MG = F::MIN ? F::G : 0;
+    if (path == CU_FEW)
+        cu_launch(k_quant<256, 16, true>, M * K / 256, 256, 0, cu_default_stream, A, a);
+    else
+        cu_launch(k_quant<AQ, MG>, M * K / 256, 256, 0, cu_default_stream, A, a);
     if (!cu_recorder)
         CK(cudaGetLastError());
 }
 
-void cu_quant(int w, const float* A, int M, int K, CuAct a) {
+void cu_quant(int w, const float* A, int M, int K, CuAct a, int path) {
 #define X(T)                                                                                                                               \
     if (w == T)                                                                                                                            \
-        return quant<T>(A, M, K, a);
+        return quant<T>(A, M, K, a, path);
+    CU_TYPES(X)
+#undef X
+}
+
+bool cu_few(int w, int M, int K) {
+#define X(T)                                                                                                                               \
+    if (w == T)                                                                                                                            \
+        return few_type(T) && K % 512 == 0 && M <= 64 && M >= (T == T_Q4_K || T == T_Q6_K ? 1 : T == T_Q2_K || T >= T_IQ3_S ? 2 : 3);
+    CU_TYPES(X)
+#undef X
+    return false;
+}
+
+void cu_gemm_few(int w, const CuMats& ms, size_t ldw, CuAct a, int M, int K) {
+#define X(T)                                                                                                                               \
+    if (w == T)                                                                                                                            \
+        return few<T>(ms, ldw, a, M, K);
     CU_TYPES(X)
 #undef X
 }

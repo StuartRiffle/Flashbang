@@ -49,6 +49,10 @@ static void deq_row(Type t, const uint8_t* row, int K, float* out) {
     });
 }
 
+static int few_pos(int i) {   // fbcu.cu's
+    return (i & ~63) + i % 16 / 4 * 16 + i % 64 / 16 * 4 + i % 4;
+}
+
 static vector<string> split(const string& s) {
     vector<string> r;
     size_t a = 0;
@@ -88,12 +92,12 @@ int main(int argc, char** argv) {
             min_time = atof(next().c_str());
         else if (s == "-p") {
             string p = next();
-            path = p == "mma" ? CU_MMA : p == "gemv" ? CU_GEMV : CU_AUTO;
+            path = p == "mma" ? CU_MMA : p == "gemv" ? CU_GEMV : p == "mma32" ? CU_MMA32 : p == "few" ? CU_FEW : CU_AUTO;
         } else {
             printf("fbcu: C[MxN] = A[MxK] * W[NxK]^T on the GPU\n"
                    "  -m M,M,..  rows (default 1,8,512)   -n N -k K (default 4096; N %% 128, K %% 256)\n"
                    "  -w types   weight types (default all supported)   -d device   -s sec min timing (0.3)\n"
-                   "  -p path    auto (gemv for M <= 8, else mma), mma, gemv\n");
+                   "  -p path    auto (gemv for M <= 8, else mma), mma, mma32, gemv, few (M <= 64)\n");
             return 1;
         }
     }
@@ -130,7 +134,7 @@ int main(int argc, char** argv) {
     printf("N=%d K=%d\n%-8s %5s %10s %9s %9s %9s\n", N, K, "weights", "M", "us", "TOPS", "W GB/s", "err");
     int fails = 0;
     for_each(WeightTypes{}, [&]<class W>() {
-        if (!cu_supported(W::id))
+        if (!cu_supported(W::id) || (path == CU_FEW && !cu_few(W::id, 32, K)))
             return;
 
         if (!wsel.empty() && std::find(wsel.begin(), wsel.end(), kTypes[W::id].name) == wsel.end())
@@ -152,9 +156,15 @@ int main(int argc, char** argv) {
             deq_row(W::id, Wh.data() + cols[i] * ldw, K, wf[i].data());
         }
 
+        auto mul = [&](int M) {
+            if (path == CU_FEW)
+                cu_gemm_few(W::id, CuMats{ { dW }, { dC }, { N } }, ldw, act, M, K);
+            else
+                cu_gemm(W::id, dW, ldw, act, dC, M, N, K, path);
+        };
         for (int M : Ms) {
-            cu_quant(W::id, dA, M, K, act);
-            cu_gemm(W::id, dW, ldw, act, dC, M, N, K, path);
+            cu_quant(W::id, dA, M, K, act, path);
+            mul(M);
             CK(cudaDeviceSynchronize());
             vector<int8_t> q((size_t)M * K);
             vector<float> s((size_t)M * K / 32), C((size_t)M * N);
@@ -166,7 +176,7 @@ int main(int argc, char** argv) {
                 for (int m : { 0, M / 2, M - 1, (int)(r.next() % M) }) {
                     double ref = 0;
                     for (int k = 0; k < K; k++)
-                        ref += (double)wf[i][k] * q[(size_t)m * K + k] * s[((size_t)m * K + k) / 32];
+                        ref += (double)wf[i][k] * q[(size_t)m * K + (path == CU_FEW ? few_pos(k) : k)] * s[((size_t)m * K + k) / 32];
                     rmax = std::max(rmax, fabs(ref));
                     emax = std::max(emax, fabs(ref - C[(size_t)m * N + cols[i]]));
                 }
@@ -176,7 +186,7 @@ int main(int argc, char** argv) {
             for (;;) {
                 cudaEventRecord(e0);
                 for (int i = 0; i < reps; i++)
-                    cu_gemm(W::id, dW, ldw, act, dC, M, N, K, path);
+                    mul(M);
                 cudaEventRecord(e1);
                 CK(cudaEventSynchronize(e1));
                 float ms;
