@@ -484,9 +484,9 @@ export function settings() {
   const MORE = () => [
     ["Scheduling", "clock", [
       ["waves", "Waves", (it) => auto(it, { min: 1, max: 8, cur: st.waves || 2, now: true, fmt: (n) => `${n} waves` }),
-        "Steps in flight at once, each with its own workspaces. Auto: one per GPU when the whole model is on several GPUs, else two per GPU (they fill the gaps of the CPU experts), about four in all for DeepSeek."],
+        "Steps in flight at once, each with its own workspaces. Auto: one per GPU when the whole model is on several GPUs, else two per GPU (they fill the gaps of the CPU experts; while the CPU computes few, the Qwen MoE models' decoding streams share one per GPU), about four in all for DeepSeek."],
       ["stage0_waves", "Waves in the first GPU", (it) => auto(it, { min: 1, max: Math.max(1, st.waves || 2), cur: Math.max(1, Math.round((st.waves || 2) / ngpu())), fmt: (n) => `${n} waves` }),
-        "More fill the gaps of one wave's CPU experts, fewer keep the waves pipelined over the GPUs. Auto: the waves over the GPUs.", multi],
+        "More fill the gaps of one wave's CPU experts, fewer keep the waves pipelined over the GPUs. Auto: the waves in use over the GPUs.", multi],
       ["graphs", "CUDA graphs", (it) => auto(it, { min: 1, max: 64, off: "0", cur: 16, fmt: (n) => `up to ${fmtTok(n)}` }),
         "Prepared at startup for steps of up to this many tokens; bigger steps launch kernel by kernel. More cost startup time and VRAM. Auto: 16."],
       ["head_gpu", "Last stage", gpuPick, "The GPU that runs the last layers, the output head and the drafts. Auto: the last GPU.", multi],

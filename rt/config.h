@@ -110,10 +110,11 @@ struct Config {
         add("waves", "0", "restart", "Scheduling", "int", "",
             "steps in flight, each with its own workspaces: enough to keep every GPU busy (0: two per GPU, to fill the gaps of the CPU "
             "experts; DSF: about four in all, one per GPU on four; one for a dense model or when every expert fits); the running "
-            "streams are spread evenly over them");
+            "streams are spread evenly over them, but with 0 the Qwen MoE models' decoding ones share one per GPU while the CPU computes "
+            "few of their experts");
         add("stage0_waves", "0", "live", "Scheduling", "int", "",
-            "waves allowed in the first GPU's layers at once (0: the waves / the GPUs); more fill the gaps of one wave's CPU legs, fewer "
-            "keep the waves pipelined over the GPUs");
+            "waves allowed in the first GPU's layers at once (0: the waves in use / the GPUs); more fill the gaps of one wave's CPU legs, "
+            "fewer keep the waves pipelined over the GPUs");
         add("prefill_budget", "256", "live", "Scheduling", "int", "", "prompt tokens per step beside decoding sequences (256: no cap)");
         add("prefill_workers", "0", "live", "Scheduling", "int", "",
             "while some stream decodes, only the last this many CPU workers take prompt work (0: all; decoding work always goes "

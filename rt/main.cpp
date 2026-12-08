@@ -1316,12 +1316,15 @@ int main(int argc, char** argv) {
     auto per_gpu = [&](const vector<int>& v, int d, int none) { return d < (int)v.size() ? v[d] : v.empty() ? none : v.back(); };
     vector<int> bnd;   // layer ranges, GPU d: bnd[d] to bnd[d + 1] - 1
 
-    // GPU d's VRAM outside the arenas: reserve_mib, else room for the graphs of its layers (they grew by at most 87% of this) and
-    // the 128 MiB below which none are captured (rt/graphs.h), 1 GiB where a display takes its share
+    // GPU d's VRAM outside the arenas: reserve_mib, else room for the graphs of its layers and of QFN's MTP chain (they grew by at
+    // most 88% of this) and the 128 MiB below which none are captured (rt/graphs.h), 1 GiB where a display takes its share
     auto reserve = [&](int d) {
         if (!reserve_mib.empty())
             return (int64_t)per_gpu(reserve_mib, d, 0) << 20;
-        const int graphs = (int)(waves * (32 + 0.36 * graph_max * (bnd[d + 1] - bnd[d])));
+        const bool moe = A::qfn && !dense;
+        const int chain =
+            moe && has_mtp && qfn::mtp_depth > 1 && bnd[d + 1] == A::NL ? 40 + 12 * qfn::mtp_depth * (std::min(qfn::mtp_chain, 8) - 1) : 0;
+        const int graphs = (int)(waves * (32 + (moe ? 0.5 : 0.36) * graph_max * (bnd[d + 1] - bnd[d]) + chain));
         return (int64_t)(graphs + (gpu_info(gperm[d]).display ? 1024 : 128)) << 20;
     };
     auto usable = [&](int d) {   // its free VRAM less the reserve, within its limit
@@ -2863,6 +2866,14 @@ int main(int argc, char** argv) {
     };
 
     int stage0_waves = cfg.i("stage0_waves");
+
+    // QFN with automatic waves: while the CPU has little to do for them the decoding sequences share one wave a GPU (a step
+    // reads each weight once for all of them) and the other waves are for prompts; where its experts leave gaps, every wave
+    // fills them. cpu_rows: a decoding sequence's routings a layer and step that the CPU computes, the latest steps' mean
+    const bool adapt = A::qfn && !dense && cfg.i("waves") <= 0 && waves > ndev && !xc.upload;
+    double cpu_rows = -1;
+    bool few = false, prompting = false;   // few: one wave a GPU; prompting: some wave has a prompt
+    auto stage0_most = [&] { return stage0_waves > 0 ? stage0_waves : few && !prompting ? 1 : (waves + ndev - 1) / ndev; };
     vector<uint64_t> t_idle(waves, 0);   // when each wave's last step ended: the longest idle goes next
 
     // a step done: its accounting, and its segments' tokens into their sequences; returns its wave (its segments stay in
@@ -2887,6 +2898,8 @@ int main(int argc, char** argv) {
                 rcost.add(s->tokens, t);
             if (qfn::copy_depth)
                 ccal.age();
+            const double r = (double)s->cpu_rows / A::NL / fl[w].segs->size();
+            cpu_rows = cpu_rows < 0 ? r : 0.95 * cpu_rows + 0.05 * r;
         }
         if (s->mtp_ns)
             sgate.d = sgate.d ? 0.9 * sgate.d + 0.1 * s->mtp_ns / 1e6 : s->mtp_ns / 1e6;
@@ -3990,8 +4003,7 @@ int main(int argc, char** argv) {
                 idle.push_back(w);
         std::sort(idle.begin(), idle.end(), [&](int a, int b) { return t_idle[a] < t_idle[b]; });
         for (int w : idle) {
-            const int s0 = stage0_waves > 0 ? stage0_waves : (waves + ndev - 1) / ndev;
-            if (reconf_pending || in_stage0() >= s0)
+            if (reconf_pending || in_stage0() >= stage0_most())
                 break;
 
             for (qfn::Seq* q : seqs()) {   // cancelled, or the context is full
@@ -4030,9 +4042,24 @@ int main(int argc, char** argv) {
                 for (int v = 0; v < waves; v++)
                     pw[v] |= !dense && fl[v].s && fl[v].s->prefill == fl[v].s->tokens;
                 int nw = waves - (int)std::count(pw.begin(), pw.end(), 1);   // waves that share out the rest
+                prompting = nw < waves;
                 if (!nw) {
                     std::fill(pw.begin(), pw.end(), 0);
                     nw = waves;
+                } else if (adapt) {
+                    vector<int> dec(waves, 0);
+                    int all = 0;
+                    for (auto& q : act)
+                        if (q->pending.empty())
+                            dec[q->wave]++, all++;
+                    few = cpu_rows >= 0 && cpu_rows * all / ndev < (few ? 3.6 : 3.0);
+                    for (; few && nw > ndev; nw--) {   // the emptiest ones hand theirs over as a prompt's wave does
+                        int v = -1;
+                        for (int i = 0; i < waves; i++)
+                            if (!pw[i] && (v < 0 || dec[i] <= dec[v]))
+                                v = i;
+                        pw[v] = 1;
+                    }
                 }
 
                 vector<int> n(waves, 0);   // sequences to share out per wave (prompt waves: their decoding ones)
@@ -4071,8 +4098,7 @@ int main(int argc, char** argv) {
         // a prompt's next chunk on a still idle wave while its last one runs: the two chain per layer (rt/qfn.h Chain), so
         // one step's GPU work overlaps the other's CPU experts, and the GPUs pipeline one prompt
         for (int w : idle) {
-            const int s0 = stage0_waves > 0 ? stage0_waves : (waves + ndev - 1) / ndev;
-            if (reconf_pending || in_stage0() >= s0)
+            if (reconf_pending || in_stage0() >= stage0_most())
                 break;
             if (fl[w].s || std::any_of(act.begin(), act.end(), [&](auto& q) { return q->wave == w; }))
                 continue;   // busy, or a home: its sequences would wait for the chunk

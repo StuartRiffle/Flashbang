@@ -97,6 +97,12 @@ void op_silu_scale(float* x, size_t n, float scale, cudaStream_t st);
 // GR read tail: x[t][i] = mean_c sigmoid(G[t][c][i]) * Rh[t][c][i]
 // Optional s: also transform the inject logits to 2 sigmoid(s / NB).
 template <class S> void op_gr_mix(const float* G, const float* Rh, float* x, int T, cudaStream_t st, float* s = nullptr);
+// A GR read of T rows over q8_0 weights in fewer launches, for shapes with HR 256, NB 4 and D a multiple of 1024:
+// Rh = R normed per branch (weights w), a = SiLU(Rh W^T / NB), s = 2 sigmoid(Rh Wi^T / NB) (Wi may be null); aq, as: scratch for
+// Rh's int8 activations. Then x = op_gr_mix of G = a W^T and Rh. The same bits as the ops they replace.
+template <class S> void op_gr_down(const float* R, const float* w, const void* W, const void* Wi, float eps, float* Rh, int8_t* aq,
+                                   float* as, float* a, float* s, int T, cudaStream_t st);
+template <class S> void op_gr_up(const void* W, const float* a, const float* Rh, float* x, int T, cudaStream_t st);
 // s = 2 sigmoid(s / NB); R[t][c][i] += s[t][c] * y[t][i]
 template <class S> void op_gr_inject(float* s, int T, cudaStream_t st);
 template <class S> void op_gr_write(float* R, const float* s, const float* y, int T, cudaStream_t st);

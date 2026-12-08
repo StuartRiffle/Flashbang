@@ -16,7 +16,7 @@ call tool\vcvars.bat 2019 || exit /b 1
 set NV="%CUDA%\bin\nvcc" -O3 -std=c++17 -gencode arch=compute_86,code=[sm_86,compute_86]
 %NV% tool\check_context.cu build\ops.obj -o %OUT%\check_context.exe || exit /b 1
 %NV% tool\check_graphs.cu -o %OUT%\check_graphs.exe || exit /b 1
-%NV% tool\check_fusion.cu build\ops.obj -o %OUT%\check_fusion.exe || exit /b 1
+%NV% tool\check_fusion.cu build\ops.obj build\fbcu_rt.obj -o %OUT%\check_fusion.exe || exit /b 1
 endlocal
 
 rem host checks: VS 2022
