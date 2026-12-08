@@ -631,10 +631,12 @@ template <int N = 0> __device__ __forceinline__ void cp_wait() {
 // GEMV (few rows, weight streaming): one warp per output column. Per step the warp copies the next 32 chunks
 // (1024 elements) of its row into shared memory with coalesced 16-byte loads, then lane l decodes chunk l.
 // (Double buffering with cp.async measured slower: on power-capped GPUs energy per byte, not latency, binds.)
+// PASS: blockIdx.y passes of MR rows (a template argument: the arithmetic costs 3 - 4 rows 10% on the 3090)
 
-template <int T, int MR> __global__ void __launch_bounds__(128)
+template <int T, int MR, bool PASS = false> __global__ void __launch_bounds__(128)
     k_gemv(const uint8_t* __restrict__ W, size_t ldw, CuAct a, float* __restrict__ C, int M, int N, int K) {
     using F = Fmt<T>;
+    const int m0 = PASS ? blockIdx.y * MR : 0;
     constexpr int SEG = F::BY * 1024 / F::QK, NV = (SEG + 30) / 16;   // bytes per step, 16-byte copies with lead
     __shared__ uint4 sbuf[4][NV + 2];                                 // + decoder over-read
     const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, n = blockIdx.x * 4 + wid, nc = K / 32;
@@ -642,7 +644,7 @@ template <int T, int MR> __global__ void __launch_bounds__(128)
     const int8_t* aq[MR];
     const float *as[MR], *am[MR];
     for (int r = 0; r < MR; r++) {
-        const int rr = r < M ? r : 0;   // padding rows redo row 0, not stored
+        const int rr = PASS ? m0 + r : r < M ? r : 0;   // padding rows redo row 0, not stored (PASS: none)
         aq[r] = a.q + (size_t)rr * K + 32 * lane;
         as[r] = a.s + (size_t)rr * nc + lane;
         am[r] = a.m + (size_t)rr * (K / F::G) + 32 / F::G * lane;
@@ -691,8 +693,8 @@ template <int T, int MR> __global__ void __launch_bounds__(128)
         float v = acc[r];
         for (int o = 16; o; o >>= 1)
             v += __shfl_xor_sync(0xffffffff, v, o);
-        if (lane == 0 && r < M)
-            C[(size_t)r * N + n] = v;
+        if (lane == 0 && (PASS || r < M))
+            C[(size_t)(m0 + r) * N + n] = v;
     }
 }
 
@@ -873,20 +875,20 @@ template <int T, int RW> __global__ void __launch_bounds__(128)
 }
 
 // GEMV of 5-8 activation rows, two W rows per warp (gemv_rows_w): each activation chunk is loaded once for both, half
-// the L1 traffic of k_gemv, which binds at these row counts (q6_K on the 3090 at 8 rows: ~430 GB/s)
+// the L1 traffic of k_gemv, which binds at these row counts (q6_K on the 3090 at 8 rows: ~430 GB/s). blockIdx.y: the pass
 template <int T, int MR> __global__ void __launch_bounds__(128)
     k_gemv_w(const uint8_t* __restrict__ W, size_t ldw, CuAct a, float* __restrict__ C, int M, int N, int K) {
     using F = Fmt<T>;
     constexpr int SEG = F::BY * 1024 / F::QK, NV = (SEG + 30) / 16;
     __shared__ uint4 sbuf[4][2][NV + 2];
-    const int wid = threadIdx.x >> 5, n0 = (blockIdx.x * 4 + wid) * 2;
-    gemv_rows_w<T, MR, 2>(W + (size_t)n0 * ldw, ldw, sbuf[wid], a, nullptr, C, N, K, n0, 0, M);
+    const int wid = threadIdx.x >> 5, n0 = (blockIdx.x * 4 + wid) * 2, m0 = blockIdx.y * MR;
+    gemv_rows_w<T, MR, 2>(W + (size_t)n0 * ldw, ldw, sbuf[wid], a, nullptr, C, N, K, n0, m0, min(MR, M - m0));
 }
 
 // ---------------------------------------------------------------------------------------------
-// GEMM on int8 tensor cores (mma.sync, sm_80+). Block BMT x 128 (BMT 128, or 32 for few rows: a MoE group's), K step
-// 128, 8 warps of BMT / 2 x 32. Raw weight blocks
-// are staged in shared memory (cp.async, prefetched under the previous step's MMA, like the double-buffered A tile),
+// GEMM on int8 tensor cores (mma.sync, sm_80+). Block BMT x 128 (BMT 128, or 32 and 16 for few rows: a MoE group's), K
+// step 128, 8 warps of BMT / 2 x 32 (16 rows: 16 x 16). Raw weight blocks are staged in shared memory (cp.async,
+// prefetched under the previous step's MMA, like the double-buffered A tile),
 // then decoded there to int8 + scales. int32 sums run over each span of one float scale (up to 256, so across two
 // K steps): mma accumulates directly, or with IS adds sub-scale * group sum. Each span then takes one fp32
 // multiply-add per output.
@@ -924,10 +926,11 @@ template <int T, int BMT = BM> struct Stage {
     static constexpr size_t SMEM = (size_t)BN * LD + (size_t)(2 * BMT + BN) * LDS + 4 * (2 * (FA + FM) + FW);
 };
 
-// grouped (MoE experts, k_mma<T, true>): block z takes group z < *ng, its rows off[z] .. off[z + 1] (activation rows
-// rows[p], or p if rows is null), weights at W + gslot[z] * wstride, output rows C[p]; no split K
+// grouped (MoE experts, k_mma<T, true>): block z takes tile z < *n: group list[z] & 0xffff, its rows from BMT * (list[z] >> 16)
+// of off[g] .. off[g + 1] (activation rows rows[p], or p if rows is null), weights at W + gslot[g] * wstride, output rows
+// C[p]; no split K
 struct Groups {
-    const int *ng, *gslot, *off, *rows;
+    const int *n, *list, *gslot, *off, *rows;
     size_t wstride;
 };
 
@@ -936,23 +939,24 @@ template <int T, bool GR = false, int BMT = BM> __global__ void __launch_bounds_
     using F = Fmt<T>;
     using S = Stage<T, BMT>;
     constexpr int G = F::G, QK = F::QK, BY = F::BY, FL = S::FL, FS = S::FS;
-    constexpr int WR = BMT / 2, MI = BMT / 32;   // a warp's rows, its 16-row slices
+    constexpr int WM = BMT > 16 ? 2 : 1, WN = 8 / WM;                       // warps over the rows, over the columns
+    constexpr int WR = BMT / WM, MI = WR / 16, WC = BN / WN, NJ = WC / 8;   // a warp's rows and columns, their slices
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t* sRaw = smem;
     int8_t *sA = (int8_t*)(smem + BN * S::LD), *sB = sA + 2 * BMT * LDS;
     float *sAf = (float*)(sB + BN * LDS), *sWs = sAf + 2 * (S::FA + S::FM), *sWm = sWs + BN * BK / FS;
     int* sWi = (int*)(sWm + (F::MIN ? BN * BK / G : 0));
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 2, wn = warp & 3, g = lane >> 2, t = lane & 3;
-    const int m0 = blockIdx.y * BMT, n0 = blockIdx.x * BN, nc = K / 32;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
+    const int n0 = blockIdx.x * BN, nc = K / 32;
+    int m0 = blockIdx.y * BMT;
     int rb = 0;   // grouped: the group's first position
     if (GR) {
-        const int z = blockIdx.z;
-        if (z >= *gp.ng)
+        if ((int)blockIdx.z >= *gp.n)
             return;
+        const int e = gp.list[blockIdx.z], z = e & 0xffff;
+        m0 = (e >> 16) * BMT;
         rb = gp.off[z];
         M = gp.off[z + 1] - rb;
-        if (m0 >= M)
-            return;
         W += (size_t)gp.gslot[z] * gp.wstride;
     }
     auto arow = [&](int r) { return GR ? (gp.rows ? gp.rows[rb + r] : rb + r) : r; };
@@ -1002,8 +1006,8 @@ template <int T, bool GR = false, int BMT = BM> __global__ void __launch_bounds_
             }
     };
 
-    float acc[MI][4][4] = {};
-    int ia[MI][4][4] = {};
+    float acc[MI][NJ][4] = {};
+    int ia[MI][NJ][4] = {};
     load_w(it0 * BK);
     load_a(it0 * BK, 0);
     cp_commit();
@@ -1047,20 +1051,20 @@ template <int T, bool GR = false, int BMT = BM> __global__ void __launch_bounds_
 
         const int8_t* cA = sA + buf * BMT * LDS;
         const float *cAs = sAf + buf * (S::FA + S::FM), *cAm = cAs + S::FA;
-        const int cc = wn * 32 + 2 * t;   // + 8 nj: this thread's column pair
+        const int cc = wn * WC + 2 * t;   // + 8 nj: this thread's column pair
         auto flush = [&](int kf) {        // span done: int32 -> fp32 with the scales at kf in this step
-            float sa[MI][2], sw[4][2];
+            float sa[MI][2], sw[NJ][2];
             for (int mi = 0; mi < MI; mi++)
                 for (int e = 0; e < 2; e++)   // constant over FL
                     sa[mi][e] = cAs[(wm * WR + mi * 16 + g + 8 * e) * (BK / 32) + kf / 32];
-            for (int nj = 0; nj < 4; nj++) {
+            for (int nj = 0; nj < NJ; nj++) {
                 const float2 v = *(const float2*)(sWs + kf / FS * BN + cc + 8 * nj);
                 sw[nj][0] = v.x;
                 sw[nj][1] = v.y;
             }
 
             for (int mi = 0; mi < MI; mi++)
-                for (int nj = 0; nj < 4; nj++)
+                for (int nj = 0; nj < NJ; nj++)
                     for (int e = 0; e < 4; e++) {
                         const int x = ia[mi][nj][e];
                         acc[mi][nj][e] += (FL <= 32 ? i2f(x) : __int2float_rn(x)) * (sa[mi][e >> 1] * sw[nj][e & 1]);
@@ -1069,12 +1073,12 @@ template <int T, bool GR = false, int BMT = BM> __global__ void __launch_bounds_
         };
 
         for (int ch = 0; ch < BK / 32; ch++) {
-            uint32_t af[MI][4], bf[4][2];
+            uint32_t af[MI][4], bf[NJ][2];
             for (int mi = 0; mi < MI; mi++)
                 ldsm4(af[mi], cA + (wm * WR + mi * 16 + (lane & 15)) * LDS + 32 * ch + (lane >> 4) * 16);
-            for (int p = 0; p < 2; p++) {
+            for (int p = 0; p < NJ / 2; p++) {
                 uint32_t x[4];
-                ldsm4(x, sB + (wn * 32 + p * 16 + (lane >> 4) * 8 + (lane & 7)) * LDS + 32 * ch + (lane >> 3 & 1) * 16);
+                ldsm4(x, sB + (wn * WC + p * 16 + (lane >> 4) * 8 + (lane & 7)) * LDS + 32 * ch + (lane >> 3 & 1) * 16);
                 bf[2 * p][0] = x[0];
                 bf[2 * p][1] = x[1];
                 bf[2 * p + 1][0] = x[2];
@@ -1083,15 +1087,15 @@ template <int T, bool GR = false, int BMT = BM> __global__ void __launch_bounds_
 #pragma unroll
             for (int h = 0; h < 32 / G; h++) {   // scale groups in this chunk
                 const int gi = 32 * ch / G + h;
-                int is[4][2];
+                int is[NJ][2];
                 if (F::IS)
-                    for (int nj = 0; nj < 4; nj++) {
+                    for (int nj = 0; nj < NJ; nj++) {
                         const int2 v = *(const int2*)(sWi + gi * BN + cc + 8 * nj);
                         is[nj][0] = v.x;
                         is[nj][1] = v.y;
                     }
                 for (int mi = 0; mi < MI; mi++)
-                    for (int nj = 0; nj < 4; nj++) {
+                    for (int nj = 0; nj < NJ; nj++) {
                         int z[4] = {}, *d = F::IS ? z : ia[mi][nj];
                         if (G == 32)
                             mma_k32(af[mi], bf[nj][0], bf[nj][1], d);
@@ -1102,8 +1106,8 @@ template <int T, bool GR = false, int BMT = BM> __global__ void __launch_bounds_
                                 ia[mi][nj][e] += is[nj][e & 1] * z[e];
                     }
                 if (F::MIN) {   // m_w * (s_a * sum a) per group
-                    float mw[4][2], am[MI][2];
-                    for (int nj = 0; nj < 4; nj++) {
+                    float mw[NJ][2], am[MI][2];
+                    for (int nj = 0; nj < NJ; nj++) {
                         const float2 v = *(const float2*)(sWm + gi * BN + cc + 8 * nj);
                         mw[nj][0] = v.x;
                         mw[nj][1] = v.y;
@@ -1113,7 +1117,7 @@ template <int T, bool GR = false, int BMT = BM> __global__ void __launch_bounds_
                         for (int e = 0; e < 2; e++)
                             am[mi][e] = cAm[(wm * WR + mi * 16 + g + 8 * e) * (BK / G) + gi];
                     for (int mi = 0; mi < MI; mi++)
-                        for (int nj = 0; nj < 4; nj++)
+                        for (int nj = 0; nj < NJ; nj++)
                             for (int e = 0; e < 4; e++)
                                 acc[mi][nj][e] += mw[nj][e & 1] * am[mi][e >> 1];
                 }
@@ -1126,8 +1130,8 @@ template <int T, bool GR = false, int BMT = BM> __global__ void __launch_bounds_
     }
 
     for (int mi = 0; mi < MI; mi++)
-        for (int nj = 0; nj < 4; nj++) {
-            const int r = m0 + wm * WR + mi * 16 + g, c = n0 + wn * 32 + nj * 8 + 2 * t;
+        for (int nj = 0; nj < NJ; nj++) {
+            const int r = m0 + wm * WR + mi * 16 + g, c = n0 + wn * WC + nj * 8 + 2 * t;
             if (r < M)
                 *(float2*)(C + (size_t)(rb + r) * N + c) = make_float2(acc[mi][nj][0], acc[mi][nj][1]);
             if (r + 8 < M)
@@ -1835,8 +1839,12 @@ template <int T, int BMT> static void mma(const uint8_t* W, size_t ldw, CuAct a,
 
 template <int T> static void launch(const uint8_t* W, size_t ldw, CuAct a, float* C, int M, int N, int K, int path) {
     if (path == CU_GEMV || (path == CU_AUTO && M <= 8) || N % BN) {   // the MMA tiles N by BN (DSF's indexer weights: 32)
-        for (int m0 = 0; m0 < M; m0 += 8) {   // up to 8 rows per pass
-            const int m = M - m0 < 8 ? M - m0 : 8, nb = N / 4;
+        const int nb = N / 4, full = M / 8, m0 = full * 8, m = M - m0;
+        if (full && N % 8 == 0)   // the passes of 8 rows in one launch
+            cu_launch(k_gemv_w<T, 8>, dim3(N / 8, full), 128, 0, cu_default_stream, W, ldw, a, C, m0, N, K);
+        else if (full)
+            cu_launch(k_gemv<T, 8, true>, dim3(nb, full), 128, 0, cu_default_stream, W, ldw, a, C, m0, N, K);
+        if (m) {   // the rest
             const CuAct am = { a.q + (size_t)m0 * K, a.s + (size_t)m0 * K / 32, a.m + (size_t)m0 * (K / Fmt<T>::G) };
             float* Cm = C + (size_t)m0 * N;
             if (m > 4 && N % 8 == 0)   // (at 4 rows the 3090 measured slower: qkv 37 -> 53 us)
@@ -1887,28 +1895,48 @@ void cu_gemv_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const 
 #undef X
 }
 
-template <int T, int BMT> static void mma_g(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off,
-                                            const int* rows, int gmax, int mmax, CuAct a, float* C, int N, int K) {
+template <int T, int BMT> static void mma_g(const uint8_t* W, size_t ldw, CuAct a, float* C, int N, int K, int nmax, const Groups& gp) {
     mma_setup<T, true, BMT>();
-    cu_launch(k_mma<T, true, BMT>, dim3(N / BN, (mmax + BMT - 1) / BMT, gmax), NT, Stage<T, BMT>::SMEM, cu_default_stream, W, ldw, a, C, 0,
-              N, K, Groups{ ng, gslot, off, rows, wstride });
+    cu_launch(k_mma<T, true, BMT>, dim3(N / BN, 1, nmax), NT, Stage<T, BMT>::SMEM, cu_default_stream, W, ldw, a, C, 0, N, K, gp);
 }
 
-template <int T> static void launch_mg(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off,
-                                       const int* rows, int gmax, int mmax, CuAct a, float* C, int N, int K, int bm) {
-    if (bm == 32)
-        mma_g<T, 32>(W, ldw, wstride, ng, gslot, off, rows, gmax, mmax, a, C, N, K);
-    else
-        mma_g<T, BM>(W, ldw, wstride, ng, gslot, off, rows, gmax, mmax, a, C, N, K);
+template <int T> static void launch_mg(const uint8_t* W, size_t ldw, size_t wstride, const int* tiles, const int* gslot, const int* off,
+                                       const int* rows, int gmax, int rmax, CuAct a, float* C, int N, int K) {
+    mma_g<T, 16>(W, ldw, a, C, N, K, gmax, { tiles, tiles + 2, gslot, off, rows, wstride });
+    if (rmax > 16)
+        mma_g<T, 32>(W, ldw, a, C, N, K, rmax / 32 + std::min(gmax, rmax / 17), { tiles + 1, tiles + 2 + gmax, gslot, off, rows, wstride });
     if (!cu_recorder)
         CK(cudaGetLastError());
 }
 
-void cu_mma_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
-                    int gmax, int mmax, CuAct a, float* C, int N, int K, int bm) {
+void cu_mma_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* tiles, const int* gslot, const int* off,
+                    const int* rows, int gmax, int rmax, CuAct a, float* C, int N, int K) {
 #define X(T)                                                                                                                               \
     if (w == T)                                                                                                                            \
-        return launch_mg<T>(W, ldw, wstride, ng, gslot, off, rows, gmax, mmax, a, C, N, K, bm);
+        return launch_mg<T>(W, ldw, wstride, tiles, gslot, off, rows, gmax, rmax, a, C, N, K);
     CU_TYPES(X)
 #undef X
+}
+
+// one block, a thread per group
+__global__ void k_mma_tiles(const int* ng, const int* off, int gmax, int* tiles) {
+    __shared__ int n[2];
+    const int g = threadIdx.x;
+    if (g < 2)
+        n[g] = 0;
+    __syncthreads();
+    if (g < *ng) {
+        const int m = off[g + 1] - off[g], k = m <= 16 ? 1 : (m + 31) / 32;
+        const int p = atomicAdd(n + (m > 16), k) + (m > 16 ? gmax : 0);
+        for (int i = 0; i < k; i++)
+            tiles[2 + p + i] = i << 16 | g;
+    }
+
+    __syncthreads();
+    if (g < 2)
+        tiles[g] = n[g];
+}
+
+void cu_mma_tiles(const int* ng, const int* off, int gmax, int* tiles) {
+    cu_launch(k_mma_tiles, 1, (gmax + 31) / 32 * 32, 0, cu_default_stream, ng, off, gmax, tiles);
 }

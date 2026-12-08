@@ -103,7 +103,8 @@ int main() {
     m.nseg = 2;
     m.npages = 2 * N / KP;
     for (int t = 0; t < 2; t++) {
-        m.tseg[t] = t;
+        m.tseg[t] = m.s0[t] = t;
+        m.sn[t] = 1;
         m.poff[t] = t * N / KP;
         for (int i = 0; i < N / KP; i++)
             m.page[m.poff[t] + i] = N / KP - 1 - i;
@@ -111,8 +112,9 @@ int main() {
 
     Meta* dm = alloc<Meta>(1);
     float *dq = alloc<float>(NT * NH * W), *dg = alloc<float>(NT * NH * 2 * W), *dy = alloc<float>(NT * NH * W);
-    float* tmp = alloc<float>(NT * NH * 8 * (W + 2));
-    int* sel = alloc<int>(2 * ITOP);
+    float* tmp = alloc<float>(MT * NH * 8 * (W + 2));
+    int* sel = alloc<int>(NT * ITOP);
+    float* sets = alloc<float>(3 * 3 * idx_stride(N));   // 3 tiles at most
     vector<float> q(NT * NH * W), y(q.size());
     for (size_t i = 0; i < q.size(); i++)
         q[i] = ((i * 13 + i / W * 7) % 19 - 9.) * .02;
@@ -125,22 +127,22 @@ int main() {
             m.pos[0] = n - 1;
             m.pos[1] = n / 2 - 1;
             CK(cudaMemcpy(dm, &m, meta_bytes(m), cudaMemcpyHostToDevice));
-            op_attn(dq, k, v, KP * W, fmt, NH, 1, dg, dy, 2, n <= 4096 ? 4096 : N, dm, nullptr, 0, tmp);
+            op_attn(dq, k, v, KP * W, fmt, NH, 1, dg, dy, 2, 2, N, dm, nullptr, 0, tmp);
             CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
             double err = attention_error(2, m, q, y);
             char label[40];
             snprintf(label, sizeof(label), "attention format %d", fmt);
-            result(label, n, err, 2e-5);
+            result(label, n, err, 1e-4);   // (16-bit q and weights)
             if (n >= 8193) {
                 vector<int> selected(2 * ITOP);
                 for (int t = 0; t < 2; t++)
                     for (int i = 0; i < ITOP; i++)
                         selected[t * ITOP + i] = i * ((m.pos[t] + 1) / IBLK - 1) / (ITOP - 1);
                 CK(cudaMemcpy(sel, selected.data(), selected.size() * 4, cudaMemcpyHostToDevice));
-                op_attn(dq, k, v, KP * W, fmt, NH, 1, dg, dy, 2, N, dm, sel, 0, tmp);
+                op_attn(dq, k, v, KP * W, fmt, NH, 1, dg, dy, 2, 2, N, dm, sel, 0, tmp, sets);
                 CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
                 snprintf(label, sizeof(label), "sparse format %d", fmt);
-                result(label, n, attention_error(2, m, q, y, &selected), 2e-5);
+                result(label, n, attention_error(2, m, q, y, &selected), 1e-4);
             }
         }
 
@@ -156,35 +158,56 @@ int main() {
             }
 
             CK(cudaMemcpy(dm, &m, meta_bytes(m), cudaMemcpyHostToDevice));
-            op_attn(dq, k, v, KP * W, fmt, NH, 1, dg, dy, NT, N, dm, nullptr, 0, tmp);
+            op_attn(dq, k, v, KP * W, fmt, NH, 1, dg, dy, NT, 2, N, dm, nullptr, 0, tmp);
             CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
             char label[40];
             snprintf(label, sizeof(label), "prefill format %d", fmt);
             result(label, n, attention_error(NT, m, q, y), 1e-4);
+            if (n < 8193)
+                continue;
+
+            vector<int> selected(NT * ITOP);   // each query its own blocks
+            for (int t = 0; t < NT; t++)
+                for (int i = 0; i < ITOP; i++)
+                    selected[t * ITOP + i] = (long long)i * ((m.pos[t] + 1) / IBLK - 1 - t % 5 * 3) / (ITOP - 1) + t % 5;
+            CK(cudaMemcpy(sel, selected.data(), selected.size() * 4, cudaMemcpyHostToDevice));
+            op_attn(dq, k, v, KP * W, fmt, NH, 1, dg, dy, NT, 2, N, dm, sel, 0, tmp, sets);
+            CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+            snprintf(label, sizeof(label), "sparse prefill format %d", fmt);
+            result(label, n, attention_error(NT, m, q, y, &selected), 1e-4);
         }
 
         m.T = 2;
-        m.tseg[0] = 0;
-        m.tseg[1] = 1;
+        for (int t = 0; t < 2; t++) {
+            m.tseg[t] = m.s0[t] = t;
+            m.sn[t] = 1;
+        }
         CK(cudaFree(k));
         CK(cudaFree(v));
     }
 
     float* ic = alloc<float>((size_t)(N / KP) * IPAGE);
-    float* scores = alloc<float>(2 * ((N + IBLK - 1) / IBLK));
-    float* qi = alloc<float>(2 * IHEADS * IDIM);
-    vector<float> iq(2 * IHEADS * IDIM, 1.f);
+    float* scores = alloc<float>(NT * idx_stride(N));
+    float* qi = alloc<float>(NT * IHEADS * IDIM);
+    vector<float> iq(NT * IHEADS * IDIM, 1.f);
     CK(cudaMemcpy(qi, iq.data(), iq.size() * 4, cudaMemcpyHostToDevice));
     fill_index<<<N / IBLK, IDIM>>>(ic);
-    for (int n : { 2048, 2052, 4096, 8193, 65537, 262145, 1000000 }) {
-        m.pos[0] = n - 1;
-        m.pos[1] = n / 2 - 1;
+    for (int n : { 2048, 2052, 4096, 8193, 65537, 262145, 1000000, -2060, -8193, -1000000 }) {
+        const int T = n < 0 ? NT : 2;   // decode, or prompt rows in two segments
+        n = abs(n);
+        m.s0[1] = T == 2 ? 1 : 17;
+        m.sn[0] = T == 2 ? 1 : 17;
+        m.sn[1] = T - m.sn[0];
+        for (int t = 0; t < T; t++) {
+            m.tseg[t] = T == 2 ? t : t >= 17;
+            m.pos[t] = T == 2 ? (t ? n / 2 : n) - 1 : t < 17 ? n - 17 + t : n / 2 - NT + t;
+        }
         CK(cudaMemcpy(dm, &m, meta_bytes(m), cudaMemcpyHostToDevice));
-        op_idx_select(qi, ic, sel, 2, dm, 0, scores, N);
-        vector<int> actual(2 * ITOP);
+        op_idx_select(qi, ic, sel, T, 2, N, dm, 0, scores);
+        vector<int> actual(T * ITOP);
         CK(cudaMemcpy(actual.data(), sel, actual.size() * 4, cudaMemcpyDeviceToHost));
         int bad = 0;
-        for (int t = 0; t < 2; t++) {
+        for (int t = 0; t < T; t++) {
             const int nb = (m.pos[t] + 1) / IBLK;
             if (nb <= ITOP) {
                 bad += actual[t * ITOP] != -1;

@@ -894,7 +894,6 @@ struct Model {
 
         M.T = t;
         M.nseg = (int)ds.size();
-        M.maxpos = t ? M.pos[t - 1] + 1 : 0;
         return t;
     }
 
@@ -1417,7 +1416,6 @@ struct Pipe {
         for (int i = 0; i < M.nseg; i++) {
             Seg& g = sg[i];
             const int n = (int)g.tok.size(), p0 = (int)(g.sq->toks.size() + g.sq->ahead.size());
-            M.maxpos = std::max(M.maxpos, p0 + n);
             M.s0[i] = T;
             M.sn[i] = n;
             M.sslot[i] = g.sq->slot;

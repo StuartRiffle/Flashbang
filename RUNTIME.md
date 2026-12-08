@@ -363,7 +363,7 @@ mixer L+1 ...
   new experts run on the GPU and add into `yg`. Experts with fewer than `min_rows` routed rows stay on the CPU.
 - At up to 4 tokens the combine follows resident/uploaded experts in stream order instead of a completion barrier.
 - Graph keys: `layer * 8 + job` (0 mixer, 1 route, 2 experts, 3 combine, 4 n-gram, 5 uploads), head `NL * 8`,
-  MTP `65536 + drafts`; bit 20 marks the long-context attention path (positions > 4096).
+  MTP `65536 + drafts`.
 
 ### 3.4 The whole step
 
@@ -602,9 +602,8 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   whenever every page is free so they are handed out from 0 again (the UI's page table stays tidy).
 - Formats: `state_format` (bf16 default; f32, f16), `kv_format` (f16 default; f32, bf16, e4m3; DeepSeek's and Inkling's
   kernels have no e4m3, so it is f16 for them).
-- Context: `context` up to 1048576 (`KPS` pages; 0: auto, 6.1). Up to position 4096 the original attention/indexer
-  kernels run; beyond, dense attention uses tiled online softmax and QSA a global score pass with exact radix
-  selection. `yarn_factor` / `yarn_original` apply static YaRN to every rotation (attention, MTP, indexer).
+- Context: `context` up to 1048576 (`KPS` pages; 0: auto, 6.1). `yarn_factor` / `yarn_original` apply static YaRN to
+  every rotation (attention, MTP, indexer).
 - **Reconfiguration** (drain settings): with nothing in flight, graphs are destroyed, state and expert spaces are
   reallocated, residency refilled and uploaded, graphs prepared again, and running sequences prefilled again from
   their tokens. Dense models record drain settings as restart-only.
@@ -645,16 +644,29 @@ tokens.
 ## 8. Kernels
 
 - `rt/ops.cu`: norms, float-weight GEMV / tensor-core GEMM (GR, router, n-gram), GR read/inject/write, causal conv,
-  GDN delta rule (per segment, the state in registers), RoPE, KV append, paged attention (short and long paths),
-  QSA indexer, routing (fused top-k + plan at <= 4 tokens), SwiGLU, expert gather/combine, n-gram gate and conv,
-  argmax, the vision encoder's f16 tensor-core GEMM and flash attention.
+  GDN delta rule (per segment, the state in registers), RoPE, KV append, paged attention, QSA indexer, routing (fused
+  top-k + plan at <= 4 tokens), SwiGLU, expert gather/combine, n-gram gate and conv, argmax, the vision encoder's f16
+  tensor-core GEMM and flash attention.
+  Attention (`op_attn`, QFN and the dense models, every step size) works in tiles of up to 128 rows: up to 32 consecutive
+  queries of a segment times the q heads that share a KV head (the 35B 16 x 8, Flash Next 10 x 12, the 27B 21 x 6), so a
+  key is read once for all of them. q.K and P V run on the tensor cores with 16-bit operands under an online softmax, the
+  next 32 keys loading meanwhile; e4m3 rows become halves by moving bits. A tile's keys are split into parts and
+  `k_attn_merge` joins their partial results: 32 parts in steps of up to 16 tokens, so a sequence's sums do not depend on
+  the step's other rows, a thread block taking several where there are many rows; in larger steps as many as fill the GPU
+  best, a block each. With QSA a tile reads every block one of its queries keeps
+  (`k_attn_sets`: neighbours keep mostly the same ones), each query masked to its own.
+  QSA's scores: a block a key range and, above 16 tokens a step, up to 32 queries; then an exact radix selection of the
+  512 best (`k_idx_top`), which ranks the last candidates directly once few are left.
   The 35B's GR reads of up to 16 tokens over q8_0 weights take three launches instead of eight, with the same bits:
   the norm with its int8 activations, the down projection with its SiLU and the inject weights (`op_gr_down`), the up
   projection with the gated mix (`op_gr_up`; a GEMV and `op_gr_mix` where the up weights have another type). In a recorded
   graph QFN's GDN gate projection runs beside the state update, the attention's queries, KV rows and indexer side by side,
   and the routing beside the shared expert.
-- `cuda/fbcu.cu` (fbcu): quantized GEMV (M <= 8 rows a pass) and int8 `mma.sync` GEMM over the GGUF integer
-  formats, GPU activation quantization (`cu_quant`), the grouped expert GEMV. `Model::gemm` picks GEMV up to 16
+- `cuda/fbcu.cu` (fbcu): quantized GEMV (M <= 8 rows a pass, the full passes in one launch) and int8 `mma.sync` GEMM
+  over the GGUF integer formats, GPU activation quantization (`cu_quant`), the grouped expert GEMV, and the grouped
+  experts on the tensor cores for steps of 32 tokens or more (Inkling: 64), which read each expert's weights once:
+  experts with up to 16 rows in a tile of 16, the others in tiles of 32, both from a list of the step's tiles
+  (`cu_mma_tiles`, `cu_mma_grouped`). `Model::gemm` picks GEMV up to 16
   rows (32 for outputs <= 4096 wide), MMA above; Inkling's GEMV up to 8 rows, MMA in 32-row tiles up to 32
   (`CU_MMA32`), 128-row tiles above. The dense models' (`dn::Model::gemm`) takes the matrices of one input together: up
   to 64 rows of q2_K, q4_K, q6_K and the IQ types but iq4_nl run in `k_few` (`cu_gemm_few`; from 1, 2 or 3 rows by type:
