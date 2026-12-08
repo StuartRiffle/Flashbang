@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-07
+
 ### Changed
 
 - Flash Next and the 35B: several streams at once run faster where the GPU computes nearly all of their experts. With `waves` 0
