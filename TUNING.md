@@ -289,8 +289,12 @@ python tool\load.py --n 16                                        the same throu
   53 - 61; said 99%, new code ran 36.8 against 40.0, its copies standing 26%. With counts halving past 200 instead of
   fading, a 5% start (from 200) was still at MTP's rate after 512 tokens (40 - 46 tok/s): a count no step updates
   never changed.
-- **Prefill**: a chunk touches nearly every expert of a layer, so single-stream prefill is bound by the CPU experts
-  under the cpu policy. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to hurt.
+- **Prefill**: a chunk of 256 tokens touches most experts of a layer, so where many of them are on the CPU (Flash Next)
+  single-stream prefill is bound by the CPU experts under the cpu policy. With all or nearly all on the GPU (the 35B on a
+  24 GB card) it is the GPU's kernels: the experts' weights, read once a chunk and layer however few rows each has (a
+  traced chunk of the 35B Q3 used 143 of 256 experts a layer, half of them for 4 rows or fewer), then the GDN mixers.
+  `trace.py layers --prefill` shows which. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to
+  hurt.
 - **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own
   (RUNTIME.md 4, 5) and a GPU keeps at most `prefill_kernels` of a prompt's kernels in flight, so a long prompt does
   not set every stream's pace. With most experts resident the GPU is what they share: QFN Q2 on a 4090 + 3090, 20

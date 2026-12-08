@@ -6,6 +6,20 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Changed
+
+- The 35B reads prompts over three times as fast where the GPU computes all or nearly all of its experts. On a 3090 at 300 W
+  (`--mode bench --streams 1 --mtp 0 --copy-drafts 0`) the first token after 8,192 / 22,016 prompt tokens comes after 2.6 / 7.4 s
+  instead of 9.2 / 25.9 with the Q3 and 3.0 / 8.4 s instead of 9.6 / 27.0 with the Q4. Attention, the choice of the blocks it reads
+  and the experts of a prompt's chunks have new kernels, most of them on the tensor cores. Flash Next's prompts take as long as
+  before: the CPU's experts set their pace.
+- The 35B also writes faster after a long prompt: after 22,016 tokens the Q3 runs at 121 tok/s instead of 90 and the Q4 at 88
+  instead of 70 (the same runs, `--gen 384`).
+- The 27B's prompts: 8,192 tokens of the Q4 in 7.5 s instead of 10.5 on the 3090. Several streams of it with contexts of a few
+  hundred tokens decode up to 1.4% slower.
+- Greedy output can differ from 0.8.7's where two tokens are nearly tied: attention rounds its queries and weights to 16 bits. The
+  goldens agree as often as before.
+
 ## [0.8.7] - 2026-12-07
 
 ### Changed

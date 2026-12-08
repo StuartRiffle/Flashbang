@@ -310,8 +310,7 @@ struct Model {
         vv = dv(T2 * AKV * AD, "workspace: vv");
         q = dv(T2 * AH * AD, "workspace: q");
         att = dv(T2 * AH * AD, "workspace: att");
-        if (CTX > 4096)
-            att_tmp = dv((size_t)T2 * 8 * AH * (AD + 2), "Attention scratch");
+        att_tmp = dv((size_t)T2 * 8 * AH * (AD + 2), "Attention scratch");
         fg = dv(T2 * FF, "workspace: fg");
         fu = dv(T2 * FF, "workspace: fu");
         if (l1 == NL) {
@@ -526,13 +525,9 @@ struct Model {
 
     void clear_graphs() { graphs.clear(); }
 
-    int attn_context() const { return hm->maxpos <= 4096 ? std::min(CTX, 4096) : CTX; }
-
     // f on stream st: a prepared graph of (key, T) when T <= graph_max
     void run(int key, int T, cudaStream_t st, const function<void(cudaStream_t)>& f) {
         const int group = key >= 65536 ? 65536 : key % 1024;
-        if (hm->maxpos > 4096 && (group == 65536 || (group < NL && attn(group))))
-            key |= 1 << 20;
         if (T > graph_max) {
             f(st);
             return;
@@ -543,29 +538,22 @@ struct Model {
 
     void prepare_graphs(int T, cudaStream_t st) {
         graphs.preparing = true;
-        for (int path = 0; path < (CTX > 4096 ? 2 : 1); path++) {
-            hm->maxpos = path ? CTX : std::min(CTX, 4096);
-            for (int l = l0; l < l1; l++)
-                if (!path || attn(l))
-                    run(l, T, st, [&](cudaStream_t q) { layer(l, T, q); });
-            if (l1 != NL)
-                continue;
-
-            if (!path && T <= LMAX) {
-                run(NL, T, st, [&](cudaStream_t q) { head(T, q); });
-                run(NL + 1, T, st, [&](cudaStream_t q) { head_cand(T, q); });
-            }
-            if (df_on() && !path)
-                df.prepare_graphs(*this, T, NL + 2, st);
-            if (has_mtp) {
-                mtp_rows = T;
-                for (mtp_levels = depth; mtp_levels >= 1; mtp_levels = mtp_levels > 1 ? 1 : 0)   // with the chain, without
-                    for (mtp_drafts = std::min({ T, n2, LMAX }); mtp_drafts >= 0; mtp_drafts--)
-                        run(mtp_key(), T, st, [&](cudaStream_t q) { mtp_layer(q); });
-            }
+        for (int l = l0; l < l1; l++)
+            run(l, T, st, [&](cudaStream_t q) { layer(l, T, q); });
+        if (l1 == NL && T <= LMAX) {
+            run(NL, T, st, [&](cudaStream_t q) { head(T, q); });
+            run(NL + 1, T, st, [&](cudaStream_t q) { head_cand(T, q); });
+        }
+        if (l1 == NL && df_on())
+            df.prepare_graphs(*this, T, NL + 2, st);
+        if (l1 == NL && has_mtp) {
+            mtp_rows = T;
+            for (mtp_levels = depth; mtp_levels >= 1; mtp_levels = mtp_levels > 1 ? 1 : 0)   // with the chain, without
+                for (mtp_drafts = std::min({ T, n2, LMAX }); mtp_drafts >= 0; mtp_drafts--)
+                    run(mtp_key(), T, st, [&](cudaStream_t q) { mtp_layer(q); });
         }
 
-        hm->maxpos = mtp_rows = mtp_drafts = 0;
+        mtp_rows = mtp_drafts = 0;
         mtp_levels = 1;
         graphs.preparing = false;
     }
@@ -640,7 +628,7 @@ struct Model {
             op_rope(q, T * AH, AD, AH, 64, rope_base, md, st);
             op_rope(kk, T * AKV, AD, AKV, 64, rope_base, md, st);
             op_kv_append(kk, vv, Kl, Vl, sKV, kvt, AKV, T, md, st);
-            op_attn(q, Kl, Vl, sKV, kvt, AH, AKV, qg, att, T, attn_context(), md, nullptr, st, att_tmp);
+            op_attn(q, Kl, Vl, sKV, kvt, AH, AKV, qg, att, T, hm->nseg, CTX, md, nullptr, st, att_tmp);
             gemm(lw.o, att, y, T, st);
         } else {
             const int gi = gdn_before(l) - gdn_before(l0);   // this stage's GDN layer
@@ -731,7 +719,7 @@ struct Model {
         op_kv_append(kk, vv, Km, Vm, sKm, kvt, AKV, T, m, st);
         if (!nf)
             return false;   // a prompt-only step just fills the MTP cache
-        op_attn(q, Km, Vm, sKm, kvt, AH, AKV, qg, att, T, attn_context(), m, nullptr, st, att_tmp);
+        op_attn(q, Km, Vm, sKm, kvt, AH, AKV, qg, att, T, MS, CTX, m, nullptr, st, att_tmp);
         gemm(mtp.o, att, y, T, st);
         op_add(xm, y, (size_t)T * D, st);
 
@@ -808,7 +796,6 @@ struct Pipe {
         for (int i = 0; i < M.nseg; i++) {
             Seg& g = sg[i];
             const int n = (int)g.tok.size(), p0 = (int)g.sq->toks.size();
-            M.maxpos = std::max(M.maxpos, p0 + n);
             M.s0[i] = T;
             M.sn[i] = n;
             M.sslot[i] = g.sq->slot;
@@ -1041,7 +1028,6 @@ struct Pipe {
             meta_init(Mm);
             for (int lv = 1; lv < h->depth; lv++)
                 meta_init(h->hmc[lv - 1]);
-            const int ctx = h->attn_context();
             int n = 0, nf = 0, r = 0, i = 0;   // rows, draft rows, the segment's first row of the step, the segment
             auto row = [&](const Seg& g, int k, int next) {
                 h->hmrow[n] = r + k;
@@ -1077,7 +1063,7 @@ struct Pipe {
                     g.mchain = 0;
                     for (int lv = 1; lv < h->depth; lv++) {
                         Meta& C = h->hmc[lv - 1];
-                        const bool ok = g.chain_ok && p + lv < room && p + lv < ctx && g.mchain == lv - 1;
+                        const bool ok = g.chain_ok && p + lv < room && p + lv < CTX && g.mchain == lv - 1;
                         g.mchain += ok;
                         C.pos[nf] = ok ? p + lv : 0;
                         C.slot[nf] = C.sslot[nf] = g.sq->slot;
@@ -1091,7 +1077,6 @@ struct Pipe {
                         } else {
                             C.page[C.npages++] = h->trash;
                         }
-                        C.maxpos = std::max(C.maxpos, C.pos[nf] + 1);
                     }
 
                     g.mfull = nf;

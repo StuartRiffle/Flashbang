@@ -655,7 +655,6 @@ template <class S> struct Dflash {
         M.nseg = (int)ds.size();
         M.nlog = M.nseg * (BS - 1);
         M.n2 = M.nc = 0;
-        M.maxpos = t ? M.pos[t - 1] + 1 : 0;
     }
 
     // each draft reached by a verified segment: whether it stood
@@ -886,6 +885,7 @@ template <class Sh> struct ModelT {
     int* pos;            // each assignment's row in the grouped GEMMs (-1: not resident)
     int* ng;             // resident expert groups (on the device: the count)
     int *gslot, *goff;   // per group: its slot, its first row
+    int* tiles;          // cu_mma_tiles'
     int* rows;           // per grouped row: its token row
     int* nmiss;          // assignments not resident: the CPU's
     float *hg, *hu;      // shared expert gate / up rows (SwiGLU into hg)
@@ -1401,13 +1401,11 @@ template <class Sh> struct ModelT {
         vv = dv(T2 * AKV * AD, "workspace: vv");
         q = dv(T2 * AH * AD, "workspace: q");
         att = dv(T2 * AH * AD, "workspace: att");
-        if (CTX > 4096)
-            att_tmp = dv((size_t)T2 * 8 * AH * (AD + 2), "Attention scratch");
+        att_tmp = dv((size_t)T2 * 8 * AH * (AD + 2), "Attention scratch");
         qi = dv(T2 * IHEADS * IDIM, "workspace: qi");
         ki = dv(T2 * IDIM, "workspace: ki");
         sel = (int*)dv(T2 * ITOP, "workspace: sel");
-        if (CTX > 4096)
-            idx_scores = dv(T2 * ((CTX + IBLK - 1) / IBLK), "QSA scores");
+        idx_scores = dv(T2 * idx_stride(CTX), "QSA scores");
         lg = dv(T2 * NE, "workspace: lg");
         xf = dv(T2 * D, "workspace: xf");
         hg = dv(T2 * FF, "workspace: hg");
@@ -1452,6 +1450,7 @@ template <class Sh> struct ModelT {
         ng = (int*)dv(1, "workspace: ng");
         gslot = (int*)dv(NE, "workspace: gslot");
         goff = (int*)dv(NE + 1, "workspace: goff");
+        tiles = (int*)dv(2 + NE + T2 * TOPK / 8, "workspace: tiles");
         nmiss = (int*)dv(1, "workspace: nmiss");
         md = (Meta*)dv(sizeof(Meta) / 4, "workspace: md");
         if (dflash)
@@ -1506,13 +1505,9 @@ template <class Sh> struct ModelT {
 
     void clear_graphs() { graphs.clear(); }
 
-    int attn_context() const { return hm->maxpos <= 4096 ? std::min(CTX, 4096) : CTX; }
-
     // f on stream st: a prepared graph of (key, T) when T <= graph_max
     void run(int key, int T, cudaStream_t st, const function<void(cudaStream_t)>& f) {
         const int group = key >= 65536 ? 65536 : key % 1024;
-        if (hm->maxpos > 4096 && (group == 65536 || (group < NL * 8 && group % 8 == 0 && group / 8 % 4 == 3)))
-            key |= 1 << 20;
         if (T > graph_max) {
             f(st);
             return;
@@ -1523,47 +1518,37 @@ template <class Sh> struct ModelT {
 
     void prepare_graphs(int T, cudaStream_t st) {
         graphs.preparing = true;
-        for (int path = 0; path < (CTX > 4096 ? 2 : 1); path++) {
-            hm->maxpos = path ? CTX : std::min(CTX, 4096);
-            for (int l = l0; l < l1; l++) {
-                if (!path || l % 4 == 3)
-                    run(l * 8, T, st, [&](cudaStream_t q) { mixer(l, T, q); });
-                if (path)
-                    continue;
-
-                run(l * 8 + 1, T, st, [&](cudaStream_t q) { route(l, T, q); });
-                run(l * 8 + 3, T, st, [&](cudaStream_t q) { combine(l, T, q); });
-                if (!xc->L[l].ex.empty())
-                    run(l * 8 + 2, T, st, [&](cudaStream_t q) { moe(l, T, q); });
-                if (l == ple_layer)
-                    run(l * 8 + 4, T, st, [&](cudaStream_t q) { engram(l, T, q); });
-                if (xc->uploads(l, l + 1))
-                    run(l * 8 + 5, T, st, [&](cudaStream_t q) {
-                        op_moe_plan<Sh>(ids, xc->L[l].dslot, T, ng, gslot, goff, rows, pos, nmiss, q);
-                        moe(l, T, q, y);
-                        op_add(yg, y, (size_t)T * D, q);
-                    });
-            }
-
-            if (l1 != NL)
-                continue;
-
-            if (!path && T <= LMAX) {
-                run(NL * 8, T, st, [&](cudaStream_t q) { head(T, q); });
-                run(NL * 8 + 6, T, st, [&](cudaStream_t q) { head_cand(T, q); });
-            }
-            if (df_on() && !path)
-                df.prepare_graphs(*this, T, NL * 8 + 1, st);
-            if (has_mtp) {
-                mtp_rows = T;
-                for (mtp_levels = depth; mtp_levels >= 1; mtp_levels = mtp_levels > 1 ? 1 : 0)   // with the chain, without
-                    for (mtp_drafts = std::min({ T, n2, mtp_levels > 1 ? mtp_chain : LMAX }); mtp_drafts >= (mtp_levels > 1 ? 1 : 0);
-                         mtp_drafts--)
-                        run(mtp_key(), T, st, [&](cudaStream_t q) { mtp_layer(q); });
-            }
+        for (int l = l0; l < l1; l++) {
+            run(l * 8, T, st, [&](cudaStream_t q) { mixer(l, T, q); });
+            run(l * 8 + 1, T, st, [&](cudaStream_t q) { route(l, T, q); });
+            run(l * 8 + 3, T, st, [&](cudaStream_t q) { combine(l, T, q); });
+            if (!xc->L[l].ex.empty())
+                run(l * 8 + 2, T, st, [&](cudaStream_t q) { moe(l, T, q); });
+            if (l == ple_layer)
+                run(l * 8 + 4, T, st, [&](cudaStream_t q) { engram(l, T, q); });
+            if (xc->uploads(l, l + 1))
+                run(l * 8 + 5, T, st, [&](cudaStream_t q) {
+                    op_moe_plan<Sh>(ids, xc->L[l].dslot, T, ng, gslot, goff, rows, pos, nmiss, q);
+                    moe(l, T, q, y);
+                    op_add(yg, y, (size_t)T * D, q);
+                });
         }
 
-        hm->maxpos = mtp_rows = mtp_drafts = 0;
+        if (l1 == NL && T <= LMAX) {
+            run(NL * 8, T, st, [&](cudaStream_t q) { head(T, q); });
+            run(NL * 8 + 6, T, st, [&](cudaStream_t q) { head_cand(T, q); });
+        }
+        if (l1 == NL && df_on())
+            df.prepare_graphs(*this, T, NL * 8 + 1, st);
+        if (l1 == NL && has_mtp) {
+            mtp_rows = T;
+            for (mtp_levels = depth; mtp_levels >= 1; mtp_levels = mtp_levels > 1 ? 1 : 0)   // with the chain, without
+                for (mtp_drafts = std::min({ T, n2, mtp_levels > 1 ? mtp_chain : LMAX }); mtp_drafts >= (mtp_levels > 1 ? 1 : 0);
+                     mtp_drafts--)
+                    run(mtp_key(), T, st, [&](cudaStream_t q) { mtp_layer(q); });
+        }
+
+        mtp_rows = mtp_drafts = 0;
         mtp_levels = 1;
         graphs.preparing = false;
     }
@@ -1666,10 +1651,10 @@ template <class Sh> struct ModelT {
             op_rope(qi, T * IHEADS, IDIM, IHEADS, 64, rope_base, md, st);
             float* Il = Ic + (size_t)ai * npage * IPAGE;
             op_idx_append(ki, Il, (const float*)lw.ik_norm.p, eps, rope_base, T, md, st);
-            op_idx_select(qi, Il, sel, T, md, st, idx_scores, attn_context());
+            op_idx_select(qi, Il, sel, T, hm->nseg, CTX, md, st, idx_scores);
             if (fork)
                 cu_mark(CU_JOIN);
-            op_attn(q, Kl, Vl, sKV, kvt, AH, AKV, qg, att, T, attn_context(), md, sel, st);
+            op_attn(q, Kl, Vl, sKV, kvt, AH, AKV, qg, att, T, hm->nseg, CTX, md, sel, st, att_tmp, idx_scores);
             gemm(lw.o, att, y, T, st);
         } else {
             const int gi = gdn_before(l) - gdn_before(l0);   // this stage's GDN layer
@@ -1720,11 +1705,20 @@ template <class Sh> struct ModelT {
         const typename ExpertCache::Layer& xl = xc->L[l];
         const int A = T * TOPK, gmax = std::min({ A, (int)xl.ex.size(), NE });
         const auto* slab = xl.slab;
+        const bool mma = T >= 32;   // on the tensor cores, each expert's weights read once
         cu_quant(xl.tg, xf, T, D, act);
-        cu_gemv_grouped(xl.tg, slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
+        if (mma) {
+            cu_mma_tiles(ng, goff, gmax, tiles);
+            cu_mma_grouped(xl.tg, slab, xl.ldg, xl.bytes, tiles, gslot, goff, rows, gmax, A, act, gu, 2 * FF, D);
+        } else {
+            cu_gemv_grouped(xl.tg, slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
+        }
         op_swiglu_rows<Sh>(gu, hh, A, st);
         cu_quant(xl.td, hh, A, FF, act);
-        cu_gemv_grouped(xl.td, slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
+        if (mma)
+            cu_mma_grouped(xl.td, slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, tiles, gslot, goff, nullptr, gmax, A, act, yd, D, FF);
+        else
+            cu_gemv_grouped(xl.td, slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
         op_moe_gather<Sh>(yd, pos, wts, sum ? sum : yg, T, st);
     }
 
@@ -1792,7 +1786,7 @@ template <class Sh> struct ModelT {
         op_kv_append(kk, vv, Km, Vm, sKm, kvt, AKV, T, m, st);
         if (!nf)
             return false;   // a prompt-only step just fills the MTP cache
-        op_attn(q, Km, Vm, sKm, kvt, AH, AKV, qg, att, T, attn_context(), m, nullptr, st, att_tmp);   // dense: its own indexer is not used
+        op_attn(q, Km, Vm, sKm, kvt, AH, AKV, qg, att, T, MS, CTX, m, nullptr, st, att_tmp);   // dense: its own indexer is not used
         gemm(mtp.o, att, y, T, st);
         op_gr_write<Sh>(Rm, s1, y, T, st);
 
@@ -2553,7 +2547,6 @@ template <class Sh> struct PipeT {
         for (int i = 0; i < M.nseg; i++) {
             Seg& g = sg[i];
             const int n = (int)g.tok.size(), p0 = (int)(g.sq->toks.size() + g.sq->ahead.size());
-            M.maxpos = std::max(M.maxpos, p0 + n);
             M.s0[i] = T;
             M.sn[i] = n;
             M.sslot[i] = g.sq->slot;
@@ -2941,7 +2934,6 @@ template <class Sh> struct PipeT {
             meta_init(Mm);
             for (int lv = 1; lv < h->depth; lv++)
                 meta_init(h->hmc[lv - 1]);
-            const int ctx = h->attn_context();
             int n = 0, nf = 0, r = 0, i = 0;   // rows, draft rows, the segment's first row of the step, the segment
             auto row = [&](const Seg& g, int k, int next) {
                 h->hmrow[n] = r + k;
@@ -2977,7 +2969,7 @@ template <class Sh> struct PipeT {
                     g.mchain = 0;
                     for (int lv = 1; lv < h->depth; lv++) {
                         Meta& C = h->hmc[lv - 1];
-                        const bool ok = g.chain_ok && p + lv < room && p + lv < ctx && g.mchain == lv - 1;
+                        const bool ok = g.chain_ok && p + lv < room && p + lv < CTX && g.mchain == lv - 1;
                         g.mchain += ok;
                         C.pos[nf] = ok ? p + lv : 0;
                         C.slot[nf] = C.sslot[nf] = g.sq->slot;
@@ -2991,7 +2983,6 @@ template <class Sh> struct PipeT {
                         } else {
                             C.page[C.npages++] = h->trash;
                         }
-                        C.maxpos = std::max(C.maxpos, C.pos[nf] + 1);
                     }
 
                     g.mfull = nf;

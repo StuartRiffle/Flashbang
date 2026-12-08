@@ -88,7 +88,7 @@ struct Model {
     float* gss;                  // decode rows' gates: their sums of squares (ink_gates)
     float *q, *kr, *vr, *r, *gate, *sink, *kt, *vt, *o, *ao;
     float *xf, *lg, *wts, *gu, *hh, *yd, *yg;
-    int *ids, *pos, *rows, *ng, *gslot, *goff, *nmiss;
+    int *ids, *pos, *rows, *ng, *gslot, *goff, *tiles, *nmiss;
     float *hb, *mh;   // the head's rows: the logit rows' blocks and stream, their mix
     float* logits = nullptr;
     Meta* md;
@@ -339,6 +339,7 @@ struct Model {
         ng = (int*)dv(1, "workspace: ng");
         gslot = (int*)dv(NE, "workspace: gslot");
         goff = (int*)dv(NE + 1, "workspace: goff");
+        tiles = (int*)dv(2 + NE + T2 * TOPK / 8, "workspace: tiles");
         nmiss = (int*)dv(1, "workspace: nmiss");
         md = (Meta*)dv(sizeof(Meta) / 4, "workspace: md");
     }
@@ -750,15 +751,14 @@ struct Model {
             cu_quant(xl.tg, xf, T, D, act);
         cu_mark(CU_JOIN);
         const int A = T * TOPK, gmax = std::min({ A, (int)xl.ex.size(), NE });
-        // many rows an expert: each expert's weights read once, on the tensor cores, in tiles of 32 rows while an expert
-        // averages fewer (a 256-token chunk: 16)
-        const bool mma = T >= MMA_T;
-        const int bm = T * TOPK / NE <= 32 ? 32 : 128;
+        const bool mma = T >= MMA_T;   // many rows an expert: each expert's weights read once, on the tensor cores
+        if (mma)
+            cu_mma_tiles(ng, goff, gmax, tiles);
         if (xl.tg == fb::T_BF16) {
             ink_gemv_bf16_grouped(xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, xf, gu, 2 * FF, D, st);
         } else {
             if (mma)
-                cu_mma_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, T, act, gu, 2 * FF, D, bm);
+                cu_mma_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, tiles, gslot, goff, rows, gmax, A, act, gu, 2 * FF, D);
             else
                 cu_gemv_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
         }
@@ -771,7 +771,7 @@ struct Model {
             if (!fq)
                 cu_quant(xl.td, hh, A, FF, act);
             if (mma)
-                cu_mma_grouped(xl.td, wd, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, T, act, yd, D, FF, bm);
+                cu_mma_grouped(xl.td, wd, xl.ldd, xl.bytes, tiles, gslot, goff, nullptr, gmax, A, act, yd, D, FF);
             else
                 cu_gemv_grouped(xl.td, wd, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
         }
@@ -1025,7 +1025,6 @@ struct Model {
         M.T = t;
         M.nseg = (int)ds.size();
         M.nlog = 0;
-        M.maxpos = t ? M.pos[t - 1] + 1 : 0;
     }
 
     // ---- CPU pieces
@@ -1127,7 +1126,6 @@ struct Pipe {
         for (int i = 0; i < M.nseg; i++) {
             Seg& g = sg[i];
             const int n = (int)g.tok.size(), p0 = (int)(g.sq->toks.size() + g.sq->ahead.size());
-            M.maxpos = std::max(M.maxpos, p0 + n);
             M.s0[i] = T;
             M.sn[i] = n;
             M.sslot[i] = g.sq->slot;

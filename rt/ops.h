@@ -22,6 +22,9 @@ inline int yarn_original = 262144;
 // attends to the ITOP blocks its indexer scores best, and to its incomplete tail; before that, to everything.
 constexpr int IBLK = 4;                 // tokens per block
 constexpr int ITOP = 512;               // blocks a query keeps
+inline int idx_stride(int ctx) {        // floats a query's scores take
+    return (ctx / IBLK + 4) / 4 * 4;
+}
 constexpr int IHEADS = 4, IDIM = 128;   // indexer q heads (one k head), head size
 // a page's indexer region, one layer: KP raw keys, then KP / IBLK block keys, then each token's rotary position (3 floats)
 constexpr int IPAGE = (KP + KP / IBLK) * IDIM + 3 * KP;
@@ -57,7 +60,6 @@ struct Meta {
     int lrow[MS];          // rows whose logits are computed
     float rope_factor;     // YaRN
     int rope_original;
-    int maxpos;            // the step's longest sequence: attention's context
     int npages;
     int page[MS * KPS];    // packed page tables; only npages entries travel to the GPU
 };
@@ -75,7 +77,6 @@ inline size_t meta_bytes(const Meta& m) {
 }
 inline void meta_init(Meta& m) {
     m.npages = 0;
-    m.maxpos = 0;
     m.nb = 2;
     m.rope_factor = yarn_factor;
     m.rope_original = yarn_original;
@@ -142,16 +143,18 @@ inline int kv_bytes(int kvt) {
 void op_kv_append(const float* k, const float* v, void* Kc, void* Vc, size_t kvstride, int kvt, int nkv, int T, const Meta* m,
                   cudaStream_t st);
 // causal attention of each query over its sequence's pages up to its position (nh q heads, nkv kv heads, 256), or
-// only over the blocks op_idx_select kept and its tail (sel, may be null); out *= sigmoid(gate in qg)
+// only over the blocks op_idx_select kept and its tail (sel, may be null); out *= sigmoid(gate in qg). At most nseg
+// segments; tmp: (MT + 2) * 8 * nh * 258 floats, sets (with sel): op_idx_select's scores, which it overwrites (large enough
+// up to 14 q heads a KV head)
 void op_attn(const float* q, const void* Kc, const void* Vc, size_t kvstride, int kvt, int nh, int nkv, const float* qg, float* out, int T,
-             int ctx, const Meta* m, const int* sel, cudaStream_t st, float* tmp = nullptr);
+             int nseg, int ctx, const Meta* m, const int* sel, cudaStream_t st, float* tmp, float* sets = nullptr);
 // the T tokens' raw indexer keys (IDIM each) into their pages (page p's region at Ic + p * IPAGE); then the key of each
 // block a token completes: the mean of its raw keys, RMS-normed with kn, rotated (64 dims) at the block's first position
 void op_idx_append(const float* k, float* Ic, const float* kn, float eps, float base, int T, const Meta* m, cudaStream_t st);
 // per query past ITOP complete blocks: the ITOP blocks with the best sum over heads of relu(q_h . key) (ties to the
-// earlier block), in order, into sel[t * ITOP ..]; else sel[t * ITOP] = -1. q: IHEADS x IDIM a token, normed and rotated
-void op_idx_select(const float* q, const float* Ic, int* sel, int T, const Meta* m, cudaStream_t st, float* scores = nullptr,
-                   int ctx = 4096);
+// earlier block), in order, into sel[t * ITOP ..]; else sel[t * ITOP] = -1. q: IHEADS x IDIM a token, normed and rotated;
+// scores: (MT + 2) * idx_stride(ctx) floats
+void op_idx_select(const float* q, const float* Ic, int* sel, int T, int nseg, int ctx, const Meta* m, cudaStream_t st, float* scores);
 // x += y (n floats): a residual
 void op_add(float* x, const float* y, size_t n, cudaStream_t st);
 // x = y (n floats) as a kernel: a copy inside a graphed function (rt/graphs.h replays kernels only, a cudaMemcpyAsync

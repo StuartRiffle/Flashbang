@@ -79,6 +79,8 @@ template <class S> int kbench(vector<qfn::PipeT<S>>& pipes, const KbenchArgs& ka
     }
 
     fill(m, m->ctail, m->sC, 1);
+    fill(m, m->Ic, (size_t)(Model::att_before(m->l1) - Model::att_before(m->l0)) * m->npage * IPAGE, 1);
+    fill(m, m->qi, T2 * IHEADS * IDIM, 1);
     fill(h, h->x, T2 * D, 1);
     {   // the KV pages: values in +-[0.5, 1), in the cache's format
         const int kb = kv_bytes(m->kvt);
@@ -107,7 +109,6 @@ template <class S> int kbench(vector<qfn::PipeT<S>>& pipes, const KbenchArgs& ka
         Meta& M = *m->hm;
         meta_init(M);
         M.T = T;
-        M.maxpos = ka.pos;
         M.nseg = 1;
         M.nlog = std::min(T, LMAX);
         M.s0[0] = 0;
@@ -157,6 +158,7 @@ template <class S> int kbench(vector<qfn::PipeT<S>>& pipes, const KbenchArgs& ka
     float* tl = m->ctail + (size_t)gi * 3 * QKV;                                      // its conv tail
     void* Kl = (uint8_t*)m->Kc + (size_t)ai * m->npage * m->sKV * kv_bytes(m->kvt);   // the attention layer's KV cache
     void* Vl = (uint8_t*)m->Vc + (size_t)ai * m->npage * m->sKV * kv_bytes(m->kvt);
+    float* Il = m->Ic + (size_t)ai * m->npage * IPAGE;   // its indexer's keys
     const Tensor& Wg = m->tc.model.get("blk." + to_string(lg) + ".ffn_gate_exps.weight");
     const auto wg0 = m->xc->full ? fio::BlobLru::Blob{} : m->xc->bundle(lg, 0);
     const auto* wgptr = m->xc->full ? m->xc->preloaded(lg, 0) : wg0->data();
@@ -184,6 +186,16 @@ template <class S> int kbench(vector<qfn::PipeT<S>>& pipes, const KbenchArgs& ka
               return Out{ m->x, (size_t)T * D };
           },
           none, wb(G.attn_hc[1]) + wb(G.attn_hc[2]) + wb(G.attn_hc[3]) },
+        { "inject", m, [&](int T, cudaStream_t st) { m->gemm(G.attn_hc[3], m->Rh, m->s1, T, st); },
+          [&](int T) {
+              return Out{ m->s1, (size_t)T * NB };
+          },
+          none, wb(G.attn_hc[3]) },
+        { "beta_alpha", m, [&](int T, cudaStream_t st) { m->gemm2(G.beta, m->bb, G.alpha, m->aa, m->x, T, st); },
+          [&](int T) {
+              return Out{ m->bb, (size_t)T * GV };
+          },
+          none, wb(G.beta) + wb(G.alpha) },
         { "qkv", m, [&](int T, cudaStream_t st) { m->gemm(G.qkv, m->x, m->qkvb, T, st); },
           [&](int T) {
               return Out{ m->qkvb, (size_t)T * QKV };
@@ -240,7 +252,31 @@ template <class S> int kbench(vector<qfn::PipeT<S>>& pipes, const KbenchArgs& ka
           none },
         { "attn", m,
           [&](int T, cudaStream_t st) {
-              op_attn(m->q, Kl, Vl, m->sKV, m->kvt, AH, AKV, m->qg, m->att, T, m->attn_context(), m->md, nullptr, st, m->att_tmp);
+              op_attn(m->q, Kl, Vl, m->sKV, m->kvt, AH, AKV, m->qg, m->att, T, 1, CTX, m->md, nullptr, st, m->att_tmp);
+          },
+          [&](int T) {
+              return Out{ m->att, (size_t)T * AH * AD };
+          },
+          none },
+        { "indexer", m,
+          [&](int T, cudaStream_t st) {
+              m->gemm2(A.iq, m->qi, A.ik, m->ki, m->x, T, st);
+              op_rms(m->qi, IDIM, m->qi, IDIM, (const float*)A.iq_norm.p, 1, T * IHEADS, IDIM, m->eps, st);
+              op_rope(m->qi, T * IHEADS, IDIM, IHEADS, 64, m->rope_base, m->md, st);
+              op_idx_append(m->ki, Il, (const float*)A.ik_norm.p, m->eps, m->rope_base, T, m->md, st);
+          },
+          [&](int T) {
+              return Out{ m->qi, (size_t)T * IHEADS * IDIM };
+          },
+          none, wb(A.iq) + wb(A.ik) },
+        { "idx_select", m, [&](int T, cudaStream_t st) { op_idx_select(m->qi, Il, m->sel, T, 1, CTX, m->md, st, m->idx_scores); },
+          [&](int T) {
+              return Out{ (const float*)m->sel, (size_t)T * ITOP };
+          },
+          none },
+        { "attn_sel", m,
+          [&](int T, cudaStream_t st) {
+              op_attn(m->q, Kl, Vl, m->sKV, m->kvt, AH, AKV, m->qg, m->att, T, 1, CTX, m->md, m->sel, st, m->att_tmp, m->idx_scores);
           },
           [&](int T) {
               return Out{ m->att, (size_t)T * AH * AD };
@@ -394,6 +430,7 @@ template <class S> int kbench(vector<qfn::PipeT<S>>& pipes, const KbenchArgs& ka
                 CK(cudaEventCreate(&e0));
                 CK(cudaEventCreate(&e1));
                 o.run(T, st);
+                CK(cudaGetLastError());     // (a launch that failed)
                 if (ka.graph && !o.cpu) {   // reps runs in one CUDA graph, as the engine runs decode steps: no launch overhead
                     // a graph of reps runs (each after an L2 eviction when cold, the evictions alone timed too): us per run
                     auto graph_us = [&](bool op, bool evict) {
