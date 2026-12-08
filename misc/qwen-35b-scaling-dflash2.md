@@ -1,26 +1,25 @@
 # Qwen 4 35B A3B with DFlash2 drafts: how the scaling chart was measured
 
 The data behind `qwen-35b-scaling-dflash2.png`: single-stream decode speed of the 35B's Q2, Q3 and Q4 packages at
-five VRAM footprints, writing code, with the DFlash2 drafter. Measured on 2026-12-05.
+five VRAM footprints, writing code, with the DFlash2 drafter. Measured with Flashbang 0.8.8 on 2026-12-08.
 
 | VRAM | Q2 | Q3 | Q4 |
 |---|---|---|---|
-| 8 GB | 123.8 | 84.3 | 67.7 |
-| 10 GB | 157.8 | 109.9 | 85.3 |
-| 12 GB | 183.2 | 126.8 | 97.8 |
-| 16 GB | 239.0 | 158.8 | 123.0 |
-| 20 GB | 258.8 | 180.4 | 139.4 |
+| 8 GB | 117.5 | 78.3 | 66.3 |
+| 10 GB | 152.0 | 103.5 | 83.7 |
+| 12 GB | 201.3 | 125.3 | 99.2 |
+| 16 GB | 264.5 | 170.5 | 127.4 |
+| 20 GB | 288.0 | 196.9 | 142.7 |
 
-Tokens per second, each the mean of two runs. `qwen-35b-scaling.png`, the same sweep with the default MTP drafts, is
+Tokens per second, one run each. `qwen-35b-scaling.png`, the same sweep with MTP drafts at depth 1, is Flashbang 0.8.0's and is
 under "The MTP chart".
 
 ## Setup
 
 - **Machine**: RTX 4090 (450 W), Ryzen 9 5950X (16 cores), 128 GB DDR4, Windows 10, NVIDIA driver 617.42. The machine's
-  RTX 3090 sat idle (`gpus: 1`). The 4090 also drives the desktop, about 2.1 GB of it in use before every run; that is
+  RTX 3090 sat idle (`gpus: [0]`). The 4090 also drives the desktop, about 1.7 GB of it in use before every run; that is
   not counted in the footprints.
-- **Flashbang**: the 0.8.0 code (DFlash2 support, the Q8_0 drafter, the faster draft attention), the engine
-  (`rt/flashbang.exe`) behind the front end (`fe/flashbang-desktop.exe`), as an installed copy runs it.
+- **Flashbang**: 0.8.8, the engine (`rt/flashbang.exe`) behind the front end (`fe/flashbang-desktop.exe`), as an installed copy runs it.
 - **Packages**: `Qwen-4-35B-A3B-{Q2,Q3,Q4}.flashbang.zip` (unsloth's UD-IQ2_S, UD-Q3_K_XL and UD-Q4_K_XL), with the
   DFlash2 drafter added: RadixArk's `Qwen4-35B-A3B-Dflash2` (revision `cb9d9b21`) converted by
   `tool/dflash_pack.py --quant q8_0` (its matrices Q8_0, the selector's codebooks bf16; 514 MiB on the GPU).
@@ -42,30 +41,30 @@ counts that pick the resident experts), on a private port:
 4. A request's rate is (tokens - 1) / (time from its first streamed token to its last), its decode speed without the
    prompt. A run's rate is the mean of its 6 requests. Each batch of requests leads its prompts with a random tag, so
    no run reuses another's cached prefix.
-5. The GPU's memory in use (nvidia-smi, less what was in use before the launch) after the warm-up and after the
-   measured requests; the larger of the two runs' figures is in the table below.
+5. The engine's VRAM after the measured requests (Windows' per-process "GPU Process Memory Dedicated Usage" counter, which leaves
+   out the desktop's own use).
 
 The drafter does best on code (its drafts stand more often), so this is the workload the chart shows. Prose is
 slower (below).
 
 ## Settings per footprint
 
-A footprint's `vram_limit_mib` is its size less 780 MiB: what the engine allocates beyond its limit (the CUDA context,
-CUDA graphs). Every run's GPU use stayed 30 - 90 MiB under its footprint. Smaller footprints give up vision, context
-and slots for resident experts; the KV cache's pages follow the context.
+A footprint's `vram_limit_mib` is its size less 910 MiB: what the engine allocates beyond its limit (the CUDA context,
+CUDA graphs). Every run's engine stayed 13 - 67 MiB under its footprint. Smaller footprints give up vision, context
+and slots for resident experts; the KV cache's pages (`kv_pages`) follow the context.
 
 | VRAM | `vram_limit_mib` | `context` | `slots` | `vision` | `mtp_chain_streams` | KV cache |
 |---|---|---|---|---|---|---|
-| 8 GB | 7412 | 16384 | 4 | 0 | 1 | 128 pages (16K tokens), 422 MiB |
-| 10 GB | 9460 | 32768 | 4 | 0 | 1 | 256 pages (32K tokens) |
-| 12 GB | 11508 | 32768 | 8 | 0 | 1 | 256 pages (32K tokens) |
-| 16 GB | 15604 | 65536 | 8 | 1 | 1 | 512 pages (64K tokens) |
-| 20 GB | 19700 | 131072 | 16 | 1 | auto (4) | 1024 pages (128K tokens), 3375 MiB |
+| 8 GB | 7282 | 16384 | 4 | 0 | 1 | 128 pages (16K tokens), 422 MiB |
+| 10 GB | 9330 | 32768 | 4 | 0 | 1 | 256 pages (32K tokens) |
+| 12 GB | 11378 | 32768 | 8 | 0 | 1 | 256 pages (32K tokens) |
+| 16 GB | 15474 | 65536 | 8 | 1 | 1 | 512 pages (64K tokens) |
+| 20 GB | 19570 | 131072 | 16 | 1 | auto (4) | 1024 pages (128K tokens), 3375 MiB |
 
 The rest of the settings file, the same in every run (`vram_limit_mib` and `slots` in the model's `35b:` section):
 
 ```yaml
-gpus: 1
+gpus: [0]
 residual_format: bf16
 kv_format: bf16
 expert_preload_all: 1
@@ -77,12 +76,35 @@ dflash: 1
 mtp_min_p: 0.2
 ```
 
-`waves` stayed at the 35B's default (2). One wave was no faster at 10 GB Q2 (162.1 against 164.7 tok/s), though it
-freed 180 MiB.
+`waves` stayed at the default.
 
 ## Every run
 
-DFlash2 at `mtp_min_p 0.2` twice (the chart: their mean), once at 0.3, and MTP drafts (the model's nextn layer) at
+| VRAM | quant | tok/s | engine MiB | experts resident |
+|---|---|---|---|---|
+| 8 GB | Q2 | 117.5 | 8151 | 3004 |
+| 8 GB | Q3 | 78.3 | 8177 | 1616 |
+| 8 GB | Q4 | 66.3 | 8177 | 1136 |
+| 10 GB | Q2 | 152.0 | 10199 | 4520 |
+| 10 GB | Q3 | 103.5 | 10225 | 2701 |
+| 10 GB | Q4 | 83.7 | 10225 | 1957 |
+| 12 GB | Q2 | 201.3 | 12247 | 6141 |
+| 12 GB | Q3 | 125.3 | 12275 | 3858 |
+| 12 GB | Q4 | 99.2 | 12273 | 2838 |
+| 16 GB | Q2 | 264.5 | 16343 | 8248 |
+| 16 GB | Q3 | 170.5 | 16371 | 5346 |
+| 16 GB | Q4 | 127.4 | 16371 | 3964 |
+| 20 GB | Q2 | 288.0 | 20413 | 9666 |
+| 20 GB | Q3 | 196.9 | 20467 | 6356 |
+| 20 GB | Q4 | 142.7 | 20467 | 4723 |
+
+Experts resident: of the 35B's 10240 (40 layers of 256), those on the GPU; the rest run on the CPU from DRAM.
+
+Everything from here on was measured with Flashbang 0.8.0 on 2026-12-05.
+
+## DFlash2 and MTP, 0.8.0
+
+`vram_limit_mib` was the footprint less 780 MiB. DFlash2 at `mtp_min_p 0.2` twice, once at 0.3, and MTP drafts (the model's nextn layer) at
 depth 1 and depth 2 with the same settings (`dflash 0`; depth 2 with `vram_limit_mib` 200 MiB lower, the cost of its
 draft vocabulary). Tok/s; MiB: the GPU's memory in use.
 
@@ -144,7 +166,7 @@ counter, which leaves out the desktop's own use).
 | 20 GB | Q4 | 19650 | 105.8 | 108.4 | **107.1** | 20457 | 4991 | 1.30 |
 
 These are within 5% of the MTP depth 1 runs above (8 GB Q2 the most: 96.4 there), so the 50 MiB they gave up cost
-little. The last column is the DFlash2 chart's mean over this one: greedy code, where DFlash2 is strongest; with
+little. The last column is the DFlash2 mean above over this one: greedy code, where DFlash2 is strongest; with
 thinking on and sampling, MTP is the faster (below).
 
 ## Other settings tried
