@@ -1,7 +1,8 @@
 # Timing charts on an RTX 4090 and an RTX 3090: how they were measured
 
 The data behind `timing-charts.png`, which joins the four charts named below: decode speed per stream with 1 to 8 concurrent
-streams, writing code, and the prompt speed of one stream. Measured with Flashbang 0.8.8 on 2026-12-08. Tokens per second.
+streams, writing code, and the prompt speed of one stream. Measured with Flashbang 0.8.8 on 2026-12-08, Flash Next's
+DFlash2 line with 0.8.9, whose engine runs the other lines as 0.8.8's does. Tokens per second.
 
 ## Qwen 4 35B A3B Q4 (`qwen-4-35b-a3b-q4-4090-3090.png`)
 
@@ -14,12 +15,12 @@ streams, writing code, and the prompt speed of one stream. Measured with Flashba
 
 ## Qwen 3.8 Flash Next Q3 (`qwen-3.8-flash-next-q3-4090-3090.png`)
 
-| streams | MTP | no speculation |
-|---|---|---|
-| 1 | 111.6 | 69.2 |
-| 2 | 89.6 | 62.3 |
-| 4 | 60.4 | 50.4 |
-| 8 | 38.8 | 36.7 |
+| streams | DFlash2 | MTP | no speculation |
+|---|---|---|---|
+| 1 | 132.1 | 111.6 | 69.2 |
+| 2 | 107.2 | 89.6 | 62.3 |
+| 4 | 67.0 | 60.4 | 50.4 |
+| 8 | 37.7 | 38.8 | 36.7 |
 
 ## Qwen 3.8 27B Q4 (`qwen-3.8-27b-q4-4090-3090.png`)
 
@@ -45,10 +46,10 @@ context (Settings): the prompts' tokens over the time from the request to the fi
 
 - **Machine**: RTX 4090 (450 W, about 1.7 GB in use by the desktop), RTX 3090 (power limit 300 W), Ryzen 9 5950X, 128 GB DDR4,
   Windows 10, NVIDIA driver 617.42.
-- **Flashbang**: 0.8.8, the engine (`rt/flashbang.exe`) behind the front end (`fe/flashbang-desktop.exe`), as an installed copy
+- **Flashbang**: 0.8.8 (Flash Next's DFlash2 0.8.9), the engine (`rt/flashbang.exe`) behind the front end (`fe/flashbang-desktop.exe`), as an installed copy
   runs it.
-- **Experts** on the GPUs: all of the 35B's 10240; of Flash Next's 24576, 14626 with MTP and 16815 without speculation. The CPU
-  computes the others.
+- **Experts** on the GPUs: all of the 35B's 10240; of Flash Next's 24576, 15184 with DFlash2, 14626 with MTP and 16815 without
+  speculation. The CPU computes the others.
 
 ## Settings
 
@@ -66,7 +67,8 @@ prompt cache) and `--stats` with a scratch file. The 35B and Flash Next also `--
 
 The drafters:
 
-- DFlash2: `--dflash 1`, up to 7 drafts a step. Flash Next's package has no DFlash2 drafter.
+- DFlash2: `--dflash 1`, up to 7 drafts a step. Flash Next's is incoai's `Qwen3.8-Flash-Next-DFlash2` (revision `a22a1744`),
+  converted by `tool/dflash_pack.py --quant q8_0` (its matrices Q8_0, the selector's codebooks bf16; 725 MiB on the GPU).
 - MTP: up to 3 drafts a step, the 27B's default; `--mtp-depth 3` for the 35B and Flash Next.
 - No speculation: `--mtp 0 --copy-drafts 0`.
 
@@ -98,12 +100,12 @@ Qwen 4 35B A3B Q4:
 
 Qwen 3.8 Flash Next Q3:
 
-| streams | MTP | no speculation |
-|---|---|---|
-| 1 | 130.2, 127.9, 101.6, 113.7, 91.8, 104.5 | 69.8, 75.4, 67.1, 66.9, 68.6, 67.6 |
-| 2 | 100.1, 87.0, 81.7 | 65.0, 60.2, 61.6 |
-| 4 | 61.5, 59.4 | 50.7, 50.0 |
-| 8 | 39.8, 37.7 | 37.3, 36.1 |
+| streams | DFlash2 | MTP | no speculation |
+|---|---|---|---|
+| 1 | 151.4, 144.9, 117.4, 135.0, 111.7, 132.1 | 130.2, 127.9, 101.6, 113.7, 91.8, 104.5 | 69.8, 75.4, 67.1, 66.9, 68.6, 67.6 |
+| 2 | 121.5, 107.2, 92.7 | 100.1, 87.0, 81.7 | 65.0, 60.2, 61.6 |
+| 4 | 72.7, 61.4 | 61.5, 59.4 | 50.7, 50.0 |
+| 8 | 38.8, 36.7 | 39.8, 37.7 | 37.3, 36.1 |
 
 Qwen 3.8 27B Q4:
 

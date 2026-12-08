@@ -1,8 +1,8 @@
 # Qwen 3.8 Flash Next Q3 on one RTX 3090: how the chart was measured
 
 The data behind `qwen-3.8-flash-next-q3-3090.png`: decode speed per stream of Flash Next's Q3 package with 1 to 8 concurrent
-streams and a 160K context, on one RTX 3090 at 300 W, with the model's MTP layer and without speculation. There is no DFlash2
-drafter in its package. Measured with Flashbang 0.8.5 on 2026-12-07.
+streams and a 160K context, on one RTX 3090 at 300 W, with the model's MTP layer and without speculation. Its package had
+no DFlash2 drafter then. Measured with Flashbang 0.8.5 on 2026-12-07.
 
 | streams | MTP | no speculation |
 |---|---|---|
