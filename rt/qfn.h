@@ -1557,7 +1557,8 @@ template <class Sh> struct ModelT {
             if (has_mtp) {
                 mtp_rows = T;
                 for (mtp_levels = depth; mtp_levels >= 1; mtp_levels = mtp_levels > 1 ? 1 : 0)   // with the chain, without
-                    for (mtp_drafts = std::min({ T, n2, LMAX }); mtp_drafts >= 0; mtp_drafts--)
+                    for (mtp_drafts = std::min({ T, n2, mtp_levels > 1 ? mtp_chain : LMAX }); mtp_drafts >= (mtp_levels > 1 ? 1 : 0);
+                         mtp_drafts--)
                         run(mtp_key(), T, st, [&](cudaStream_t q) { mtp_layer(q); });
             }
         }
@@ -1569,21 +1570,22 @@ template <class Sh> struct ModelT {
 
     // ---- GPU pieces (on the lane's compute stream)
 
+    static bool fl(const Wt& w) { return w.type == fb::T_F32 || w.type == fb::T_F16 || w.type == fb::T_BF16; }
+
     // Y[M][N] = X[M][K] W^T: float weights by op_gemvf, quantized ones by fbcu
     // prev: the gemm just before over the same X; when it quantized X to this weight's activation format, X is not
     // quantized again
     void gemm(const Wt& wt, const float* X, float* Y, int M, cudaStream_t st, const Wt* prev = nullptr) {
         if (wt.type == fb::T_BF16 && op_gemvb(wt.p, wt.N, Y, nullptr, 0, nullptr, X, M, wt.K, st))
             return;
-        if (wt.type == fb::T_F32 || wt.type == fb::T_F16 || wt.type == fb::T_BF16) {
+        if (fl(wt)) {
             const int ft = wt.type == fb::T_F32 ? 0 : wt.type == fb::T_F16 ? 1 : 2;
             op_gemvf(wt.p, ft, X, Y, M, wt.N, wt.K, st);
             return;
         }
 
-        const int Mp = (M + 1) & ~1;   // cu_quant wants M * K % 256 == 0 (K = FF rows)
-        const auto fl = [](int t) { return t == fb::T_F32 || t == fb::T_F16 || t == fb::T_BF16; };
-        if (!prev || fl(prev->type) || prev->K != wt.K || cu_act(prev->type) != cu_act(wt.type))
+        const int Mp = M == 1 && wt.K % 256 == 0 ? 1 : (M + 1) & ~1;   // cu_quant wants M * K % 256 == 0
+        if (!prev || fl(*prev) || prev->K != wt.K || cu_act(prev->type) != cu_act(wt.type))
             cu_quant(wt.type, X, Mp, wt.K, act);
 
         // GEMV passes of 8 rows up to 16 rows (32 for narrow outputs) unless the output is wide: the MMA's tiles have too
@@ -1594,15 +1596,26 @@ template <class Sh> struct ModelT {
     }
 
     // two bf16 weights over the same input in one launch at decode sizes, else one after the other
-    void gemm2(const Wt& w1, float* Y1, const Wt& w2, float* Y2, const float* X, int M, cudaStream_t st) {
+    void gemm2(const Wt& w1, float* Y1, const Wt& w2, float* Y2, const float* X, int M, cudaStream_t st, const Wt* prev = nullptr) {
         if (w1.type == fb::T_BF16 && w2.type == fb::T_BF16 && w1.K == w2.K && op_gemvb(w1.p, w1.N, Y1, w2.p, w2.N, Y2, X, M, w1.K, st))
             return;
-        gemm(w1, X, Y1, M, st);
+        gemm(w1, X, Y1, M, st, prev);
         gemm(w2, X, Y2, M, st, &w1);
     }
 
     // GR read of Rin's T rows with weights h: xo = the branches' gated mix; so (if not null) = the inject weights
     void gr_read(const Wt* h, const float* Rin, int T, float* xo, float* so, cudaStream_t st) {
+        if constexpr (HR == 256 && NB == 4 && D % 1024 == 0)
+            if (T <= 16 && h[1].type == fb::T_Q8_0 && (!so || h[3].type == fb::T_Q8_0)) {
+                op_gr_down<Sh>(Rin, (const float*)h[0].p, h[1].p, so ? h[3].p : nullptr, eps, Rh, act.q, act.s, a, so, T, st);
+                if (h[2].type == fb::T_Q8_0) {
+                    op_gr_up<Sh>(h[2].p, a, Rh, xo, T, st);
+                } else {
+                    gemm(h[2], a, G, T, st);
+                    op_gr_mix<Sh>(G, Rh, xo, T, st);
+                }
+                return;
+            }
         op_rms(Rin, D, Rh, D, (const float*)h[0].p, NB, T * NB, D, eps, st);
         // the down projection with its SiLU in one launch where both are bf16 (and its inject weights beside it)
         const bool bf = h[1].type == fb::T_BF16 && (!so || (h[3].type == fb::T_BF16 && h[3].K == h[1].K));
@@ -1618,6 +1631,7 @@ template <class Sh> struct ModelT {
     }
 
     // layer l's mixer between its GR read and write: GDN, or attention every 4th layer
+    // (of its graph branches, and route's, at most one writes act and one calls op_gemvf, whose partial sums share a buffer)
     void mixer(int l, int T, cudaStream_t st) {
         Layer& lw = L[l];
         gr_read(lw.attn_hc, R, T, x, s1, st);
@@ -1625,23 +1639,36 @@ template <class Sh> struct ModelT {
             df.tap(x, l, T, st);   // the mixer's input
         if (l % 4 == 3) {
             const int ai = l / 4 - att_before(l0);   // this stage's attention layer
-            gemm(lw.q, x, qg, T, st);
+            // graph branches: the queries, the KV rows, the indexer
+            const int qa = cu_act(lw.q.type);
+            const bool fork = qa >= 0 && cu_act(lw.k.type) == qa && cu_act(lw.v.type) == qa && fl(lw.iq) && fl(lw.ik);
+            if (fork) {
+                cu_quant(lw.q.type, x, T, D, act);
+                cu_mark(CU_FORK);
+            }
+            gemm(lw.q, x, qg, T, st, fork ? &lw.q : nullptr);
+            op_rms(qg, 2 * AD, q, AD, (const float*)lw.q_norm.p, 1, T * AH, AD, eps, st);
+            op_rope(q, T * AH, AD, AH, 64, rope_base, md, st);
+            if (fork)
+                cu_mark(CU_BRANCH);
             gemm(lw.k, x, kk, T, st, &lw.q);
             gemm(lw.v, x, vv, T, st, &lw.k);
-            op_rms(qg, 2 * AD, q, AD, (const float*)lw.q_norm.p, 1, T * AH, AD, eps, st);
             op_rms(kk, AD, kk, AD, (const float*)lw.k_norm.p, 1, T * AKV, AD, eps, st);
-            op_rope(q, T * AH, AD, AH, 64, rope_base, md, st);
             op_rope(kk, T * AKV, AD, AKV, 64, rope_base, md, st);
             const size_t ko = (size_t)ai * npage * sKV * kv_bytes(kvt);
             void* Kl = (uint8_t*)Kc + ko;
             void* Vl = (uint8_t*)Vc + ko;
             op_kv_append(kk, vv, Kl, Vl, sKV, kvt, AKV, T, md, st);
+            if (fork)
+                cu_mark(CU_BRANCH);
             gemm2(lw.iq, qi, lw.ik, ki, x, T, st);   // the indexer: its keys into the pages, the blocks each query keeps
             op_rms(qi, IDIM, qi, IDIM, (const float*)lw.iq_norm.p, 1, T * IHEADS, IDIM, eps, st);
             op_rope(qi, T * IHEADS, IDIM, IHEADS, 64, rope_base, md, st);
             float* Il = Ic + (size_t)ai * npage * IPAGE;
             op_idx_append(ki, Il, (const float*)lw.ik_norm.p, eps, rope_base, T, md, st);
             op_idx_select(qi, Il, sel, T, md, st, idx_scores, attn_context());
+            if (fork)
+                cu_mark(CU_JOIN);
             op_attn(q, Kl, Vl, sKV, kvt, AH, AKV, qg, att, T, attn_context(), md, sel, st);
             gemm(lw.o, att, y, T, st);
         } else {
@@ -1649,11 +1676,19 @@ template <class Sh> struct ModelT {
             float* tail = ctail + (size_t)gi * 3 * QKV;
             void* Sl = (uint8_t*)S + (size_t)gi * GV * GD * GD * sbytes();
             gemm(lw.qkv, x, qkvb, T, st);
+            const int qa = cu_act(lw.qkv.type);
+            const bool fork = (fl(lw.beta) && fl(lw.alpha)) || (qa >= 0 && cu_act(lw.gate.type) == qa && cu_act(lw.beta.type) == qa);
+            if (fork)
+                cu_mark(CU_FORK);   // the output gate's projection beside the state update (graph branches)
             gemm(lw.gate, x, z, T, st, &lw.qkv);
-            gemm2(lw.beta, bb, lw.alpha, aa, x, T, st);
+            if (fork)
+                cu_mark(CU_BRANCH);
+            gemm2(lw.beta, bb, lw.alpha, aa, x, T, st, &lw.gate);
             op_conv_silu(qkvb, tail, sC, (const float*)lw.conv.p, T, QKV, md, st);
             op_l2heads(qkvb, T, QKV, 32, GD, st);
             op_gdn(qkvb, bb, aa, (const float*)lw.A.p, (const float*)lw.dtb.p, Sl, sfmt, sS, yb, GV, T, md, st);
+            if (fork)
+                cu_mark(CU_JOIN);
             op_rms_gate(yb, GD, yb, GD, (const float*)lw.ssm_norm.p, T * GV, GD, eps, z, st);
             gemm(lw.ssm_out, yb, y, T, st);
         }
@@ -1665,12 +1700,19 @@ template <class Sh> struct ModelT {
     void route(int l, int T, cudaStream_t st) {
         Layer& lw = L[l];
         gr_read(lw.ffn_hc, R, T, xf, s2, st);
+        const bool fork = fl(lw.router) && fl(lw.sh_gate_inp);
+        if (fork)
+            cu_mark(CU_FORK);   // the routing beside the shared expert (graph branches)
         gemm2(lw.router, lg, lw.sh_gate_inp, gs, xf, T, st);
         op_route<Sh>(lg, T, ids, wts, xc->L[l].dslot, ng, gslot, goff, rows, pos, nmiss, st);
+        if (fork)
+            cu_mark(CU_BRANCH);
         gemm(lw.sh_gate, xf, hg, T, st);
         gemm(lw.sh_up, xf, hu, T, st, &lw.sh_gate);
         op_swiglu(hg, hu, (size_t)T * FF, st);
         gemm(lw.sh_down, hg, ys, T, st);
+        if (fork)
+            cu_mark(CU_JOIN);
     }
 
     // the resident experts: grouped gate/up, SwiGLU, grouped down, weighted sum
@@ -2220,6 +2262,8 @@ template <class Sh> struct PipeT {
                     if (!mo->used.empty()) {   // a batch of misses reached the CPU: a mark with its experts
                         const uint64_t t = now_ns();
                         xc->n_miss += mo->used.size();
+                        for (int e : mo->used)
+                            s->cpu_rows += (int)mo->rows[e].size();
                         if (g_tel.xrow >= 0)
                             g_tel.emit({ t, t, s->id, (uint32_t)mo->used.size(), (uint16_t)g_tel.xrow, K_EXPERTS, (uint8_t)s->wave,
                                          (int16_t)l, 0 });

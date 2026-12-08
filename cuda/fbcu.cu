@@ -1635,16 +1635,14 @@ template <int T, int MC> __global__ void __launch_bounds__(FW * 32)
             out = __syncthreads_or(tid == 0 && atomicAdd(cnt + gr, 1) == i1 - i0);
             if (out && tid == 0)
                 cnt[gr] = 0;
-            for (int i = i0; i <= i1 && out; i++) {
-                if (i == (int)blockIdx.x)
-                    continue;
+            for (int i = i0; i <= i1 && out; i++) {   // in the blocks' order, whichever is last: the same bits in every run
 #pragma unroll
                 for (int c = 0; c < MC; c++) {   // (unrolled: acc stays in registers)
                     const float4 v = part(i)[c * FW * 32];
-                    acc[c][0] += v.x;
-                    acc[c][1] += v.y;
-                    acc[c][2] += v.z;
-                    acc[c][3] += v.w;
+                    acc[c][0] = i == i0 ? v.x : acc[c][0] + v.x;
+                    acc[c][1] = i == i0 ? v.y : acc[c][1] + v.y;
+                    acc[c][2] = i == i0 ? v.z : acc[c][2] + v.z;
+                    acc[c][3] = i == i0 ? v.w : acc[c][3] + v.w;
                 }
             }
         }

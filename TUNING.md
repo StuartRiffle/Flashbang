@@ -44,6 +44,8 @@ tool\checks.bat                                    unit checks (C++, CUDA, JS); 
   Use an empty `--config` file so neither run picks up UI settings. Release the previous engine's VRAM first.
   Snapshot restores split a prefill at another token, and bf16 state with MTP keeps the draft step's state in f32:
   both can flip near-ties, so keep snapshots out of A/B runs (bench does not save them) or use `--state-format f32`.
+  How many copied, DFlash2 and dense models' drafts a step verifies follows measured step times, and the step's size its
+  rounding: compare hashes with `--copy-drafts 0`, the dense models' with `--mtp 0` too.
 - **Accuracy experiments**: formats are settings, e.g. `--mode test --kv-format e4m3` or `--state-format f16`.
 - **API**: with a live front end, `python tool/check_chat.py` (OpenAI SDK: sampling, stops, usage, reasoning, a
   streamed tool loop). `python tool/check_session.py --model qfn --out <new folder> --expect-reuse` starts a front
@@ -114,7 +116,21 @@ python tool\load.py --n 16                                        the same throu
   where the model would not fit otherwise (RUNTIME.md 6.1). It is a per-model setting (RUNTIME.md 10): the best split
   follows the model's layers and, for QFN, its expert cache. Sweep it at 1 and 16 streams, and pin it per model for
   repeatable runs (the automatic one can move by a layer or two between starts).
-- **Waves**: two per GPU when CPU legs leave gaps, one otherwise; DSF four in all, for one stream: on four 4090s (Q2),
+- **Waves**: two per GPU when CPU legs leave gaps, one otherwise. QFN decides while it runs with `waves` 0 (RUNTIME.md 5): its
+  decoding streams share one per GPU while the CPU computes few of their experts. Prose through the front end (`tool/bench_api.py
+  --prose`, 160K context, KV in e4m3, 8 slots, 512 greedy tokens, the 3090 at 300 W), tok/s a stream at 1 / 2 / 4 / 8 streams:
+
+  | | GPU share | auto | one per GPU | two per GPU |
+  |---|---|---|---|---|
+  | 35B Q4, 3090 | 99% | 122 / 108 / 81 / 48 | 125 / 110 / 82 / 49 | 122 / 79 / 62 / 44 |
+  | the same, `expert_mib 8000` | 95% | 99 / 77 / 58 / 41 | 97 / 80 / 59 / 38 | 96 / 66 / 55 / 41 |
+  | the same, `expert_mib 5000` | 89% | 77 / 61 / 46 / 33 | 76 / 64 / 42 / 25 | 74 / 57 / 46 / 32 |
+  | 35B Q4, 4090 | 99% | 137 / 117 / 100 / 72 | 132 / 120 / 103 / 75 | 135 / 86 / 76 / 62 |
+  | Flash Next Q3, 4090 + 3090 | 99% | 103 / 93 / 72 / 52 | 104 / 97 / 74 / 53 | 102 / 92 / 55 / 41 |
+  | Flash Next Q3, 3090 | 88% | 53 / 39 / 29 / 20 | 56 / 41 / 28 / 16 | 56 / 40 / 29 / 20 |
+
+  The fixed `--waves 1` (2 on two GPUs) saves the second waves' workspaces, but a long prompt then holds up the streams beside it
+  (22K tokens beside 4 streams: each keeps 5 tok/s instead of 12.5). DSF has four in all, for one stream: on four 4090s (Q2),
   four waves decode one stream at 9.0 tok/s and eight at 7.3 (each wave's workspaces cost resident experts), while
   eight carry 8 streams at 54 tok/s and four at 39 (32 streams: 133 and 127). `--waves 8` there for parallel agents;
   on two GPUs four beat two at 8 streams (14 and 9 tok/s) and tie at one. On four 5090s (32 GB) four beat eight at
@@ -162,11 +178,12 @@ python tool\load.py --n 16                                        the same throu
 
   | `mtp_depth`, `mtp_chain_streams` | code | prose |
   |---|---|---|
-  | 1, 1 | 105.7 / 66.3 / 53.1 / 38.1 | 107.7 / 67.5 / 53.2 / 37.9 |
-  | 3, 1 (the default) | 133.2 / 65.2 / 52.6 / 37.8 | 105.3 / 67.0 / 52.3 / 38.0 |
-  | 3, 4 | 127.6 / 83.1 / 59.8 / 37.2 | 106.7 / 63.3 / 46.9 / 37.7 |
+  | 1, 1 | 126.2 / 96.5 / 68.9 / 42.1 | 124.0 / 108.9 / 80.8 / 49.0 |
+  | 3, 1 (the default) | 144.3 / 90.2 / 66.4 / 42.1 | 122.4 / 108.7 / 80.3 / 47.9 |
+  | 3, 4 | 139.2 / 100.1 / 65.8 / 42.1 | 120.5 / 97.6 / 59.4 / 47.3 |
+  | no drafts (`mtp 0`, `copy_drafts 0`) | 75.9 / 67.1 / 55.2 / 40.2 | 92.1 / 86.3 / 75.5 / 56.0 |
 
-  For several streams of code set `mtp_depth 3` (the auto `mtp_chain_streams` is 4 then). Below 14000 MiB of VRAM the default is
+  For 2 streams of code set `mtp_depth 3` (the auto `mtp_chain_streams` is 4 then). Below 14000 MiB of VRAM the default is
   1: with 9000 one stream of code gains 5% and prose loses 8% (`misc/qwen-4-35b-a3b-q4-3090.md`).
   Only QFN's first `mtp_chain_streams` slots keep a state buffer per chained draft (a dense model's none), and a step runs
   the chain only for sequences that may verify it. The 27B Q4 through the front end (`tool/bench_api.py`: coding prompts
@@ -291,8 +308,8 @@ python tool\load.py --n 16                                        the same throu
 - **Display GPU**: `reserve_mib` leaves headroom for the display and CUDA graph/driver allocations (see 3.3); the
   default keeps 1 GiB on a GPU with a display beside its graphs' share.
 - **Graph headroom**: a GPU whose expert cache fills its cap keeps only its `reserve_mib` for CUDA graphs, which must
-  leave 128 MiB free; the default counts them by layers, waves and `graphs`. The log's `graphs: GPUn ... observed
-  growth` line shows what they took (QFN's last GPU with 4 waves and `graphs 16`: about 400 MiB); `admission sealed
+  leave 128 MiB free; the default counts them by layers, waves, `graphs` and the MTP chain. The log's `graphs: GPUn ... observed
+  growth` line shows what they took (QFN's last GPU with 4 waves and `graphs 16`: about 600 MiB); `admission sealed
   (VRAM limited)` means the reserve was too small.
 
 ## 3. Where the time goes

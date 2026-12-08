@@ -439,9 +439,14 @@ loop:
   every stream.
 - Waves (`waves`, 0: two per GPU for QFN with CPU experts, about four in all for DSF, one per GPU for dense models or
   when every expert fits):
-  each has fixed per-stage workspaces sized for 256 tokens, so the count is fixed at startup. Every wave is used
-  at any load; the streams are spread evenly. More waves than needed only add weight reads; a count that is not a
-  multiple of the GPUs convoys.
+  each has fixed per-stage workspaces sized for 256 tokens, so the count is fixed at startup. The streams are spread
+  evenly over them. More waves than needed only add weight reads; a count that is not a multiple of the GPUs convoys.
+- Waves in use (QFN with `waves` 0): while the CPU has little to do for them, the decoding sequences share one wave per GPU
+  (a step reads each weight once for all of them) and the other waves are for prompts; where CPU experts leave gaps, every
+  wave decodes. The measure is how many of a decoding sequence's routings a layer and step the CPU computed (the mean of
+  the latest decode steps, `Step::cpu_rows`), times the decoding sequences, over the GPUs: below 3 they share, from 3.6 on
+  they spread again. It follows the expert cache as it warms up, the text and the number of streams. While they share and no
+  prompt runs, stage 0 takes one wave at a time.
 - Admission is FIFO: new requests, parked streams and (after a reconfiguration) sequences beyond the new memory
   share one queue; nobody passes the head. A joining sequence takes the lowest free slot (the drafting ones) and
   pages for its tokens plus one.
@@ -511,7 +516,9 @@ memory, read through NVML (`rt/gpus.h`); a `CUDA_VISIBLE_DEVICES` in the environ
 
 Sizing at startup: free VRAM per GPU, less `reserve_mib`, capped by `vram_limit_mib` and `expert_mib`; dense
 weights, workspaces and state first; the expert cache gets the rest. `reserve_mib` is by default what the CUDA graphs of
-the GPU's layers may take (`waves` x (32 + 0.36 x `graphs` x layers) MiB; they grew by at most 87% of it) and 128 MiB, or
+the GPU's layers may take (`waves` x (32 + 0.36 x `graphs` x layers) MiB; QFN, whose graphs have branches, 0.5 and for an MTP
+chain on the last GPU `waves` x (40 + 12 x `mtp_depth` x (`mtp_chain_streams` - 1)), the streams up to 8; they grew by at
+most 88% of it) and 128 MiB, or
 1 GiB where a display is attached. What is left to auto of `context`, `slots` and `kv_pages` follows from whether the
 whole model fits (`size_state` in `rt/main.cpp`), always with 1 GiB to spare on every GPU:
 
@@ -641,6 +648,11 @@ tokens.
   GDN delta rule (per segment, the state in registers), RoPE, KV append, paged attention (short and long paths),
   QSA indexer, routing (fused top-k + plan at <= 4 tokens), SwiGLU, expert gather/combine, n-gram gate and conv,
   argmax, the vision encoder's f16 tensor-core GEMM and flash attention.
+  The 35B's GR reads of up to 16 tokens over q8_0 weights take three launches instead of eight, with the same bits:
+  the norm with its int8 activations, the down projection with its SiLU and the inject weights (`op_gr_down`), the up
+  projection with the gated mix (`op_gr_up`; a GEMV and `op_gr_mix` where the up weights have another type). In a recorded
+  graph QFN's GDN gate projection runs beside the state update, the attention's queries, KV rows and indexer side by side,
+  and the routing beside the shared expert.
 - `cuda/fbcu.cu` (fbcu): quantized GEMV (M <= 8 rows a pass) and int8 `mma.sync` GEMM over the GGUF integer
   formats, GPU activation quantization (`cu_quant`), the grouped expert GEMV. `Model::gemm` picks GEMV up to 16
   rows (32 for outputs <= 4096 wide), MMA above; Inkling's GEMV up to 8 rows, MMA in 32-row tiles up to 32
@@ -674,7 +686,7 @@ tokens.
   `cudaMemcpyAsync` or `cudaMemsetAsync` inside a graphed function runs once, while it records, and never again, so
   such a copy is a kernel (`op_copy`). Kernels are a chain unless `cu_mark` splits them into branches (`CU_FORK`,
   `CU_BRANCH`, `CU_JOIN`): those run concurrently, so they must not share memory one of them writes (fbcu's split-K
-  workspace included); direct launches ignore the markers.
+  workspace and `op_gemvf`'s partial sums included); direct launches ignore the markers.
 
 ## 9. Front end
 

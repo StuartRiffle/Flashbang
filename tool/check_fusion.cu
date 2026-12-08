@@ -1,5 +1,7 @@
+#include "../cuda/fbcu.h"
 #include "../rt/ops.h"
 #include "../model/qwen-3.8-flash-next.h"
+#include "../model/qwen-4-35b-a3b.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -76,6 +78,76 @@ template <class F> float time_graph(cudaStream_t st, F f) {
     CK(cudaEventDestroy(a));
     CK(cudaEventDestroy(b));
     return best;
+}
+
+// op_gr_down and op_gr_up against the ops they replace, at the 35B's shape
+void gr_reads(int device) {
+    using S = qfn::A3B;
+    constexpr int D = S::D, DR = S::DR, HR = S::HR, NB = S::NB, TM = 16;
+    const int q8 = 10;   // fb::T_Q8_0
+    const cudaStream_t st = cudaStreamPerThread;   // fbcu's
+    auto weights = [](int n, int k) {
+        vector<uint8_t> v((size_t)n * k / 32 * 34 + 16);
+        for (size_t b = 0; b + 34 <= v.size(); b += 34) {
+            const uint16_t s = 0x1000 + rand() % 0x800;   // an f16 scale
+            memcpy(&v[b], &s, 2);
+            for (int i = 2; i < 34; i++)
+                v[b + i] = (uint8_t)(rand() % 255 - 127);
+        }
+
+        auto p = alloc<uint8_t>(v.size());
+        CK(cudaMemcpy(p, v.data(), v.size(), cudaMemcpyHostToDevice));
+        return p;
+    };
+
+    cu_init();
+    const uint8_t *W = weights(HR, DR), *Wi = weights(NB, DR), *Wu = weights(DR, HR);
+    auto R = alloc<float>(TM * DR), w = alloc<float>(DR), G = alloc<float>(TM * DR);
+    fill(R, TM * DR);
+    fill(w, DR);
+    CuAct act{ alloc<int8_t>(TM * DR), alloc<float>(TM * DR / 32), alloc<float>(TM * DR / 16) };
+    float *Rh[2], *a[2], *s[2], *x[2];
+    for (int i = 0; i < 2; i++) {
+        Rh[i] = alloc<float>(TM * DR);
+        a[i] = alloc<float>(TM * HR);
+        s[i] = alloc<float>(TM * NB);
+        x[i] = alloc<float>(TM * D);
+    }
+
+    for (int T = 1; T <= TM; T++) {
+        auto read_old = [&] {
+            op_rms(R, D, Rh[0], D, w, NB, T * NB, D, 1e-6f, st);
+            cu_quant(q8, Rh[0], T, DR, act);
+            cu_gemm(q8, W, DR / 32 * 34, act, a[0], T, HR, DR, CU_GEMV);
+            cu_gemm(q8, Wi, DR / 32 * 34, act, s[0], T, NB, DR, CU_GEMV);
+            op_silu_scale(a[0], (size_t)T * HR, 1.0f / NB, st);
+            cu_quant(q8, a[0], T, HR, act);
+            cu_gemm(q8, Wu, HR / 32 * 34, act, G, T, DR, HR, CU_GEMV);
+            op_gr_mix<S>(G, Rh[0], x[0], T, st, s[0]);
+        };
+
+        auto read_new = [&] {
+            op_gr_down<S>(R, w, W, Wi, 1e-6f, Rh[1], act.q, act.s, a[1], s[1], T, st);
+            op_gr_up<S>(Wu, a[1], Rh[1], x[1], T, st);
+        };
+
+        read_old();
+        read_new();
+        CK(cudaStreamSynchronize(st));
+        equal(Rh[0], Rh[1], T * DR);
+        equal(a[0], a[1], T * HR);
+        equal(s[0], s[1], T * NB);
+        equal(x[0], x[1], T * D);
+        if (!(T & (T - 1))) {
+            const float ta = time_graph(st, read_old), tb = time_graph(st, read_new);
+            printf("GPU%d T=%3d exact; GR read %.2f -> %.2f us\n", device, T, ta, tb);
+            fflush(stdout);
+        }
+    }
+
+    for (void* p : allocations)
+        CK(cudaFree(p));
+    allocations.clear();
 }
 
 int main() {
@@ -195,6 +267,7 @@ int main() {
             allocations.clear();
         }
 
+        gr_reads(device);
         CK(cudaStreamDestroy(st));
     }
 }

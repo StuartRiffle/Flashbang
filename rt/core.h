@@ -163,6 +163,7 @@ struct Step {
     vector<unique_ptr<Job>> jobs;
     atomic<int> left{ 0 };         // jobs not done
     atomic<bool> past0{ false };   // its stage-0 work is done (the conductor starts the next wave then)
+    atomic<int> cpu_rows{ 0 };     // routings its CPU experts compute, over the layers (QFN)
     uint64_t mtp_t0 = 0, mtp_ns = 0;   // DSpark's draft pass: its start, its time (sampled to drafts, ns)
 };
 

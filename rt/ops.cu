@@ -559,6 +559,182 @@ template <class S> void op_gr_mix(const float* G, const float* Rh, float* x, int
     cu_launch(k_gr_mix<S>, blocks((size_t)T * S::D, 256), 256, 0, st, G, Rh, x, T, s);
 }
 
+// The GR read of decode-sized steps over q8_0 weights in three launches instead of eight, with the same sums in the same order
+// (bit for bit op_rms, cu_quant, cu_gemm's GEMVs, op_silu_scale and op_gr_mix): k_gr_norm, k_gr_down, k_gr_up.
+
+// int8 dot of a q8_0 block (34 bytes, 2-byte aligned: the f16 scale, 32 values) with 32 activations
+__device__ __forceinline__ void q8_load(const uint8_t* b, uint32_t* q, float& s) {
+    s = __half2float(*(const __half*)b);
+    const uint32_t* p = (const uint32_t*)((uintptr_t)(b + 2) & ~(uintptr_t)3);
+    const int sh = (int)((uintptr_t)(b + 2) & 2) * 8;
+    uint32_t w = p[0];
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        const uint32_t v = p[i + 1];
+        q[i] = __funnelshift_r(w, v, sh);
+        w = v;
+    }
+}
+__device__ __forceinline__ int q8_dot(const uint32_t* q, const int8_t* a) {
+    const int4 x = ((const int4*)a)[0], y = ((const int4*)a)[1];
+    int d = __dp4a((int)q[0], x.x, 0);
+    d = __dp4a((int)q[1], x.y, d);
+    d = __dp4a((int)q[2], x.z, d);
+    d = __dp4a((int)q[3], x.w, d);
+    d = __dp4a((int)q[4], y.x, d);
+    d = __dp4a((int)q[5], y.y, d);
+    d = __dp4a((int)q[6], y.z, d);
+    return __dp4a((int)q[7], y.w, d);
+}
+
+// a branch of a token a block: Rh = R w / rms(R), and its int8 activations with a scale per 32
+__global__ void k_gr_norm(const float* R, const float* w, float* Rh, int8_t* aq, float* as, int nb, int D, float eps) {
+    const size_t r0 = (size_t)blockIdx.x * D;
+    const float* x = R + r0;
+    float ss = 0;
+    for (int i = 4 * threadIdx.x; i < D; i += 4 * blockDim.x) {
+        const float4 v = *(const float4*)(x + i);
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+
+    const float r = rsqrtf(block_sum(ss) / D + eps);
+    const float* g0 = w + (size_t)(blockIdx.x % nb) * D;
+    for (int i = 4 * threadIdx.x; i < D; i += 4 * blockDim.x) {
+        const float4 v = *(const float4*)(x + i), g = *(const float4*)(g0 + i);
+        const float4 y = make_float4(v.x * r * g.x, v.y * r * g.y, v.z * r * g.z, v.w * r * g.w);
+        *(float4*)(Rh + r0 + i) = y;
+        float m = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
+        for (int o = 4; o; o >>= 1)   // 8 lanes: 32 values
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        const float s = m / 127.0f;
+        auto q = [&](float f) { return (uint32_t)(uint8_t)(int8_t)(s > 0 ? __float2int_rn(f / s) : 0); };
+        *(uint32_t*)(aq + r0 + i) = q(y.x) | q(y.y) << 8 | q(y.z) << 16 | q(y.w) << 24;
+        if (!(i & 31))
+            as[(r0 + i) / 32] = s;
+    }
+}
+
+// a block per output row (HR down rows of W, then NB inject rows of Wi): its 1024-weight segments over 4 warps, then the
+// lanes' products summed over the segments in order
+template <class S, int MT> __global__ void __launch_bounds__(128)
+    k_gr_down(const uint8_t* W, const uint8_t* Wi, size_t ld, const int8_t* aq, const float* as, float* a, float* s, int T) {
+    constexpr int NB = S::NB, DR = S::DR, HR = S::HR, NS = DR / 1024, NV = 1088 / 16;
+    __shared__ uint4 sb[4][NV + 1];
+    __shared__ float part[NS][MT][32];
+    const int n = blockIdx.x, wid = threadIdx.x >> 5, l = threadIdx.x & 31;
+    const uint4* src = (const uint4*)(n < HR ? W + n * ld : Wi + (n - HR) * ld);
+    for (int g = wid; g < NS; g += 4) {
+        for (int i = l; i < NV; i += 32)
+            sb[wid][i] = __ldg(src + g * NV + i);
+        __syncwarp();
+        uint32_t q[8];
+        float sc;
+        q8_load((const uint8_t*)sb[wid] + l * 34, q, sc);
+#pragma unroll
+        for (int t = 0; t < MT; t++)
+            if (t < T)
+                part[g][t][l] = sc * (float)q8_dot(q, aq + (size_t)t * DR + g * 1024 + l * 32);
+        __syncwarp();
+    }
+    __syncthreads();
+
+    for (int t = wid; t < T; t += 4) {
+        float v = 0;
+#pragma unroll
+        for (int g = 0; g < NS; g++)
+            v = fmaf(part[g][t][l], as[t * (DR / 32) + g * 32 + l], v);
+        v = warp_sum(v);
+        if (l)
+            continue;
+        if (n < HR) {
+            v *= 1.0f / NB;
+            a[t * HR + n] = v * sigm(v);
+        } else {
+            s[t * NB + n - HR] = 2.f * sigm(v / NB);
+        }
+    }
+}
+
+// a warp per output d: its NB rows of W (d of every branch), a q8_0 block a lane; a's int8 activations made in each block
+template <class S, int MT> __global__ void __launch_bounds__(256)
+    k_gr_up(const uint8_t* W, size_t ld, const float* a, const float* Rh, float* x, int T) {
+    constexpr int D = S::D, NB = S::NB, DR = S::DR, HR = S::HR, Q = HR / 32, NV = Q * 34 / 16;
+    __shared__ uint4 sb[8][NB][NV + 1];
+    __shared__ int4 qb[MT][HR / 16];
+    __shared__ float qs[MT][Q];
+    const int wid = threadIdx.x >> 5, l = threadIdx.x & 31, d = blockIdx.x * 8 + wid, c = l / Q, b = l % Q;
+    for (int i = l; i < NB * NV; i += 32)
+        sb[wid][i / NV][i % NV] = __ldg((const uint4*)(W + (size_t)(i / NV * D + d) * ld) + i % NV);
+
+#pragma unroll
+    for (int t = 0; t < MT; t++) {
+        if (t >= T)
+            break;
+        const float v = a[t * HR + threadIdx.x], s = warp_max(fabsf(v)) / 127.0f;
+        ((int8_t*)qb[t])[threadIdx.x] = (int8_t)(s > 0 ? __float2int_rn(v / s) : 0);
+        if (!l)
+            qs[t][wid] = s;
+    }
+    __syncthreads();
+
+    uint32_t q[8];
+    float sc;
+    q8_load((const uint8_t*)sb[wid][c] + b * 34, q, sc);
+#pragma unroll
+    for (int t = 0; t < MT; t++) {
+        if (t >= T)
+            break;
+        float v = sc * (float)q8_dot(q, (const int8_t*)qb[t] + b * 32) * qs[t][b];
+#pragma unroll
+        for (int o = Q / 2; o; o >>= 1)
+            v += __shfl_xor_sync(0xffffffffu, v, o);
+        v = sigm(v);
+        const float* rh = Rh + (size_t)t * DR + d;
+        float acc = 0;
+#pragma unroll
+        for (int i = 0; i < NB; i++) {
+            const float g = __shfl_sync(0xffffffffu, v, i * Q);
+            if (!l)
+                acc = fmaf(g, rh[i * D], acc);
+        }
+        if (!l)
+            x[t * D + d] = acc / NB;
+    }
+}
+
+// f(integral_constant MT, first row, rows) over passes of up to 8 of T rows
+template <class F> static void gr_passes(int T, F&& f) {
+    for (int t = 0; t < T; t += 8) {
+        const int m = std::min(8, T - t);
+        if (m == 1)
+            f(std::integral_constant<int, 1>{}, t, m);
+        else if (m == 2)
+            f(std::integral_constant<int, 2>{}, t, m);
+        else if (m <= 4)
+            f(std::integral_constant<int, 4>{}, t, m);
+        else
+            f(std::integral_constant<int, 8>{}, t, m);
+    }
+}
+
+template <class S> void op_gr_down(const float* R, const float* w, const void* W, const void* Wi, float eps, float* Rh, int8_t* aq,
+                                   float* as, float* a, float* s, int T, cudaStream_t st) {
+    constexpr int DR = S::DR, HR = S::HR, NB = S::NB;
+    cu_launch(k_gr_norm, T * NB, S::D / 4, 0, st, R, w, Rh, aq, as, NB, S::D, eps);
+    gr_passes(T, [&](auto mt, int t, int m) {
+        cu_launch(k_gr_down<S, decltype(mt)::value>, HR + (Wi ? NB : 0), 128, 0, st, (const uint8_t*)W, (const uint8_t*)Wi,
+                  (size_t)DR / 32 * 34, aq + (size_t)t * DR, as + t * (DR / 32), a + t * HR, Wi ? s + t * NB : nullptr, m);
+    });
+}
+
+template <class S> void op_gr_up(const void* W, const float* a, const float* Rh, float* x, int T, cudaStream_t st) {
+    constexpr int D = S::D, HR = S::HR;
+    gr_passes(T, [&](auto mt, int t, int m) {
+        cu_launch(k_gr_up<S, decltype(mt)::value>, D / 8, 256, 0, st, (const uint8_t*)W, (size_t)HR / 32 * 34, a + t * HR,
+                  Rh + (size_t)t * S::DR, x + (size_t)t * D, m);
+    });
+}
+
 template <class S> __global__ void k_gr_inject(float* s, int n) {
     constexpr int NB = S::NB;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2301,6 +2477,9 @@ template <class S> void op_ple_conv(float* R, const float* vt, const float* u, f
 // the shaped ops of each QFN-architecture model
 #define QFN_OPS(S)                                                                                                                         \
     template void op_gr_mix<S>(const float*, const float*, float*, int, cudaStream_t, float*);                                             \
+    template void op_gr_down<S>(const float*, const float*, const void*, const void*, float, float*, int8_t*, float*, float*, float*, int, \
+                                cudaStream_t);                                                                                             \
+    template void op_gr_up<S>(const void*, const float*, const float*, float*, int, cudaStream_t);                                         \
     template void op_gr_inject<S>(float*, int, cudaStream_t);                                                                              \
     template void op_gr_write<S>(float*, const float*, const float*, int, cudaStream_t);                                                   \
     template void op_add_streams<S>(float*, const float*, int, cudaStream_t);                                                              \

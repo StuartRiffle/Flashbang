@@ -6,6 +6,25 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Changed
+
+- Flash Next and the 35B: several streams at once run faster where the GPU computes nearly all of their experts. With `waves` 0
+  (auto) the decoding streams then share one step per GPU instead of spreading over two, which read every weight twice; where the
+  CPU computes more of the experts they spread as before. Prompts still use every wave.
+- The 35B's decode steps are shorter: its hyper-connections' reads run in 3 kernels instead of 8, with the same output, and
+  independent kernels of both models run side by side in the CUDA graphs. With every expert on the GPU and no drafts a 3090 runs one
+  stream of the Q3 at 125 tok/s instead of 102 (`--mode bench`).
+- Together, the 35B Q4 on a 3090 at 300 W with its default drafts, tok/s per stream at 1 / 2 / 4 / 8 streams: prose 122 / 109 / 80 /
+  48 instead of 103 / 67 / 54 / 38, code 144 / 90 / 66 / 42 instead of 133 / 66 / 52 / 38 (`misc/qwen-4-35b-a3b-q4-3090.md`,
+  `misc/qwen-4-35b-a3b-q3-3090.md`).
+
+### Fixed
+
+- The CUDA graphs of the 35B's longer MTP drafts could need more VRAM than was set aside for them (since 0.8.6); larger steps then
+  ran without graphs, more slowly. The default `reserve_mib` counts them.
+- The dense models' greedy output could change from run to run (since 0.8.5): `k_few` added its partial sums in the order its blocks
+  finished. They are added in a fixed order.
+
 ## [0.8.6] - 2026-12-07
 
 ### Changed
