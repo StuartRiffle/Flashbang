@@ -7,19 +7,19 @@ streams, writing code, and the prompt speed of one stream. Measured with Flashba
 
 | streams | DFlash2 | MTP | no speculation |
 |---|---|---|---|
-| 1 | 296.8 | 261.5 | 132.7 |
-| 2 | 203.2 | 198.7 | 127.7 |
-| 4 | 125.8 | 137.2 | 108.7 |
-| 8 | 81.4 | 80.4 | 82.5 |
+| 1 | 300.8 | 275.6 | 122.6 |
+| 2 | 198.4 | 180.9 | 101.6 |
+| 4 | 140.5 | 140.3 | 88.7 |
+| 8 | 73.2 | 81.4 | 69.6 |
 
 ## Qwen 3.8 Flash Next Q3 (`qwen-3.8-flash-next-q3-4090-3090.png`)
 
 | streams | MTP | no speculation |
 |---|---|---|
-| 1 | 107.8 | 68.3 |
-| 2 | 82.0 | 57.4 |
-| 4 | 53.4 | 46.6 |
-| 8 | 33.6 | 33.0 |
+| 1 | 111.6 | 69.2 |
+| 2 | 89.6 | 62.3 |
+| 4 | 60.4 | 50.4 |
+| 8 | 38.8 | 36.7 |
 
 ## Qwen 3.8 27B Q4 (`qwen-3.8-27b-q4-4090-3090.png`)
 
@@ -38,8 +38,8 @@ streams, writing code, and the prompt speed of one stream. Measured with Flashba
 | Qwen 3.8 Flash Next Q3 | 1026 | 18.75, 21.28, 19.10 s |
 | Qwen 3.8 27B Q4 | 1627 | 12.40, 12.36, 12.51 s |
 
-Three prompts of about 20K tokens (64,000 characters each of `rt/qfn.h` and `rt/main.cpp`), one at a time, in the MTP runs above:
-the prompts' tokens over the time from the request to the first token.
+Three prompts of about 20K tokens (64,000 characters each of `rt/qfn.h` and `rt/main.cpp`), one at a time, with MTP and a 160K
+context (Settings): the prompts' tokens over the time from the request to the first token.
 
 ## Setup
 
@@ -47,14 +47,24 @@ the prompts' tokens over the time from the request to the first token.
   Windows 10, NVIDIA driver 617.42.
 - **Flashbang**: 0.8.8, the engine (`rt/flashbang.exe`) behind the front end (`fe/flashbang-desktop.exe`), as an installed copy
   runs it.
-- **Experts** on the GPUs: all of the 35B's 10240; of Flash Next's 24576, 14274 with MTP and 16491 without speculation. The CPU
+- **Experts** on the GPUs: all of the 35B's 10240; of Flash Next's 24576, 14626 with MTP and 16815 without speculation. The CPU
   computes the others.
 
 ## Settings
 
-Every line: `--gpus 0,1 --context 163840 --kv-format e4m3 --slots 8 --vision 0 --kv-dram-mib 0 --kv-disk-days 0 --preload wait` (8-bit KV
-cache; no prompt cache) and `--stats` with a scratch file. The 35B and Flash Next also `--ngram-dram-mib 10987` (the whole n-gram
-table in RAM), Flash Next `--split 22 --vram-limit-mib 20288,22464 --reserve-mib 1088,640`.
+Every line: `--gpus 0,1 --kv-format e4m3 --slots 8 --vision 0 --kv-dram-mib 0 --kv-disk-days 0 --preload wait` (8-bit KV cache; no
+prompt cache) and `--stats` with a scratch file. The 35B and Flash Next also `--ngram-dram-mib 10987` (the whole n-gram table in RAM).
+
+- The 35B: `--context 131072 --kv-pages 1024 --head-gpu 0 --reserve-mib 640,256` and `--split 11` (MTP 14): the first 11 layers on the
+  3090, the others, the head and the drafter on the 4090. This favors one stream with drafts. The automatic split (23 layers on the
+  4090, the others, the head and the drafter on the 3090) is faster with 8 streams of DFlash2 (81 tok/s each) and without speculation
+  (133, 128, 109 and 83 tok/s at 1, 2, 4 and 8 streams; both with a 160K context).
+- Flash Next: `--context 131072 --kv-pages 1024 --head-gpu 0 --split 25 --vram-limit-mib 20288,22464 --reserve-mib 1088,640`, with MTP
+  also `--mtp-q8 1 --mtp-head-q4 1`.
+- The 27B: `--context 163840`.
+- Prefill: `--context 163840`, the 35B and the 27B with the automatic split, Flash Next with `--split 22` and the limits above.
+
+The drafters:
 
 - DFlash2: `--dflash 1`, up to 7 drafts a step. Flash Next's package has no DFlash2 drafter.
 - MTP: up to 3 drafts a step, the 27B's default; `--mtp-depth 3` for the 35B and Flash Next.
@@ -81,19 +91,19 @@ Qwen 4 35B A3B Q4:
 
 | streams | DFlash2 | MTP | no speculation |
 |---|---|---|---|
-| 1 | 343.0, 271.5, 281.3, 304.5, 273.2, 307.4 | 281.4, 261.4, 255.9, 265.4, 238.1, 267.1 | 132.7, 132.8, 132.8, 132.4, 132.7, 132.7 |
-| 2 | 190.1, 203.1, 216.3 | 201.7, 201.4, 193.2 | 127.9, 127.6, 127.6 |
-| 4 | 124.5, 127.0 | 139.3, 135.2 | 109.1, 108.2 |
-| 8 | 81.6, 81.1 | 80.7, 80.0 | 82.9, 82.0 |
+| 1 | 300.6, 310.1, 292.1, 287.7, 320.5, 294.0 | 261.1, 285.1, 282.4, 282.4, 266.3, 276.2 | 123.5, 122.0, 123.8, 120.9 |
+| 2 | 202.7, 210.4, 182.0 | 179.2, 188.9, 174.5 | 101.7, 101.6 |
+| 4 | 147.5, 133.4 | 145.4, 135.3 | 89.1, 88.3 |
+| 8 | 73.4, 72.9 | 82.4, 80.3 | 70.9, 68.3 |
 
 Qwen 3.8 Flash Next Q3:
 
 | streams | MTP | no speculation |
 |---|---|---|
-| 1 | 123.9, 126.6, 92.8, 110.3, 89.9, 103.4 | 69.0, 71.7, 67.1, 64.8, 67.9, 69.3 |
-| 2 | 94.2, 78.3, 73.4 | 59.6, 56.4, 56.2 |
-| 4 | 53.5, 53.2 | 47.0, 46.1 |
-| 8 | 34.7, 32.4 | 34.2, 31.9 |
+| 1 | 130.2, 127.9, 101.6, 113.7, 91.8, 104.5 | 69.8, 75.4, 67.1, 66.9, 68.6, 67.6 |
+| 2 | 100.1, 87.0, 81.7 | 65.0, 60.2, 61.6 |
+| 4 | 61.5, 59.4 | 50.7, 50.0 |
+| 8 | 39.8, 37.7 | 37.3, 36.1 |
 
 Qwen 3.8 27B Q4:
 
@@ -105,3 +115,11 @@ Qwen 3.8 27B Q4:
 | 8 | 98.0, 108.8 | 85.1, 91.9 | 34.9 |
 
 With drafts the rate varies with the prompt: how often the drafts stand.
+
+Three lines ran further rounds, on prompts the 27B's did not have. They are not in the charts:
+
+| | 1 stream | 2 | 4 |
+|---|---|---|---|
+| 35B, DFlash2 | 354.1, 304.1, 281.9, 243.5, 271.5, 498.8 | 219.8 | 149.2 |
+| 35B, MTP | 291.2, 266.3, 273.6, 244.1, 279.4, 475.0 | 182.7 | 138.8 |
+| Flash Next, MTP | 121.0, 93.9, 121.9, 111.1, 111.5, 145.3 | 87.3 | 70.0 |

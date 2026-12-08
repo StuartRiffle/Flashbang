@@ -42,8 +42,8 @@ The following models are supported. Weights are on Hugging Face, with a range of
 ## Performance
 
 Flashbang on a 128GB workstation with a 4090 and a 3090 (at 300W), using 44GB VRAM, was measured running:
-- Qwen 3.8 Flash Next (Q3) at **108 tok/s**
-- Qwen 4 35B A3B (Q4) at **297 tok/s**
+- Qwen 3.8 Flash Next (Q3) at **112 tok/s**
+- Qwen 4 35B A3B (Q4) at **301 tok/s**
 - Qwen 27B (Q4) at **126 tok/s**
 
 ![Model timings](./misc/timing-charts.png)
