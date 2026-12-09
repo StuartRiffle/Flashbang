@@ -115,11 +115,13 @@ impl Test {
         );
         let mut jobs = JoinSet::new();
         let mut ids = Vec::new();
+        // Inkling's template has no thinking switch: its least effort
+        let inkling = session.tokens.kind == crate::vision::Kind::Inkling;
         for index in 0..streams {
             let prompt = session.tokens.render(json!([
                 {"role":"system","content":"Write a long, detailed story in plain paragraphs. Keep introducing new events and characters."},
                 {"role":"user","content":format!("Tell a story about {} in village number {}. Begin at dawn and describe the whole day.",topics[index%topics.len()],index)}
-            ]), [("enable_thinking".into(),json!(false))].into_iter().collect())
+            ]), [("enable_thinking".into(),json!(false))].into_iter().chain(inkling.then(|| ("reasoning_effort".into(), json!("none")))).collect())
                 .map_err(|e| ApiError::bad(e.to_string(), ""))?;
             let prompt = session
                 .tokens

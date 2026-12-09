@@ -1,8 +1,9 @@
 # Timing charts on an RTX 4090 and an RTX 3090: how they were measured
 
-The data behind `timing-charts.png`, which joins the four charts named below: decode speed per stream with 1 to 8 concurrent
-streams, writing code, and the prompt speed of one stream. Measured with Flashbang 0.8.8 on 2026-12-08, Flash Next's
-DFlash2 line with 0.8.9, whose engine runs the other lines as 0.8.8's does. Tokens per second.
+The data behind `timing-charts.png`, which joins four of the charts named below, and Inkling 2 Mini's chart: decode speed per
+stream with 1 to 8 concurrent streams (the 27B and Inkling to 32), writing code, and the prompt speed of one stream. Measured
+with Flashbang 0.8.8 on 2026-12-08; Flash Next's DFlash2 line with 0.8.9, Inkling and the 27B's 16 and 32 streams with 0.9.0,
+whose engines run the other lines as 0.8.8's does. Tokens per second.
 
 ## Qwen 4 35B A3B Q4 (`qwen-4-35b-a3b-q4-4090-3090.png`)
 
@@ -30,6 +31,24 @@ DFlash2 line with 0.8.9, whose engine runs the other lines as 0.8.8's does. Toke
 | 2 | 125.6 | 96.3 | 37.1 |
 | 4 | 113.0 | 92.2 | 36.3 |
 | 8 | 103.4 | 88.5 | 34.9 |
+| 16 | 63.9 | 52.3 | 32.8 |
+| 32 | 28.6 | 44.0 | 28.7 |
+
+16 and 32 streams with 32 slots, where 8 streams ran at 103.4, 86.4 and 34.9. At 32 streams DFlash2 drafts little and runs as
+fast as without speculation.
+
+## Inkling 2 Mini Q4 (`inkling-2-mini-q4-4090-3090.png`, not in `timing-charts.png`)
+
+| streams | DSpark | no speculation |
+|---|---|---|
+| 1 | 160.1 | 98.0 |
+| 2 | 130.5 | 82.0 |
+| 4 | 87.6 | 63.9 |
+| 8 | 47.7 | 45.4 |
+| 16 | 30.9 | 29.8 |
+| 32 | 17.7 | 17.9 |
+
+From 16 streams on DSpark drafts little.
 
 ## Prefill (`prefill-4090-3090.png`)
 
@@ -46,9 +65,9 @@ context (Settings): the prompts' tokens over the time from the request to the fi
 
 - **Machine**: RTX 4090 (450 W, about 1.7 GB in use by the desktop), RTX 3090 (power limit 300 W), Ryzen 9 5950X, 128 GB DDR4,
   Windows 10, NVIDIA driver 617.42.
-- **Flashbang**: 0.8.8 (Flash Next's DFlash2 0.8.9), the engine (`rt/flashbang.exe`) behind the front end (`fe/flashbang-desktop.exe`), as an installed copy
+- **Flashbang**: 0.8.8 (Flash Next's DFlash2 0.8.9; Inkling and the 27B's 16 and 32 streams 0.9.0), the engine (`rt/flashbang.exe`) behind the front end (`fe/flashbang-desktop.exe`), as an installed copy
   runs it.
-- **Experts** on the GPUs: all of the 35B's 10240; of Flash Next's 24576, 15184 with DFlash2, 14626 with MTP and 16815 without
+- **Experts** on the GPUs: all of the 35B's 10240 and of Inkling's 3072; of Flash Next's 24576, 15184 with DFlash2, 14626 with MTP and 16815 without
   speculation. The CPU computes the others.
 
 ## Settings
@@ -62,7 +81,8 @@ prompt cache) and `--stats` with a scratch file. The 35B and Flash Next also `--
   (133, 128, 109 and 83 tok/s at 1, 2, 4 and 8 streams; both with a 160K context).
 - Flash Next: `--context 131072 --kv-pages 1024 --head-gpu 0 --split 25 --vram-limit-mib 20288,22464 --reserve-mib 1088,640`, with MTP
   also `--mtp-q8 1 --mtp-head-q4 1`.
-- The 27B: `--context 163840`.
+- The 27B: `--context 163840`, at 16 and 32 streams (and the 8 they are held against) `--slots 32`.
+- Inkling: `--context 163840 --slots 32`. Its KV cache is 16-bit whatever `--kv-format` says.
 - Prefill: `--context 163840`, the 35B and the 27B with the automatic split, Flash Next with `--split 22` and the limits above.
 
 The drafters:
@@ -70,10 +90,11 @@ The drafters:
 - DFlash2: `--dflash 1`, up to 7 drafts a step. Flash Next's is incoai's `Qwen3.8-Flash-Next-DFlash2` (revision `a22a1744`),
   converted by `tool/dflash_pack.py --quant q8_0` (its matrices Q8_0, the selector's codebooks bf16; 725 MiB on the GPU).
 - MTP: `--dflash 0`, up to 3 drafts a step, the 27B's default; `--mtp-depth 3` for the 35B and Flash Next.
+- DSpark: Inkling's drafter in its packages (Unsloth's Q8_0 GGUF of the original), up to 7 drafts a step.
 - No speculation: `--mtp 0 --copy-drafts 0`.
 
 ```
-flashbang-desktop --no-tray --port 11499 --model <35b-q4 | qfn-q3 | 27b-q4> -- <the settings above>
+flashbang-desktop --no-tray --port 11499 --model <35b-q4 | qfn-q3 | 27b-q4 | ink-q4> -- <the settings above>
 python tool/bench_api.py --url http://127.0.0.1:11499 --n <streams> --rounds <rounds> --max-tokens 512
 ```
 
@@ -83,7 +104,7 @@ python tool/bench_api.py --url http://127.0.0.1:11499 --n <streams> --rounds <ro
    Flash Next starts with the expert statistics of a machine in use, the 35B without any.
 2. Send N requests at once and wait for all of them; a round is N requests, the next round takes the next N prompts.
 3. The requests are `tool/coding_prompts.py`'s (an excerpt of one of the repository's files and a task), about 1.3K prompt tokens
-   each, 512 generated tokens, greedy (`temperature 0`), thinking off, streamed. A random tag leads every round's prompts.
+   each (1.6K with Inkling's tokenizer), 512 generated tokens, greedy (`temperature 0`), thinking off, streamed. A random tag leads every round's prompts.
 4. A round's rate is the mean of its streams' rates from the last stream's first token to the first full reply's end, a stream that
    ends early counted up to its end; a point is the mean of its rounds. Prompt processing is not in it.
 
@@ -115,6 +136,21 @@ Qwen 3.8 27B Q4:
 | 2 | 117.9, 147.3, 118.9, 109.1, 144.7, 115.6 | 87.3, 107.0, 94.5 | 37.1 |
 | 4 | 113.5, 112.5 | 89.9, 94.4 | 36.3 |
 | 8 | 98.0, 108.8 | 85.1, 91.9 | 34.9 |
+| 16 | 66.9, 60.8 | 52.2, 52.4 | 32.7, 32.8 |
+| 32 | 28.5, 28.6 | 43.6, 44.3 | 28.8, 28.6 |
+
+8 streams with 32 slots: 98.2, 108.6 (DFlash2), 82.2, 90.6 (MTP), 34.8, 35.1 (no speculation).
+
+Inkling 2 Mini Q4:
+
+| streams | DSpark | no speculation |
+|---|---|---|
+| 1 | 148.6, 156.7, 205.5, 132.4, 149.1, 168.0 | 98.4, 97.3, 98.1, 98.0, 98.3, 97.6 |
+| 2 | 124.3, 116.0, 151.1 | 82.9, 79.6, 83.5 |
+| 4 | 88.0, 87.2 | 64.0, 63.7 |
+| 8 | 47.4, 48.0 | 45.3, 45.5 |
+| 16 | 30.5, 31.4 | 30.0, 29.6 |
+| 32 | 17.6, 17.7 | 17.8, 17.9 |
 
 With drafts the rate varies with the prompt: how often the drafts stand.
 

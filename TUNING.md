@@ -225,6 +225,21 @@ python tool\load.py --n 16                                        the same throu
   stream ran 29 - 34 tok/s without drafts at the default `mtp_expert_mib 1024` (292 of its 384 experts on the CPU,
   the draft pass too dear for the gate) and 43 - 49 tok/s with `mtp_expert_mib -1` once drafting turned on (about
   34 drafts a second, half standing). Under load the gate keeps drafts off either way.
+- **DSpark** (Inkling): the packages' drafter (the original, Unsloth's Q8_0 GGUF) against two retrained ones, intuit's
+  (`intuit/Inkling-2-Mini-dspark`, revision `826a1be5`) and algr-net's fine-tune of it for long contexts
+  (`algr-net/Inkling-2-Mini-dspark-long-algr`, `10978b0f`), each converted by `tool/dspark_pack.py` (which makes the
+  original into Unsloth's GGUF but a few `ctx_mix` values within an ulp). Q4 on a 4090 + 3090 through the front end (160K
+  context, `--kv-format e4m3 --slots 8 --vision 0`; code and stories `tool/bench_api.py`, 512 greedy tokens, 6 rounds, 2 at 4
+  streams; thinking: 6 coding prompts, 1536 tokens at the default sampling with a seed; then three prompts of about 24K tokens,
+  384 greedy tokens each, the mean of their rates), tok/s a stream, two passes in opposite order:
+
+  | drafter | code, 1 stream | code, 4 | stories | thinking | after 24K tokens |
+  |---|---|---|---|---|---|
+  | the packages' | 170.4 / 163.1 | 92.0 / 87.9 | 138.9 / 138.7 | 232.1 / 230.1 | 138.7 / 142.3 |
+  | intuit's | 170.4 / 153.1 | 87.5 / 79.5 | 152.8 / 148.7 | 206.9 / 207.0 | 133.0 / 128.7 |
+  | algr-net's | 158.1 | 87.1 | 146.9 | 194.3 | 130.3 |
+
+  Intuit's was faster on stories alone; thinking ran slower on each of the six prompts.
 - **DFlash2** (`dflash`; on by default for Flash Next alone). The 35B's: `tool/dflash_ref.py` over a dump of one greedy coding prompt (Q2, 128 blocks): the
   engine's drafts are the reference's up to the first difference in 99% of blocks for the first and 88% for all seven
   (their probabilities within 0.008 on average), and the sequence keeps 3.7 of each block's 7, the same with the bf16
