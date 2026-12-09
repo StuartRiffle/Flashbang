@@ -51,7 +51,16 @@ template <class S> __global__ void k_tap(const float4* x, float* taps, int k, in
         return;
 
     const size_t t = i / (D / 4), c = i % (D / 4);
-    ((float4*)(taps + (t * NT + k) * D))[c] = x[i];
+    float4 v = x[t * S::TB * (D / 4) + c];
+    if constexpr (S::TB > 1) {
+        for (int b = 1; b < S::TB; b++) {
+            const float4 w = x[(t * S::TB + b) * (D / 4) + c];
+            v = make_float4(v.x + w.x, v.y + w.y, v.z + w.z, v.w + w.w);
+        }
+        constexpr float f = 1.0f / S::TB;
+        v = make_float4(v.x * f, v.y * f, v.z * f, v.w * f);
+    }
+    ((float4*)(taps + (t * NT + k) * D))[c] = v;
 }
 
 // a block of 2 NKV warps a row and layer: K's heads normed and rotated, V's as they are
@@ -439,6 +448,7 @@ template <class S> void df_swiglu(const float* gu, float* h, int n, cudaStream_t
     template void df_qk<S>(float*, const float*, const float*, float, float, int, const Meta*, cudaStream_t);                      \
     template void df_attn<S>(const float*, const void*, int, float*, int, const Meta*, float*, cudaStream_t);                      \
     template void df_swiglu<S>(const float*, float*, int, cudaStream_t);
+DF_OPS(Flash)
 DF_OPS(A3B)
 DF_OPS(D27)
 

@@ -6,6 +6,28 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- Flash Next drafts with DFlash2 by default: incoai's 5-layer block drafter (Apache-2.0) over the model's hidden states, in the
+  new packages (725 MiB). It drafts 7 tokens a step in place of the MTP layer, and a step verifies as many as pay for their rows. The
+  Q3 on a 4090 + 3090 writes code at 132 / 107 / 67 / 38 tok/s a stream at 1 / 2 / 4 / 8 streams instead of 112 / 90 / 60 / 39 with
+  3 MTP drafts, stories at 113 instead of 104 and, with thinking on, code at 84 instead of 79 (one stream; `misc/timing-charts.md`,
+  TUNING.md). On one 3090 code runs at 55 tok/s instead of 45 with one MTP draft, the default until now, and with its VRAM limited
+  to 15300 / 11300 MiB at 35 / 24 instead of 31 / 19. Long prompts read about 5% slower there (20K tokens in 76 s instead of 72).
+  As with several MTP drafts a step, greedy text can differ from run to run where two tokens are nearly tied. A package from before
+  0.8.9 has no drafter and keeps drafting with its MTP layer.
+
+### Changed
+
+- `dflash` is `auto`, `0` or `1`. Auto, the new default: on for Flash Next, off for the 35B and the 27B, as before.
+
+### Fixed
+
+- Flash Next's Q4 computed the last row of some steps from partly stale inputs, those whose rows are 2 more than a multiple of 4:
+  one stream verifying one MTP draft, two streams in one step, a prompt's chunk of such a length (since 0.8.4 at least). With 2 rows a
+  step it agreed with 160 of the goldens' 200 tokens (`--mode test --batch 2 --waves 1`), now with 196. The other quants and models
+  were not affected.
+
 ## [0.8.8] - 2026-12-08
 
 ### Changed

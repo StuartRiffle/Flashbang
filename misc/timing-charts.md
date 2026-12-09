@@ -69,7 +69,7 @@ The drafters:
 
 - DFlash2: `--dflash 1`, up to 7 drafts a step. Flash Next's is incoai's `Qwen3.8-Flash-Next-DFlash2` (revision `a22a1744`),
   converted by `tool/dflash_pack.py --quant q8_0` (its matrices Q8_0, the selector's codebooks bf16; 725 MiB on the GPU).
-- MTP: up to 3 drafts a step, the 27B's default; `--mtp-depth 3` for the 35B and Flash Next.
+- MTP: `--dflash 0`, up to 3 drafts a step, the 27B's default; `--mtp-depth 3` for the 35B and Flash Next.
 - No speculation: `--mtp 0 --copy-drafts 0`.
 
 ```

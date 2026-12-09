@@ -225,7 +225,7 @@ python tool\load.py --n 16                                        the same throu
   stream ran 29 - 34 tok/s without drafts at the default `mtp_expert_mib 1024` (292 of its 384 experts on the CPU,
   the draft pass too dear for the gate) and 43 - 49 tok/s with `mtp_expert_mib -1` once drafting turned on (about
   34 drafts a second, half standing). Under load the gate keeps drafts off either way.
-- **DFlash2** (the 35B, `dflash`): `tool/dflash_ref.py` over a dump of one greedy coding prompt (Q2, 128 blocks): the
+- **DFlash2** (`dflash`; on by default for Flash Next alone). The 35B's: `tool/dflash_ref.py` over a dump of one greedy coding prompt (Q2, 128 blocks): the
   engine's drafts are the reference's up to the first difference in 99% of blocks for the first and 88% for all seven
   (their probabilities within 0.008 on average), and the sequence keeps 3.7 of each block's 7, the same with the bf16
   drafter as with the packages' Q8_0. A draft pass costs about 1.1 ms on a 4090 (Nsight: the lm head's candidates
@@ -256,6 +256,19 @@ python tool\load.py --n 16                                        the same throu
   69.9 / 62.1 / 49.0. On code `mtp_min_p` 0.05 to 0.3 was within noise at 1 and 4 streams; at 8, 0.1 ran 53.7 and 0.2 55.5.
   Choosing its drafts by the measured time of each row count ran 8 streams 11% faster than a line (a + b rows) did, and
   within noise at 1 and 4 (before `k_few`).
+  Flash Next's (`tool/dflash_ref.py` over dumps of the Q3 with `--waves 1`: in 141 blocks of greedy code the engine's drafts are
+  the reference's in all of them for the first and 95% for all seven; 3.6 of 7 kept, thinking 2.0, stories 1.2) is faster than its
+  MTP layer at `mtp_depth 3` on each of them. The Q3 through the front end on a 4090 + 3090 with the settings of
+  `misc/timing-charts.md`, tok/s a stream: code 132.1 / 107.2 / 67.0 / 37.7 against 111.6 / 89.6 / 60.4 / 38.8 at 1 / 2 / 4 / 8
+  streams; stories 113.1 / 72.7 against 104.4 / 67.5 at 1 / 4; one stream of code with thinking on and the default sampling (6 x
+  1536 tokens) 83.9 against 79.4. On the 3090 alone (300 W, 128K context, KV in e4m3, 8 slots, no vision) one stream of code ran
+  at 55.3 against 45.5 with MTP at depth 1 (its default), 8 streams at 12.8 against 13.1. With the default context, slots, KV and
+  vision and `--vram-limit-mib` 7400 / 11300 / 15300 on it, one stream of code ran at 21.7 / 23.9 / 35.1 against 16.4 / 19.3 / 30.9
+  and 4 at 8.3 / 10.4 / 15.9 against 7.6 / 10.0 / 14.9 (one run each; at 7400 there were 2 slots, and the engine took 8522 and
+  9040 MiB), so it is the default at every size. Prompts read about 5% slower with it: three of 20K tokens on the 3090 (160K context)
+  took 72.4 / 79.7 / 74.5 s against 68.9 / 75.4 / 71.3. `mtp_min_p` 0.1 and 0.35 were 3% slower than 0.2 on two GPUs, within noise.
+  san-digital's fine-tune of it (for blocks of 16) kept as many of 7 drafts on code (3.62 against 3.58) and thinking (1.94, 1.96),
+  fewer on stories (1.02, 1.20).
 - **Copied drafts** (`copy_drafts`, Flash Next and the 35B, with MTP): one stream, `bench --streams 1 --gen 512
   --preload wait --promote 0` (greedy, thinking off) over 6 prompts of about 1.3K tokens (`tool/coding_prompts.py`: a
   source excerpt and a task, either the complete updated code, edits, or new code beside it), each prompt with

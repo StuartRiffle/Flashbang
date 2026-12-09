@@ -138,12 +138,13 @@ struct Config {
         add("mtp", "1", "restart", "Model and server", "bool", "",
             "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth) or its DSpark drafter (a block of "
             "up to 5 a step for DeepSeek, 7 for Inkling), verified in the next step");
-        add("dflash", "0", "restart", "Model and server", "bool", "",
-            "Qwen4 35B A3B and Qwen3.8 27B: draft with the package's DFlash2 drafter (RadixArk's, z-lab's: 5 layers over the "
-            "model's hidden states, a block of 7 drafts a step; on the last GPU 514 MiB and an 11 MiB context ring per drafting "
-            "slot, the 27B's 1.25 GiB and 45 MiB) instead of its MTP layer; a step verifies those whose chance to stand (and "
-            "every one before them) pays for its rows, up to mtp_depth (faster than MTP writing code greedily, not prose; the "
-            "35B's slower thinking or sampling: TUNING.md)");
+        add("dflash", "auto", "restart", "Model and server", "choice", "auto,0,1",
+            "Qwen3.8 Flash Next, Qwen4 35B A3B and Qwen3.8 27B: draft with the package's DFlash2 drafter (incoai's, RadixArk's, "
+            "z-lab's: 5 layers over the model's hidden states, a block of 7 drafts a step; on the last GPU 725 MiB and a 45 MiB "
+            "context ring per drafting slot, the 35B's 514 and 11 MiB, the 27B's 1.25 GiB and 45 MiB) instead of its MTP layer; a "
+            "step verifies those whose chance to stand (and every one before them) pays for its rows, up to mtp_depth (auto: Flash "
+            "Next's, faster than MTP up to 4 streams; the others' are faster writing code greedily, not prose, and the 35B's slower "
+            "thinking or sampling: TUNING.md)");
         add("mtp_streams", "0", "drain", "Model and server", "int", "",
             "drafts only while at most this many streams run (QFN's and DeepSeek's drafts pay at light load; under load their GPUs are "
             "better used without), and that many slots keep what undoes a rejected draft: QFN's a second state buffer, a dense "

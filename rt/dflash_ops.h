@@ -12,9 +12,10 @@ constexpr int RING = WIN + MT;   // context positions a slot keeps per layer: th
 constexpr int NDM = MS / BS;     // draft blocks a step
 constexpr int SPLIT = 16;        // the attention's key splits over the step's blocks
 
-// a drafter's shape: its width (the target's), q heads over KV heads, SwiGLU, whether a block's rows see only those before
-template <int D_, int NH_, int NKV_, int FF_, bool CAUSAL_> struct Shape {
-    static constexpr int D = D_, NH = NH_, NKV = NKV_, FF = FF_;
+// a drafter's shape: its width (the target's), q heads over KV heads, SwiGLU, whether a block's rows see only those before,
+// the branches of a tapped row (their mean is the tap)
+template <int D_, int NH_, int NKV_, int FF_, bool CAUSAL_, int TB_ = 1> struct Shape {
+    static constexpr int D = D_, NH = NH_, NKV = NKV_, FF = FF_, TB = TB_;
     static constexpr bool CAUSAL = CAUSAL_;
     static constexpr int G = NH / NKV;                              // q heads a KV head
     static constexpr int QKV = (NH + 2 * NKV) * HD;                 // a block row's q | k | v
@@ -23,11 +24,12 @@ template <int D_, int NH_, int NKV_, int FF_, bool CAUSAL_> struct Shape {
     static constexpr int PART = NDM * (NH / 4) * SPLIT * 32 * (HD + 2);   // the attention's scratch, floats
     static constexpr size_t RB = (size_t)NL * RING * 2 * KVW * 2;   // a slot's context ring, bytes
 };
-using A3B = Shape<2048, 16, 2, 6144, true>;     // RadixArk's for Qwen4 35B A3B
-using D27 = Shape<5120, 32, 8, 17408, false>;   // z-lab's for Qwen3.8 27B
+using Flash = Shape<2560, 32, 8, 7680, false, 4>;   // incoai's for Qwen3.8 Flash Next
+using A3B = Shape<2048, 16, 2, 6144, true>;         // RadixArk's for Qwen4 35B A3B
+using D27 = Shape<5120, 32, 8, 17408, false>;       // z-lab's for Qwen3.8 27B
 }
 
-// x (T rows of D) into the taps' slot k: taps[t][k] (rows of NT D)
+// x (T rows of TB branches of D), the branches' mean, into the taps' slot k: taps[t][k] (rows of NT D)
 template <class S> void df_tap(const float* x, float* taps, int k, int T, cudaStream_t st);
 // each layer's k_norm (HD floats)
 struct DfNorms {

@@ -1111,10 +1111,11 @@ int main(int argc, char** argv) {
         has_mtp = tc.model.load(mp, false, direct) && tc.model.hp.count("dflash.target_layers");
         printf("DSpark: %s\n", has_mtp ? mp.c_str() : ("no manifest at " + mp + ", drafts off").c_str());
     }
-    // the DFlash2 drafter (Qwen4 35B A3B's, Qwen3.8 27B's): its manifest joins the model's (on the last GPU, beside the
+    // the DFlash2 drafter (dfl::Flash, A3B, D27): its manifest joins the model's (on the last GPU, beside the
     // head), in place of the MTP layer; its shape must be the one rt/dflash.cu's kernels are for
     bool has_df = false;
-    if (A::qfn && cfg.b("mtp") && cfg.b("dflash") && mode != "kbench") {
+    const bool want_df = cfg.b("dflash") || (cfg.s("dflash") == "auto" && info == &qwen38_flash_next);
+    if (A::qfn && cfg.b("mtp") && want_df && mode != "kbench") {
         const string dp = fbr::model_part(manifest, "dflash");
         const bool got = tc.model.load(dp, false, direct);
         auto is = [&](const char* k, int64_t v) { return tc.model.hp.count(k) && tc.model.hpi(k) == v; };
@@ -1122,8 +1123,8 @@ int main(int argc, char** argv) {
             return (dense ? dn::D : A::D) == S::D && is("dflash2.width", S::D) && is("dflash2.heads", S::NH) && is("dflash2.kv_heads", S::NKV) &&
                    is("dflash2.ffn", S::FF) && (tc.model.hp.count("dflash2.causal") ? tc.model.hpi("dflash2.causal") : 1) == (int)S::CAUSAL;
         };
-        has_df = got && (dense ? fits(dfl::D27{}) : fits(dfl::A3B{})) && is("dflash2.layers", dfl::NL) && is("dflash2.head_dim", dfl::HD) &&
-                 is("dflash2.block_size", dfl::BS) && is("dflash2.window", dfl::WIN) && is("dflash2.conv_kernel", 2) &&
+        has_df = got && (dense ? fits(dfl::D27{}) : fits(dfl::Flash{}) || fits(dfl::A3B{})) && is("dflash2.layers", dfl::NL) &&
+                 is("dflash2.head_dim", dfl::HD) && is("dflash2.block_size", dfl::BS) && is("dflash2.window", dfl::WIN) && is("dflash2.conv_kernel", 2) &&
                  is("dflash2.conv_group", dfl::CG) && is("dflash2.selector_rank", dfl::RANK) && is("dflash2.selector_top_k", dfl::TOPK) &&
                  is("dflash2.vocab", dense ? dn::NV : A::NV) && tc.model.hp["dflash2.target_layers"].size() == dfl::NT;
         const string out = !has_df ? "dflash." : dense ? "blk." + to_string(dn::NL) + "." : "";
@@ -2361,7 +2362,7 @@ int main(int argc, char** argv) {
         const size_t oP = oC + ng * M::CW * 4;
         size_t rb = 0;                           // after them, a drafting slot's DFlash2 context ring
         if constexpr (requires(M * x) { x->df; })
-            rb = qfn::dflash ? std::is_same_v<M, dn::Model> ? dfl::D27::RB : dfl::A3B::RB : 0;
+            rb = qfn::dflash ? M::Df::RB : 0;
         for (M* m : st0) {
             if (!ps)
                 continue;

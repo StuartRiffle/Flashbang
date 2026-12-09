@@ -1,5 +1,5 @@
-# A DFlash2 drafter (a DFlash2DraftModel's safetensors and config.json: RadixArk's for Qwen4 35B A3B, z-lab's for Qwen3.8
-# 27B) as a GGUF for a package's "dflash" group: the tensors renamed under "dflash.", q | k | v and gate | up joined into
+# A DFlash2 drafter (a DFlash2DraftModel's safetensors and config.json: incoai's for Qwen3.8 Flash Next, RadixArk's for Qwen4
+# 35B A3B, z-lab's for Qwen3.8 27B) as a GGUF for a package's "dflash" group: the tensors renamed under "dflash.", q | k | v and gate | up joined into
 # one matrix each (rows in that order), matrices as BF16 (--quant q8_0: Q8_0; --quants: as a llama.cpp GGUF of the same
 # drafter has them, Q8_0 where it has the joined ones in different types) but the selector's codebooks, whose rows the
 # engine reads as BF16, the norms and the convolutions' base kernels as F32, unchanged otherwise. The config becomes
