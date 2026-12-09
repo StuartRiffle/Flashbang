@@ -101,20 +101,22 @@ the text manifest (llama.cpp's `graph_mtp`): `R'_c = W_eh [RMSNorm(E[next]; enor
 branch, the same two sublayers with blk.40's weights (its experts, gate and up apart, placed with the dense weights on
 the last GPU while it drafts: `TensorCache::nextn`), the mixer `nextn.hc_head_*`.
 
-DFlash2 (the 35B's, in place of its MTP layer with `dflash`; the 27B's: section 2.2; the package's
-`dflash.manifest.txt`, RadixArk's `Qwen4-35B-A3B-Dflash2` as `tool/dflash_pack.py --quant q8_0` converts it: its matrices
-Q8_0, the selector's codebooks bf16; `rt/qfn.h` `Dflash`, `rt/dflash.cu`): 5 layers of 2048 (16 q heads over 2 KV heads of 128, RoPE 1e7 NeoX on all 128
-dims, a window of 2048 positions, SwiGLU 6144, plain RMSNorm, eps 1e-6) draft a block of 8 rows a pass:
+DFlash2 (`dflash`, in place of the MTP layer: Flash Next's by default, the 35B's when on; the 27B's: section 2.2; the package's
+`dflash.manifest.txt`, incoai's `Qwen3.8-Flash-Next-DFlash2` and RadixArk's `Qwen4-35B-A3B-Dflash2` as `tool/dflash_pack.py
+--quant q8_0` converts them: their matrices Q8_0, the selector's codebooks bf16; `rt/qfn.h` `Dflash`, `rt/dflash.cu`): 5 layers (heads of 128, RoPE NeoX on all 128
+dims, a window of 2048 positions, plain RMSNorm, eps 1e-6) draft a block of 8 rows a pass. The 35B's are 2048 wide (16 q heads
+over 2 KV heads, RoPE 1e7, SwiGLU 6144) and causal in the block, Flash Next's 2560 (32 over 8, RoPE 1e4, SwiGLU 7680) and not:
 
 ```
-every row of every step: taps x_20, x_24, x_28, x_32, x_36 (those layers' mixer inputs: their GR reads)
+every row of every step: 5 taps. The 35B: x_20, x_24, x_28, x_32, x_36 (those layers' mixer inputs: their GR reads)
+                         Flash Next: the mean of the residual's 4 branches ahead of layers 6, 16, 26, 36 and 46
   c = RMSNorm(W_fc [taps]; hidden_norm); per layer K = rope(RMSNorm_head(W_k c)), V = W_v c into the slot's ring
   (2048 + 256 positions: a step's rejected rows land outside the window until rows of later steps replace them)
 after sampling, for each sampled segment (P: the position after its last kept token, t: the token sampled there):
   r = [E[t], E[mask] x 7] at P .. P+7 (mask: token 248077; the model's embedding rows as they are)
   per layer: a = RMSNorm(r); D = W_dyn a: [side][tap][group of 16 channels]
              Conv_s(X)_i = (base_s,0 + D_i,s,0) X_i + (base_s,1 + D_i,s,1) X_i-1      (no X_-1: the block's row 0)
-             r += Conv_1(W_o Attn(q, k, v of Conv_0(a)))   row i over the context P+i-2047 .. P-1 and block rows 0 .. i
+             r += Conv_1(W_o Attn(q, k, v of Conv_0(a)))   row i over the context P+i-2047 .. P-1 and block rows 0 .. i (Flash Next: 0 .. 7)
              m = RMSNorm(r); D' = W_dyn' m; r += Conv'_1(W_down SwiGLU(W_gate|up Conv'_0(m)))
   h = RMSNorm(r); for i in 1..7: C_i = the best 16 of u_i = W_out h_i (the model's lm head); g_i = W_sel h_i (256)
      d_i = C_i[argmax_c u_i[C_i[c]] + Σ_r A[d_i-1][r] g_i[r] B[C_i[c]][r]], d_0 = t     (A, B: [vocab][256] codebooks)
@@ -299,8 +301,8 @@ line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte bou
 of whole rows named `<entry>.0+<entry>.1+..` on its line, since Hub scanners flag members over 10 GB; `--split-parts`
 rewrites an older package so), `mtp.manifest.txt` (Flash
 Next; DSF's DSpark drafter with its tensors under `mtp.`; the dense models' and the 35B's MTP layer is the text's nextn
-layer), `dflash.manifest.txt` (the 35B's and the 27B's DFlash2 drafters, converted from RadixArk's and z-lab's pinned
-safetensors by `tool/dflash_pack.py`), `vision.manifest.txt`, `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
+layer), `dflash.manifest.txt` (Flash Next's, the 35B's and the 27B's DFlash2 drafters, converted from incoai's, RadixArk's and
+z-lab's pinned safetensors by `tool/dflash_pack.py`), `vision.manifest.txt`, `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
 config (a recipe may bring its own assets), the base model's `LICENSE`, provenance. Each model's quants share its
 vision encoder and MTP layer; Flash Next's and the 35B's Q2 - Q4 each share their n-gram table (the GGUFs' second
 shard; the 35B's Q6 has its own, Q8_0). A GGUF's first shard also loads directly (`--model
@@ -464,7 +466,7 @@ loop:
   (its q | k | v before and after the convolution, its gates) to the slot's log, `mtp_depth` rows a GDN layer. The slot's
   next step first runs the rows that stood (`Seq::sbuf` of them) into the state, then its own. For the 27B a row of every
   layer is 3.8 MiB, where a state buffer is 77.6. A copy of the state (a snapshot, parking) runs them first (`settle`).
-- **DSpark** (DSF; Inkling's and the 35B's DFlash2 the same way, and copied drafts, section 2.1): every slot may draft
+- **DSpark** (DSF; Inkling's and QFN's DFlash2 the same way, and copied drafts, section 2.1): every slot may draft
   (DFlash2: the drafting slots), and the drafter's window latents (DFlash2: its context) run in every step, so a
   sequence never loses drafting. Its drafts come with their chances to stand (the confidence head's products;
   Inkling's, DFlash2's and copied drafts' calibrated; below `mtp_min_p` none is made). DFlash2 and copied drafts verify
@@ -592,7 +594,7 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
 - **Slots** (`slots`, 0: auto, 6.1): per stage the GDN states and conv tails of its layers, the n-gram history (QFN). A dense
   model has one buffer a slot, and an undo log (section 5) for each that may draft. QFN's slot s's first buffer: `s < nc ? nb s : s < n2 ? 2 s + nc (nb - 2) : s + n2 + nc (nb - 2)` (ops.h `sbuf_first`;
   n2 drafting slots, the first nc of them chain slots with nb = max(`mtp_depth`, `copy_drafts`) + 1, the rest 2).
-  With DFlash2 the last stage also keeps each drafting slot's context ring (bf16; the 35B's 11.25 MiB, the 27B's 45).
+  With DFlash2 the last stage also keeps each drafting slot's context ring (bf16; the 35B's 11.25 MiB, Flash Next's and the 27B's 45).
 - **KV pages** (`kv_pages`, 0: auto, 6.1; at least one full `context` whatever it says): 128 tokens, the same page
   numbers on every stage; a page holds that stage's attention layers' K/V rows, the MTP layer's rows, and QFN's
   indexer keys (`IPAGE` floats a layer). A sequence's page table travels in `Meta`. A free page that held tokens keeps

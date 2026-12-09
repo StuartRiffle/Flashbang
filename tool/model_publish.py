@@ -57,13 +57,14 @@ def card(model, recipes, ns):
     link = lambda r: "[{0}](https://huggingface.co/{0}) {1}".format(*source(r).split(" ", 1))
     rows = "\n".join(f"| {r['quant']} | `{r['name']}.flashbang.zip` | {link(r)} |" for r in recipes)
     mtp = {"dsf": " (a Q2_K DSpark drafter)", "ink": " (its Q8_0 DSpark drafter)"}.get(model, "")
-    drafter = ""   # a DFlash2 drafter's credit (RadixArk's for the 35B, z-lab's for the 27B)
+    drafter = ""   # a DFlash2 drafter's credit (incoai's for Flash Next, RadixArk's for the 35B, z-lab's for the 27B)
     if "dflash" in recipes[0]:
         d, s = recipes[0]["dflash"], SOURCES[recipes[0]["dflash"]["source"]]
         repo, rev = s["repo"].split("huggingface.co/")[1].rstrip("/").split("/resolve/")
         how = f"its matrices as in `{d['quants']['name']}`" if "quants" in d else "its matrices converted to Q8_0"
+        when = "by default from 0.8.9 on (`dflash`)" if model == "qfn" else "when `dflash` is on (MTP stays the default)"
         drafter = (f"\nThe packages also carry the DFlash2 drafter of [{repo}](https://huggingface.co/{repo}) (revision "
-                   f"`{rev[:8]}`), {how}; Flashbang drafts with it when `dflash` is on (MTP stays the default). Its license: {s['license']}.\n")
+                   f"`{rev[:8]}`), {how}; Flashbang drafts with it {when}. Its license: {s['license']}.\n")
     return f"""---
 {lic}
 base_model: {BASE[model]}

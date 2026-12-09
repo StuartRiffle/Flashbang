@@ -57,6 +57,13 @@
         "sha256": "a62b38a16c78fd807bbf28ca950dc96272b4f73909d95a15d31fa9d33a6eee14",
         "size": 1596806016
       },
+      "dflash": {
+        "name": "qwen3.8-flash-next-dflash2-q8.gguf",
+        "source": "dflash2_qfn",
+        "sha256": "4b048b58f6908a475a1512a5aa87b4a881934494a43a9a32e9a487604102b6d5",
+        "size": 760350880,
+        "quant": "q8_0"
+      },
       "license": {
         "url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/812d96e10a0dd82b69d749e68693698cf6c36daa/LICENSE",
         "name": "LICENSE",
@@ -94,6 +101,13 @@
         "name": "mtp-iq4_nl.gguf",
         "sha256": "a62b38a16c78fd807bbf28ca950dc96272b4f73909d95a15d31fa9d33a6eee14",
         "size": 1596806016
+      },
+      "dflash": {
+        "name": "qwen3.8-flash-next-dflash2-q8.gguf",
+        "source": "dflash2_qfn",
+        "sha256": "4b048b58f6908a475a1512a5aa87b4a881934494a43a9a32e9a487604102b6d5",
+        "size": 760350880,
+        "quant": "q8_0"
       },
       "license": {
         "url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/812d96e10a0dd82b69d749e68693698cf6c36daa/LICENSE",
@@ -144,6 +158,13 @@
         "name": "mtp-iq4_nl.gguf",
         "sha256": "a62b38a16c78fd807bbf28ca950dc96272b4f73909d95a15d31fa9d33a6eee14",
         "size": 1596806016
+      },
+      "dflash": {
+        "name": "qwen3.8-flash-next-dflash2-q8.gguf",
+        "source": "dflash2_qfn",
+        "sha256": "4b048b58f6908a475a1512a5aa87b4a881934494a43a9a32e9a487604102b6d5",
+        "size": 760350880,
+        "quant": "q8_0"
       },
       "license": {
         "url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/812d96e10a0dd82b69d749e68693698cf6c36daa/LICENSE",
@@ -1572,6 +1593,23 @@
         "sha256": "b933b44559879449b1baf2af8385c5c237347307e3fd452394870cb53e6eab6d"
       }
     ]
+  },
+  "dflash2_qfn": {
+    "repo": "https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/a22a1744e85c17364dcc54a6a420af7135d4c7f6/",
+    "source": "incoai/Qwen3.8-Flash-Next-DFlash2 model.safetensors (DFlash2DraftModel, BF16)",
+    "files": [
+      {
+        "name": "model.safetensors",
+        "sha256": "d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f",
+        "size": 1206140008
+      },
+      {
+        "name": "config.json",
+        "sha256": "2409575986f9ea24d455343eb469c0e6940def5edab1d1be503bb8eb4cc3b1b9",
+        "size": 1236
+      }
+    ],
+    "license": "Apache-2.0"
   },
   "dflash2_35b": {
     "repo": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7/",

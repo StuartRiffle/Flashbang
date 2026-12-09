@@ -374,8 +374,8 @@ struct Seg {
 // of BS rows after each drafting segment's last kept token: 5 layers over the ring and the block, the lm head's best TOPK
 // candidates of each position, the selector's walk through them
 template <class S> struct Dflash {
-    static constexpr int D = S::D, BS = dfl::BS, NT = dfl::NT, NDM = dfl::NDM;
-    static constexpr size_t T2 = TMAX + 2;
+    static constexpr int D = S::D, TB = S::TB, BS = dfl::BS, NT = dfl::NT, NDM = dfl::NDM;
+    static constexpr size_t T2 = TMAX + 2, RB = S::RB;
 
     struct Layer {
         Wt attn_norm, qkv, q_norm, k_norm, o, attn_base, attn_dyn;   // attention (q | k | v rows) and its convolution
@@ -509,7 +509,7 @@ template <class S> struct Dflash {
 
     // ---- GPU pieces
 
-    // layer l's tap, if it has one: the T rows x
+    // layer l's tap, if it has one: the T rows in (of TB branches)
     void tap(const float* in, int l, int T, cudaStream_t st) {
         for (int k = 0; k < NT; k++)
             if (tapped[k] == l)
@@ -976,7 +976,9 @@ template <class Sh> struct ModelT {
     Meta *mc = nullptr, *hmc = nullptr;   // a Meta per level after the first, and its host staging
     float *dprob = nullptr, *hdprob = nullptr;   // the draft head's probability of each draft (dids' layout)
 
-    Dflash<dfl::A3B> df;                                  // the DFlash2 drafter (dflash): taps the mixer inputs
+    // the DFlash2 drafter (dflash): the 35B's taps the mixer inputs, Flash Next's the residual ahead of the layer
+    using Df = Dflash<std::conditional_t<std::is_same_v<Sh, A3B>, dfl::A3B, dfl::Flash>>;
+    Df df;
     bool df_on() const { return dflash && l1 == NL; }   // this stage runs it
 
     // CUDA graphs of the GPU jobs for steps of up to graph_max tokens, built on first use per (job, T); kernel
@@ -1487,7 +1489,7 @@ template <class Sh> struct ModelT {
         const size_t T2 = TMAX + 2;
         const size_t head = last ? (LMAX + 2) * (size_t)NV + T2 * (D + 1) + 2 * LMAX * mtp_depth + LMAX * (2 * CCAP + 1) : 0;
         return (T2 * (DR + D * 3 + 3 * TOPK * NL) + head) * 4 + (last ? mtp_depth + 1 : 2) * sizeof(Meta) + (4u << 20) +
-               (dflash ? Dflash<dfl::A3B>::pinned_bytes(last) : 0);
+               (dflash ? Df::pinned_bytes(last) : 0);
     }
 
     // zero a slot's recurrent state, every buffer of a drafting slot (the KV cache needs no reset: attention reads
@@ -1569,7 +1571,7 @@ template <class Sh> struct ModelT {
             return;
         }
 
-        const int Mp = M == 1 && wt.K % 256 == 0 ? 1 : (M + 1) & ~1;   // cu_quant wants M * K % 256 == 0
+        const int Mp = M == 1 && wt.K % 256 == 0 ? 1 : wt.K % 128 ? (M + 3) & ~3 : (M + 1) & ~1;   // cu_quant: M K % 256 == 0 (K 320)
         if (!prev || fl(*prev) || prev->K != wt.K || cu_act(prev->type) != cu_act(wt.type))
             cu_quant(wt.type, X, Mp, wt.K, act);
 
@@ -1621,7 +1623,7 @@ template <class Sh> struct ModelT {
         Layer& lw = L[l];
         gr_read(lw.attn_hc, R, T, x, s1, st);
         if (dflash)
-            df.tap(x, l, T, st);   // the mixer's input
+            df.tap(Df::TB > 1 ? R : x, l, T, st);
         if (l % 4 == 3) {
             const int ai = l / 4 - att_before(l0);   // this stage's attention layer
             // graph branches: the queries, the KV rows, the indexer
@@ -2703,7 +2705,7 @@ template <class Sh> struct PipeT {
             if (l == m->l0 && l > 0) {
                 Model* src = &at(l - 1);
                 if (m->df_on())
-                    Dflash<dfl::A3B>::carry(s, *this, l, T, prev, fups);
+                    Model::Df::carry(s, *this, l, T, prev, fups);
                 const int rf = residual;
                 const size_t rb = (size_t)T * DR * (rf ? 2 : 4);
                 if (rf) {
@@ -2841,7 +2843,7 @@ template <class Sh> struct PipeT {
         Job* seed = nullptr;   // the DFlash2 drafter's context, behind the head
         auto df_seed = [&](Job* after) {
             if (h->df_on())
-                seed = Dflash<dfl::A3B>::seed_job(s, h, stages[0]->cpu, tok, T, NL * 8 + 1, after, fups);
+                seed = Model::Df::seed_job(s, h, stages[0]->cpu, tok, T, NL * 8 + 1, after, fups);
         };
 
         if (!nlog)
@@ -2916,7 +2918,7 @@ template <class Sh> struct PipeT {
         if (h->df_on()) {
             no_mtp();   // (the later step of a chain reads no state the drafts do)
             if (mtp)
-                Dflash<dfl::A3B>::draft_jobs(s, h, stages[0]->cpu, segs, NL * 8 + 1, smp, seed);
+                Model::Df::draft_jobs(s, h, stages[0]->cpu, segs, NL * 8 + 1, smp, seed);
             return s;
         }
 

@@ -3,27 +3,27 @@
     {
       "key": "qfn-q2",
       "file": "Qwen-3.8-Flash-Next-Q2.flashbang.zip",
-      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang/resolve/ed3b3dd51d64eee272554cf772706d919888a88d/Qwen-3.8-Flash-Next-Q2.flashbang.zip",
-      "size": 68958427786,
-      "sha256": "1030b9b5f65accedbc53c443032211c707bc4ebe65078f86887da165271a1cff",
+      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang/resolve/12f2ee732da5fcaf3c94eec3447e218e51dbdb3f/Qwen-3.8-Flash-Next-Q2.flashbang.zip",
+      "size": 69719268049,
+      "sha256": "ee2d3efba09dc502d6d02911e782a9095b24b5eb8f427d0ffc5f7ebd7bc0dddc",
       "core": 40117041600,
       "source": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF Qwen3.8-Flash-Next-GSQ-RCO-Q2_0"
     },
     {
       "key": "qfn-q3",
       "file": "Qwen-3.8-Flash-Next-Q3.flashbang.zip",
-      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang/resolve/7c285e7304cb64cad7294a0f8c88863c523e4834/Qwen-3.8-Flash-Next-Q3.flashbang.zip",
-      "size": 86152532064,
-      "sha256": "676569db655469b278feeb86aa1ac9ffad7202bf7ef10dff267fbf754b53feb8",
+      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang/resolve/3cfb97b561a0bda3ca1be181aae7ccdef1867237/Qwen-3.8-Flash-Next-Q3.flashbang.zip",
+      "size": 86913372327,
+      "sha256": "80b8f15b312887b775e288e3dc61d087f5ea22fab1170b78773e4a28b0ae8cd7",
       "core": 57310825920,
       "source": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S"
     },
     {
       "key": "qfn-q4",
       "file": "Qwen-3.8-Flash-Next-Q4.flashbang.zip",
-      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang/resolve/a9f5f75dc7c023c56642f21a59ddd4bc301bc464/Qwen-3.8-Flash-Next-Q4.flashbang.zip",
-      "size": 113869661011,
-      "sha256": "dd0481e561ae83582d9c1fd7bbdf193950980f961adef3edfa6f24b4bc7bd757",
+      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang/resolve/4f69f05d1c2319ebf25f9fe3c4fbe1b8eadb931b/Qwen-3.8-Flash-Next-Q4.flashbang.zip",
+      "size": 114630501274,
+      "sha256": "0e2e1181385c41438129a42d1c87ded4336a906a16dd0008390beaad491a72d9",
       "core": 85027817920,
       "source": "unsloth/Qwen3.8-Flash-Next-GGUF Qwen3.8-Flash-Next-UD-Q4_K_XL"
     },

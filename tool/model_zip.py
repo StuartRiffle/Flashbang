@@ -84,11 +84,11 @@ def dflash_gguf(dest, recipe):   # a DFlash2 drafter, converted from its pinned 
     s = SOURCES[recipe["source"]]
     for f in s["files"]:
         download(dict(url=s["repo"] + f["name"], size=f["size"], sha256=f["sha256"]), src / f["name"])
-    like = []
+    opt = ["--source", s["source"]] if "source" in s else []
     if "quants" in recipe:   # the matrices of a published GGUF of it
         q = recipe["quants"]
-        like = ["--quants", str(download(q, src / q["name"])), "--source", s["source"]]
-    subprocess.run([sys.executable, "-I", str(HERE / "dflash_pack.py"), "--src", str(src), "--out", str(dest), "--quant", recipe.get("quant", "bf16")] + like,
+        opt += ["--quants", str(download(q, src / q["name"]))]
+    subprocess.run([sys.executable, "-I", str(HERE / "dflash_pack.py"), "--src", str(src), "--out", str(dest), "--quant", recipe.get("quant", "bf16")] + opt,
                    check=True)
     if not matches(dest, recipe):
         raise ValueError("converted drafter differs from the known-good GGUF")

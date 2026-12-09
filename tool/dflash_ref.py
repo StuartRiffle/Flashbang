@@ -2,6 +2,7 @@
 # (FB_DFLASH_DUMP=<file>, rt/qfn.h): for each block the engine drafted (<file>.drafts), the same block from the dumped
 # taps of the positions before it, its drafts and their probabilities over the 16 candidates; how often they match the
 # engine's, and how many of each block's drafts the sequence's own tokens keep (greedy: what verification keeps).
+# Dump with --waves 1: several waves write a long prompt's chunks out of order.
 #   python -I tool/dflash_ref.py <package> <dump> [--drafter <dflash gguf>] [--blocks 200] [--save out.npz]
 # --drafter: the drafter's tensors from a GGUF of tool/dflash_pack.py instead of the package's dflash group
 import argparse, os, struct, zipfile
@@ -27,12 +28,13 @@ class Package:   # tensors of a stored ZIP's manifests, read in place
             for ln in self.z.read(man).decode("utf-8", "replace").splitlines():
                 p = ln.split()
                 if p and p[0] == "t":
-                    self.t[p[1]] = (Q[EXT.get(p[2], p[2].upper())], [int(v) for v in p[3:-1]], p[-1])
+                    self.t[p[1]] = (p[2], [int(v) for v in p[3:-1]], p[-1])
                 elif p and p[0] == "hp":
                     self.hp[p[1]] = p[2:]
 
     def data(self, name):
         qt, ne, ent = self.t[name]
+        qt = Q[EXT.get(qt, qt.upper())]
         zi = self.z.getinfo(ent)
         with open(self.path, "rb") as f:
             f.seek(zi.header_offset)
