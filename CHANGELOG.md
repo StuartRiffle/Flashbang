@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-08
+
 ### Added
 
 - `tool/dspark_pack.py` converts a DSpark checkpoint of Inkling 2 Mini into a GGUF laid out as llama.cpp's, to compare retrained
