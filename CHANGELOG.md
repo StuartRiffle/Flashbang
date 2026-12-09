@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.8.9] - 2026-12-08
+
 ### Added
 
 - Flash Next drafts with DFlash2 by default: incoai's 5-layer block drafter (Apache-2.0) over the model's hidden states, in the
