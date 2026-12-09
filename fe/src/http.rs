@@ -1245,12 +1245,16 @@ async fn test_query(State(app): State<Arc<App>>) -> Result<Json<Value>> {
         {"role":"system", "content":system},
         {"role":"user", "content":"Tell me a long story."}
     ]);
+    // Inkling's template has no thinking switch (its least effort: none) and ends before the model's turn, whose header
+    // the model writes itself: an opening without one is text outside any message, which it answers with babble.
+    let inkling = session.tokens.kind == vision::Kind::Inkling;
     let prompt = session
         .tokens
         .render(
             messages,
             [("enable_thinking".into(), json!(false))]
                 .into_iter()
+                .chain(inkling.then(|| ("reasoning_effort".into(), json!("none"))))
                 .collect(),
         )
         .map_err(|e| ApiError::bad(e.to_string(), ""))?;
@@ -1260,7 +1264,8 @@ async fn test_query(State(app): State<Arc<App>>) -> Result<Json<Value>> {
         .map_err(|e| ApiError::bad(e.to_string(), ""))?;
     if number > 0 {
         let opening = format!(
-            "Once upon a time, there was {}.",
+            "{}Once upon a time, there was {}.",
+            if inkling { "<|message_model|><|content_text|>" } else { "" },
             ideas[(number + 1) % ideas.len()]
         );
         // Keep the base prompt's tokens intact so later clicks reuse its snapshot.

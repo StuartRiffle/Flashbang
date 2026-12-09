@@ -6,6 +6,21 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- `tool/dspark_pack.py` converts a DSpark checkpoint of Inkling 2 Mini into a GGUF laid out as llama.cpp's, to compare retrained
+  drafters with the packages'. intuit's and algr-net's ran stories faster but code and thinking slower (TUNING.md), so the
+  packages keep theirs.
+
+### Fixed
+
+- Inkling 2 Mini answered some Test queries with babble (9 of 48 with the Q4): from the second click on, the story's opening came
+  after the prompt outside any message, since Inkling's template ends before the model's turn. It now opens the model's message (0
+  of 48). The Test query and the speed test also ask Inkling for its least thinking (`reasoning_effort` none; its template has no
+  `enable_thinking`). The sampling settings were not the cause: Inkling's defaults are temperature 1 (its model card's), top_p
+  0.95, top_k 20 and no penalties.
+- `fe\build.bat` stops when it cannot copy the new front end (while it runs) instead of reporting it built.
+
 ## [0.8.9] - 2026-12-08
 
 ### Added
