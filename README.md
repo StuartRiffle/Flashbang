@@ -2,7 +2,7 @@
 
 Flashbang is a local AI model server with built-in profiling tools. It's optimized for throughput with lots of concurrent agents.
 
-![Inference timeline](./misc/timeline-busy2.gif)
+![Inference timeline](./misc/big-page-detail-2s.gif)
 
 On Windows, the server is an app that runs in the system tray. The dashboard and settings can be found at `http://127.0.0.1:11434` by default. The server is OpenAI-compatible and works with standard coding harnesses.
 
