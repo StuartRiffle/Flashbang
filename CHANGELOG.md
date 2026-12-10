@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-10
+
 ### Changed
 
 - A layer's CPU experts no longer wait for all of its DRAM cache misses to be read: each domain's cached experts start
