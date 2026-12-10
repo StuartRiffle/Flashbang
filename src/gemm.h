@@ -619,7 +619,8 @@ FB_NOINLINE void mk_i8c(const uint8_t* const* a, const uint8_t* const* w, int k0
 #if FB_ISA == FB_AVX2
 // AVX2 direct path, as mk_i8b on SSE: the formats with integer sub-block scales (dec256u) against Q8_K, vpmaddwd
 // applies the scales, int32 sums over the 256 block, one float step per block, the block addresses taken once
-// (a loop: unrolled, the 2-row tiles spill)
+// (a loop: unrolled, the 2-row tiles spill); unsigned formats skip the signs, and those with mins (Q2_K, Q4_K) add their
+// term per block from the activations' group sums
 template <class W, int RM, int RN>
 FB_NOINLINE void mk_i8b(const uint8_t* const* a, const uint8_t* const* w, int k0, int k1, float* out, int ldo) {
     __m256 acc[RM][RN];
@@ -648,8 +649,10 @@ FB_NOINLINE void mk_i8b(const uint8_t* const* a, const uint8_t* const* w, int k0
             for (int j = 0; j < RN; j++) {
                 __m256i u, g, sc;
                 W::dec256u(*wb[j], c, u, g, sc);
-                for (int i = 0; i < RM; i++)
-                    ia[i][j] = _mm256_add_epi32(ia[i][j], _mm256_madd_epi16(_mm256_maddubs_epi16(u, _mm256_sign_epi8(av[i], g)), sc));
+                for (int i = 0; i < RM; i++) {
+                    const __m256i p = W::kSigned ? _mm256_maddubs_epi16(u, _mm256_sign_epi8(av[i], g)) : _mm256_maddubs_epi16(u, av[i]);
+                    ia[i][j] = _mm256_add_epi32(ia[i][j], _mm256_madd_epi16(p, sc));
+                }
             }
         }
 
@@ -657,6 +660,11 @@ FB_NOINLINE void mk_i8b(const uint8_t* const* a, const uint8_t* const* w, int k0
             const float dw = W::dsb(*wb[j]);
             for (int i = 0; i < RM; i++)
                 acc[i][j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ia[i][j]), _mm256_set1_ps(dw * ab[i]->d), acc[i][j]);
+            if constexpr (W::kMin) {
+                const float dm = W::dmsb(*wb[j]);
+                for (int i = 0; i < RM; i++)
+                    acc[i][j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(W::min256(*wb[j], ab[i]->bsums)), _mm256_set1_ps(dm * ab[i]->d), acc[i][j]);
+            }
         }
     }
 
@@ -1050,7 +1058,8 @@ template <class W, class A> void gemm_i8(const GemmArgs& g) {
         if (M == 1)
             return drive_direct<1, 8, &mk_i8c<W, 1, 8>>(g);
 #elif FB_ISA == FB_AVX2
-    // measured on Zen 3: tile shapes by rows and format; 4-row tiles beat packing up to 8 rows
+    // measured on Zen 3: tile shapes by rows and format; 4-row tiles beat packing up to 8 rows, and at any count for the
+    // formats with mins (Q2_K, Q4_K: about twice the packed path's speed at 16 - 256 rows)
     if constexpr (A::id == T_Q8_K && requires { &W::dec256u; }) {
         constexpr int RN1 = W::id == T_IQ3_XXS ? 2 : 4, RN2 = W::id == T_IQ4_XS ? 4 : 2;
         if (M == 1)
@@ -1059,7 +1068,7 @@ template <class W, class A> void gemm_i8(const GemmArgs& g) {
         if (M == 2)
             return drive_direct<2, RN2, &mk_i8b<W, 2, RN2>>(g);
 
-        if (M <= 8)
+        if (M <= 8 || W::kMin)
             return drive_direct<4, 2, &mk_i8b<W, 4, 2>>(g);
     }
 

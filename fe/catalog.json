@@ -179,6 +179,24 @@
       "sha256": "40b9ab321747e7a689b310de2c2343cab5791714795a98e6be0a302819e0db54",
       "core": 23986753576,
       "source": "unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q8_K_XL.gguf_file"
+    },
+    {
+      "key": "glm-q2",
+      "file": "GLM-5.3-Flash-Q2.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/GLM-5.3-Flash-Flashbang/resolve/958ac821381f044729587d9384187b6dae2e6aab/GLM-5.3-Flash-Q2.flashbang.zip",
+      "size": 116981284987,
+      "sha256": "3e1b248c2689a9d2dea5355c68e117ed83227eb8fd824767abf74b9246a2f502",
+      "core": 115608497528,
+      "source": "ggml-org/GLM-5.3-Flash-GGUF GLM-5.3-Flash-Q2_K_S"
+    },
+    {
+      "key": "glm-q3",
+      "file": "GLM-5.3-Flash-Q3.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/GLM-5.3-Flash-Flashbang/resolve/07f378d04b3b63d9eee61cdea24d7e8e00aab046/GLM-5.3-Flash-Q3.flashbang.zip",
+      "size": 140762978655,
+      "sha256": "8984a026e4f779d1b5d5421a845b963bed5c1bc0f95f4bd512a66f43eb3bff16",
+      "core": 139390201208,
+      "source": "ggml-org/GLM-5.3-Flash-GGUF GLM-5.3-Flash-Q2_K"
     }
   ]
 }

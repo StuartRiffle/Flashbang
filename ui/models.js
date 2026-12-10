@@ -10,6 +10,7 @@ const ABOUT = {   // a model's tagline and its description
   dsf: ["552B MoE · Engram", "552B MoE with 197B of Engram n-gram tables. Experts that miss VRAM run on the CPU from a DRAM cache in front of the package, so RAM plus VRAM, then the drive, sets its speed."],
   ink: ["26B looped MoE · 3B active", "26B MoE whose middle 12 layers run three times a token, 3B active per token, natively NVFP4. Every expert must be on the GPUs, so its weights must fit in VRAM."],
   "35b": ["35B MoE · 3B active", "35B hybrid MoE, 3B active per token, with a 20B n-gram table read from the drive and RAM. Experts that miss VRAM run on the CPU from RAM, as Flash Next's do, so RAM plus VRAM sets its speed."],
+  glm: ["320B MoE · 18B active", "320B hybrid MoE, 18B active per token. Experts that miss VRAM run on the CPU from RAM, so RAM plus VRAM sets its speed."],
 };
 
 const el = (tag, text, cls) => {

@@ -6,6 +6,33 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- **GLM 5.3 Flash** (`glm`, llama.cpp's `glm5-next`): a 320B MoE with 18B active, of 45 layers: KDA linear attention in
+  three of four, sparse latent attention (MLA with an indexer choosing the blocks) in every fourth, 4-stream
+  hyper-connections, 288 routed experts (8 a token) beside a shared one, the first 3 layers dense. Packages from
+  ggml-org's GGUFs: Q2 (`glm-q2`, their Q2_K_S, 117 GB) and Q3 (`glm-q3`, their Q2_K mix with Q4_K down experts, 141 GB).
+  The experts the GPUs cannot hold run on the CPU from a DRAM cache. Its vision encoder (llama.cpp's glm5v) and incoai's
+  DFlash2 drafter (1.25 GiB), on by default and drafting for one stream: `mtp_streams` auto is 1 for GLM, since more
+  drafting slots' KDA states would take the VRAM of its experts. The packages carry its MTP layer, which the engine does
+  not run yet. On a 4090 + 3090 (the 3090's SM clock locked) the Q2 writes code at 14.6 / 9.4 / 5.4 / 3.1 tok/s a stream
+  at 1 / 2 / 4 / 8 streams, llama.cpp b13104 on the same GGUF at 12.7 / 7.8 / 4.5 up to 4, and one stream's first token
+  after about 1.2K tokens comes at 16.8 s, llama.cpp's at 17.2 (`misc/timing-charts.md`).
+- GLM in the API: its tool calls (`<tool_call>NAME<arg_key>..</arg_key><arg_value>..</arg_value></tool_call>`) streamed
+  with their values typed by the tool's schema; `reasoning_effort` low, high or max (none and minimal mean low, medium
+  high, xhigh max); `clear_thinking` on unless the client sets it; temperature 1 and top_p 0.95 by default; images as
+  llama.cpp plans them (16 to 8000 tokens).
+
+### Changed
+
+- The CPU experts in Q2_K and Q4_K run AVX2 kernels of their own: integer sub-block scales through vpmaddwd, the mins
+  once per 256 block from Q8_K's group sums, in 4-row tiles at any row count (twice the packed path's speed from 16
+  rows). Before them GLM's Q2 wrote code at 7.7 tok/s with one stream (DFlash2, through the front end), now at 12.0 with
+  the 3090's clocks unlocked; a 1185-token prompt's first token comes at 12.3 s instead of 17.1 (`--mode bench --streams
+  1 --mtp 0 --promote 0`). Flash Next's Q4, whose gate and up experts are Q4_K, decodes one stream at 24.3 tok/s instead
+  of 21.6 and reads a 2300-token prompt in 10.5 s instead of 11.2 (`--mode bench --mtp 0 --promote 0 --context 32768`,
+  with the same split); the 35B's Q3 and Q4 use them where their experts miss VRAM.
+
 ## [0.9.0] - 2026-12-08
 
 ### Added

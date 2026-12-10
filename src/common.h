@@ -189,6 +189,20 @@ template <int N> consteval I16x8Table<N> make_lin16(int a, int b) {
 inline constexpr auto kOdd16 = make_lin16<16>(2, 1);    // 2 sc + 1 (IQ2_S, IQ3_XXS, IQ3_S)
 inline constexpr auto kLs32 = make_lin16<64>(1, -32);   // ls - 32 (IQ4_XS)
 
+// pshufb masks: byte 2c into the 8 int16 lanes of the low half, byte 2c + 1 into the high half's (Q2_K's scales)
+struct alignas(32) PairShTable {
+    uint8_t v[8][32];
+};
+
+consteval PairShTable make_pair_sh() {
+    PairShTable t{};
+    for (int c = 0; c < 8; c++)
+        for (int l = 0; l < 32; l++)
+            t.v[c][l] = l % 2 ? 0x80 : 2 * c + l / 16;
+    return t;
+}
+inline constexpr auto kPairSh = make_pair_sh();
+
 inline constexpr int8_t kValuesIQ4NL[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 // E2M1 magnitudes times two
 inline constexpr int8_t kValuesFP4[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };

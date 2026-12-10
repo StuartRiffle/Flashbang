@@ -148,7 +148,7 @@ def add_group(z, paths, group, hashes, prefix="", borrowed=(), hp={}):
             lines.append(f"t {tn} {t['extension']} {' '.join(map(str, t['shape']))} {'+'.join(files)}")
         if stamp != (path.stat().st_size, path.stat().st_mtime_ns):
             raise ValueError(f"GGUF changed while packing: {path}")
-    dense = any(n.endswith(".ffn_down.weight") for n in names)   # (the MoE models' experts are *_exps)
+    dense = any(n.endswith(".ffn_down.weight") for n in names) and not any(n.endswith("_exps.weight") for n in names)   # (GLM's first layers: dense)
     if group == "text" and dense and not any("nextn.eh_proj.weight" in n for n in names):
         raise ValueError("dense GGUF is missing its MTP layer")
     manifest = "manifest.txt" if group == "text" else group + ".manifest.txt"

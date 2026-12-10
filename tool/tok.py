@@ -28,7 +28,7 @@ class Tok:
 
         # Hugging Face's {% generation %} tags (they mark the assistant's text for training masks) render nothing
         template = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", template)
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])   # GLM's {% break %}
         env.globals["raise_exception"] = _raise
         env.filters["tojson"] = lambda x, indent=None, separators=None, sort_keys=False: \
             json.dumps(x, ensure_ascii=False, indent=indent, separators=separators, sort_keys=sort_keys)

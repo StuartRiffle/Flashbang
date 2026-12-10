@@ -46,6 +46,10 @@ offset, activations Q8_0 / Q8_1 / Q8_K), `bf16` (AVX512_BF16 dot), `amx-i8`, `am
 
 - **Direct driver** (few rows: up to 2 register tiles, or M < 32 for float weights): decodes weights on the fly,
   which suits GEMV and weight streaming.
+- **AVX2 int8, up to 8 rows** (`mk_i8b`): the formats whose sub-block scales are small integers (the IQ formats with
+  `dec256u`, Q2_K, Q4_K) against Q8_K: vpmaddwd applies the scales, int32 sums over each 256 block, one float step per
+  block; Q2_K's and Q4_K's mins come in once per block from Q8_K's group sums. Q2_K and Q4_K take it at any row count
+  (4-row tiles), about twice their packed path's speed.
 - **Packed driver** (more rows, BLIS-like): per panel of up to 512 columns, K block and row block, each weight
   micro-panel is decoded once into an L1-sized buffer (int8 records, or fp32 transposed for a 6 x 16 outer-product
   FMA kernel) and reused by every row tile. A persistent thread pool splits N panels, and rows when there are fewer
@@ -64,7 +68,7 @@ offset, activations Q8_0 / Q8_1 / Q8_K), `bf16` (AVX512_BF16 dot), `amx-i8`, `am
 
 - `amx-i8` reaches a fraction of the tile peak at K = 32: every scale group needs its own tile store and fp32
   rescale. Formats with 16-wide groups gain least.
-- Folding K-quant / IQ integer sub-scales into int32 per 256 with Q8_K activations (as fbcu does) would remove most
-  per-group fp32 work in the VNNI and AMX epilogues.
+- Folding K-quant / IQ integer sub-scales into int32 per 256 with Q8_K activations (as fbcu and AVX2's `mk_i8b` do)
+  would remove most per-group fp32 work in the VNNI and AMX epilogues.
 - The `bf16` path still decodes weights per 4-row tile (direct driver); a packed bf16 path would scale with M.
 - Threaded runs are verified but not tuned for multi-socket NUMA.

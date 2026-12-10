@@ -78,6 +78,25 @@ struct Q4_K {
         s = _mm256_set1_ps(f16(b.d) * sc);
         m = _mm256_set1_ps(-f16(b.dmin) * mn);
     }
+
+    // gemm.h mk_i8b (AVX2): q (unsigned, so no signs) and its group's scale in every int16 lane; the mins' term per
+    // block, their dot with the activations' group sums (Q8_K bsums, two per group), times dmsb
+    static FB_INLINE float dsb(const B& b) { return f16(b.d); }
+    static FB_INLINE float dmsb(const B& b) { return -f16(b.dmin); }
+    static FB_INLINE void dec256u(const B& b, int c, __m256i& u, __m256i&, __m256i& sc) {
+        int s, mn;
+        u = _mm256_and_si256(_mm256_srl_epi16(_mm256_loadu_si256((const __m256i*)(b.qs + 32 * (c / 2))), _mm_cvtsi32_si128(4 * (c & 1))),
+                             _mm256_set1_epi8(15));
+        scale_min_k4(b.scales, c, s, mn);
+        sc = _mm256_set1_epi16((short)s);
+    }
+    static FB_INLINE __m256i min256(const B& b, const int16_t* bsums) {
+        uint32_t v[3];
+        memcpy(v, b.scales, 12);
+        const uint32_t lo = v[1] & 0x3f3f3f3f, hi = (v[2] >> 4 & 0x0f0f0f0f) | (v[1] >> 6 & 0x03030303) << 4;
+        const __m128i mn = _mm_set_epi32(0, 0, (int)hi, (int)lo);   // the 8 mins
+        return _mm256_madd_epi16(_mm256_cvtepu8_epi16(_mm_unpacklo_epi8(mn, mn)), _mm256_loadu_si256((const __m256i*)bsums));
+    }
 #endif
 };
 

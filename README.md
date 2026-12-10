@@ -36,6 +36,7 @@ The following models are supported. Weights are on Hugging Face, with a range of
 - **Qwen 3.8 Flash Next**, a 125B mixture-of-experts model. The experts the GPUs can't hold run on the CPU.
 - **Qwen 4 35B A3B**, a 35B mixture-of-experts model of the same design, with 3B active.
 - **DeepSeek V4.1 Flash 1017**, a 552B mixture-of-experts model. Its experts are streamed read from disk through a cache in DRAM.
+- **GLM 5.3 Flash**, a 320B mixture-of-experts model with 18B active. The experts the GPUs can't hold run on the CPU.
 - **Qwen 3.8 27B** and **Qwen 3.5 9B** are dense models that run on GPU only.
 - **Inkling 2 Mini**, a 26B looping mixture-of-experts model, also runs on GPU only.
 
@@ -45,6 +46,7 @@ Flashbang on a 128GB workstation with a 4090 and a 3090 (at 300W), using 44GB VR
 - Qwen 3.8 Flash Next (Q3) at **132 tok/s**
 - Qwen 4 35B A3B (Q4) at **301 tok/s**
 - Qwen 27B (Q4) at **126 tok/s**
+- GLM 5.3 Flash (Q2) at **14.6 tok/s**, most of its experts on the CPU (llama.cpp: 12.7)
 
 ![Model timings](./misc/timing-charts.png)
 
