@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-09
+
 ### Added
 
 - **GLM 5.3 Flash** (`glm`, llama.cpp's `glm5-next`): a 320B MoE with 18B active, of 45 layers: KDA linear attention in
