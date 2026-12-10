@@ -2243,16 +2243,17 @@ __device__ void moe_plan(const int* ids, const int* slot, int n, int* ng, int* g
     }
 
     __syncthreads();
-    for (int i = e; i < n; i += NE) {
-        const int x = ids[i];
-        if (slot[x] >= 0) {
-            const int p = atomicAdd(&base[x], 1);
-            rows[p] = i / MK;
-            pos[i] = p;
-        } else {
+    // each group's rows in token order: k_gemv_g's passes of 8 make a row's bits depend on its place in the group, so
+    // it is the same place in every run
+    if (cnt[e])
+        for (int i = 0, p = base[e]; i < n; i++)
+            if (ids[i] == e) {
+                rows[p] = i / MK;
+                pos[i] = p++;
+            }
+    for (int i = e; i < n; i += NE)
+        if (slot[ids[i]] < 0)
             pos[i] = -1;
-        }
-    }
 }
 
 template <class S>

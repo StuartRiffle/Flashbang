@@ -6,6 +6,36 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Changed
+
+- A layer's CPU experts no longer wait for all of its DRAM cache misses to be read: each domain's cached experts start
+  as soon as the routing lands, each missed one when its read is done (Flash Next, the 35B, GLM and DeepSeek). On a
+  4090 + 3090 with a 2300-token prompt (`--mode bench --streams 1 --mtp 0 --promote 0 --context 32768 --slots 4`), GLM's
+  Q2 reads it from a cold cache in 40.7 s instead of 46.3 (bench's warm-up pass, `--preload off`), and with a 32 GiB
+  cache its first token comes at 50.2 s instead of 59.3; Flash Next's Q4 with a 20 GiB cache at 12.6 s instead of 13.3.
+  The output is bit-identical.
+- A promotion's expert taken from a DRAM cache shows in the timeline as a copy, and as a load only when it is read from
+  the files; bench prints how many were (3 of 3049 in a GLM run with a full cache).
+- The background preload's reads wait while a step's are in flight, so a prompt that comes before the DRAM cache is
+  full has the drive to itself. GLM's Q2 read a 284-token prompt right after a start in 11.3 s instead of 11.6 (two
+  runs each; 4090 + 3090, a 64 GiB cache, `--mode bench --prompt-len 284 --streams 1 --mtp 0 --promote 0 --preload
+  background`): the prompt needs about 54 GB of experts either way, so the drive's speed sets most of it. The output is
+  bit-identical.
+- An auto `kv_dram_mib` makes way for an auto `expert_dram_mib`, down to 1 GiB, so a model whose CPU experts nearly fit
+  gets all of them (a snapshot the smaller cache drops is still on disk): GLM's Q2 on 128 GB of RAM caches its 72.6 GiB
+  of CPU experts instead of about 71.8 and keeps 6.7 GiB of snapshots instead of 8. A 284-token prompt the cache had
+  not seen came with 16 tokens in 7.1 s instead of 7.4, and in 8.3 with a 64 GiB cache (two runs each; 4090 + 3090,
+  `--mode bench --prompt-len 284 --streams 1 --gen 128 --mtp 0 --promote 0 --preload wait`); the preload takes 16 s
+  instead of 13 at 64 GiB.
+
+### Fixed
+
+- GLM and DeepSeek rounded their resident experts differently from run to run, so a prompt could continue differently:
+  the GPU plan listed each expert's tokens in whatever order its threads arrived, and the grouped GEMV's passes of 8
+  rows give a row's bits by its place. The plan now lists them in token order, in every model's engine. GLM's golden
+  gaps, which varied by up to 0.1 between runs, now repeat exactly in all three modes. Flash Next, the 35B and Inkling,
+  whose GPU experts take that path only in steps under 32 tokens, give the same results as before.
+
 ## [0.10.0] - 2026-12-09
 
 ### Added

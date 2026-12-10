@@ -82,11 +82,14 @@ python tool\load.py --n 16                                        the same throu
 - **Expert residency** (QFN): the share of routings resident on the GPU decides most of the throughput when experts
   do not all fit. It trades against slots, context (KV pages) and workspaces: everything else in VRAM comes out of
   the expert cache. Watch `expert_hit` in the stats and the startup residency line.
-- **CPU experts**: give `expert_dram_mib` room for every CPU expert, or misses read from the file on the critical
-  path (about 0.7 ms a bundle from NVMe; `xreads` in the stats counts them). Larger quants (bigger experts) need
-  proportionally more: QFN Q3 on two 24 GB GPUs leaves about 21 GiB of its 47 GiB of experts on the CPU side, and both
-  prefill and decode slow down steadily as the cache shrinks below that. The default (-1) holds them all where the RAM
-  allows. `cpu_domains` partitions the cache by NUMA node or L3.
+- **CPU experts**: give `expert_dram_mib` room for every CPU expert, or misses read from the file (about 0.7 ms a
+  bundle from NVMe; `xreads` in the stats counts them): the CPU works on the cached experts meanwhile, but a layer
+  waits for its last read. A prompt that comes while the background preload still fills the cache reads most of its
+  experts that way: GLM Q2's 284 tokens took 11.4 s right after a start, about 6,800 bundle reads (57 GB at 5 GB/s,
+  16 at once), against 5.9 s once the cache held every CPU expert. Larger quants (bigger experts) need proportionally
+  more: QFN Q3 on two 24 GB GPUs leaves about 21 GiB of its 47 GiB of experts on the CPU side, and both prefill and
+  decode slow down steadily as the cache shrinks below that. The default (-1) holds them all where the RAM allows, an
+  auto snapshot cache making way (GLM Q2's 72.6 GiB on 128 GB). `cpu_domains` partitions the cache by NUMA node or L3.
 - **DSF** (DeepSeek V4.1 Flash): its 134 GB of experts (8 - 10 MB bundles) exceed RAM and VRAM together, so the DRAM
   cache never holds every CPU expert and the routing statistics (`expert-stats-dsf.bin` beside the package, saved
   while serving and at the end of a bench) decide what the GPUs and the cache hold: a first start without them

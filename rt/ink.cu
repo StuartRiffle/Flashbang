@@ -997,16 +997,17 @@ __global__ void __launch_bounds__(RT) k_route(const float* lg, const float* b, f
     }
 
     __syncthreads();
-    for (int i = e; i < n; i += blockDim.x) {
-        const int x = sid[i];
-        if (sl[x] >= 0) {
-            const int p = atomicAdd(&base[x], 1);
-            rows[p] = i / TOPK;
-            pos[i] = p;
-        } else {
+    // each group's rows in token order: k_gemv_g's passes of 8 make a row's bits depend on its place in the group, so
+    // it is the same place in every run
+    if (e < NE && cnt[e])
+        for (int i = 0, p = base[e]; i < n; i++)
+            if (sid[i] == e) {
+                rows[p] = i / TOPK;
+                pos[i] = p++;
+            }
+    for (int i = e; i < n; i += blockDim.x)
+        if (sl[sid[i]] < 0)
             pos[i] = -1;
-        }
-    }
 }
 
 // with aq, the h rows also quantized as fbcu's cu_quant would for the down GEMM (spans of aq <= 128, mins per mg): a

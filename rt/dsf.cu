@@ -697,16 +697,17 @@ __global__ void k_moe_plan(const int* ids, const int* slot, int n, int* ng, int*
     }
 
     __syncthreads();
-    for (int i = e; i < n; i += NE_) {
-        const int x = ids[i];
-        if (slot[x] >= 0) {
-            const int p = atomicAdd(&base[x], 1);
-            rows[p] = i / MK_;
-            pos[i] = p;
-        } else {
+    // each group's rows in token order: k_gemv_g's passes of 8 make a row's bits depend on its place in the group, so
+    // it is the same place in every run
+    if (cnt[e])
+        for (int i = 0, p = base[e]; i < n; i++)
+            if (ids[i] == e) {
+                rows[p] = i / MK_;
+                pos[i] = p++;
+            }
+    for (int i = e; i < n; i += NE_)
+        if (slot[ids[i]] < 0)
             pos[i] = -1;
-        }
-    }
 }
 
 __device__ __forceinline__ float swiglu(float g, float u, float c) {

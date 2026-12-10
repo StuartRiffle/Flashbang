@@ -192,7 +192,8 @@ void op_swiglu(float* g, const float* u, size_t n, cudaStream_t st);
 template <class S> void op_moe_combine(float* y, const void* yr, int yrt, const int* nmiss, const float* yg, const float* ys,
                                        const float* gs, int T, cudaStream_t st, float* R = nullptr, const float* s = nullptr);
 // MoE on the GPU: top TOPK of NE router logits with softmax weights; plan the resident experts (slot[e] >= 0) as
-// groups for cu_gemv_grouped (pos[t * TOPK + k]: the assignment's row, -1 if not resident; nmiss: how many are -1);
+// groups for cu_gemv_grouped, each's rows in token order (pos[t * TOPK + k]: the assignment's row, -1 if not resident;
+// nmiss: how many are -1);
 // gate|up rows -> SwiGLU; yg[t] = sum over resident k of wts * yd[pos]
 template <class S> void op_topk(const float* lg, int T, int* ids, float* wts, cudaStream_t st);
 template <class S>
