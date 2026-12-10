@@ -1,9 +1,9 @@
 # Timing charts on an RTX 4090 and an RTX 3090: how they were measured
 
-The data behind `timing-charts.png`, which joins four of the charts named below, and Inkling 2 Mini's chart: decode speed per
-stream with 1 to 8 concurrent streams (the 27B and Inkling to 32), writing code, and the prompt speed of one stream. Measured
-with Flashbang 0.8.8 on 2026-12-08; Flash Next's DFlash2 line with 0.8.9, Inkling and the 27B's 16 and 32 streams with 0.9.0,
-whose engines run the other lines as 0.8.8's does. Tokens per second.
+The data behind `timing-charts.png`, which joins four of the charts named below, and Inkling 2 Mini's and GLM 5.3 Flash's
+charts: decode speed per stream with 1 to 8 concurrent streams (the 27B and Inkling to 32), writing code, and the prompt speed
+of one stream. Measured with Flashbang 0.8.8 on 2026-12-08; Flash Next's DFlash2 line with 0.8.9, Inkling and the 27B's 16 and
+32 streams with 0.9.0, whose engines run the other lines as 0.8.8's does; GLM with 0.10.0 on 2026-12-09. Tokens per second.
 
 ## Qwen 4 35B A3B Q4 (`qwen-4-35b-a3b-q4-4090-3090.png`)
 
@@ -50,6 +50,31 @@ fast as without speculation.
 
 From 16 streams on DSpark drafts little.
 
+## GLM 5.3 Flash Q2 (`glm-5.3-flash-q2-4090-3090.png`, not in `timing-charts.png`)
+
+| streams | DFlash2 | no speculation | llama.cpp |
+|---|---|---|---|
+| 1 | 14.6 | 14.0 | 12.7 |
+| 2 | 9.4 | 9.8 | 7.8 |
+| 4 | 5.4 | 5.6 | 4.5 |
+| 8 | 3.1 | 3.3 | - |
+
+The 3090's SM clock locked (`nvidia-smi -i 1 -lgc 1695,2100`): unlocked, it idled at 210 - 675 MHz between its
+kernels, and one stream ran at 12.1 tok/s with DFlash2, 11.0 without and 9.6 with llama.cpp (TUNING.md 2). DFlash2 drafts
+for one stream (`mtp_streams` auto). Seconds to the first token, a stream's mean (prompts of about 1.2K tokens):
+
+| streams | DFlash2 | no speculation | llama.cpp |
+|---|---|---|---|
+| 1 | 16.8 | 16.4 | 17.2 |
+| 2 | 29.9 | 28.6 | 33.1 |
+| 4 | 60.2 | 60.0 | 72.1 |
+| 8 | 99.0 | 94.1 | - |
+
+llama.cpp: b13104's `llama-server` on the same GGUF (ggml-org's `GLM-5.3-Flash-Q2_K_S`), `--jinja -c 32768 -np 8` and its
+automatic fit: what fits on the GPUs, the other experts on the CPU. Its 8 streams did not finish with the lock (the run was
+stopped twice for low memory); without it they ran at 2.3 tok/s, the first token after 168 s. GLM's template cannot turn
+thinking off: Flashbang asks for its lowest effort, llama.cpp's template takes `enable_thinking` false.
+
 ## Prefill (`prefill-4090-3090.png`)
 
 | model | prompt tok/s | first token after |
@@ -68,7 +93,7 @@ context (Settings): the prompts' tokens over the time from the request to the fi
 - **Flashbang**: 0.8.8 (Flash Next's DFlash2 0.8.9; Inkling and the 27B's 16 and 32 streams 0.9.0), the engine (`rt/flashbang.exe`) behind the front end (`fe/flashbang-desktop.exe`), as an installed copy
   runs it.
 - **Experts** on the GPUs: all of the 35B's 10240 and of Inkling's 3072; of Flash Next's 24576, 15184 with DFlash2, 14626 with MTP and 16815 without
-  speculation. The CPU computes the others.
+  speculation; of GLM's 12960, 3000 with DFlash2 and 3283 without. The CPU computes the others.
 
 ## Settings
 
@@ -83,6 +108,7 @@ prompt cache) and `--stats` with a scratch file. The 35B and Flash Next also `--
   also `--mtp-q8 1 --mtp-head-q4 1`.
 - The 27B: `--context 163840`, at 16 and 32 streams (and the 8 they are held against) `--slots 32`.
 - Inkling: `--context 163840 --slots 32`. Its KV cache is 16-bit whatever `--kv-format` says.
+- GLM: `--context 163840`, without `--kv-format` (its KV cache is 16-bit) or n-gram table.
 - Prefill: `--context 163840`, the 35B and the 27B with the automatic split, Flash Next with `--split 22` and the limits above.
 
 The drafters:
@@ -101,7 +127,7 @@ python tool/bench_api.py --url http://127.0.0.1:11499 --n <streams> --rounds <ro
 ## Method
 
 1. Start the front end and wait until the model is ready, then warm up with 4 rounds of 2 requests of 256 tokens (Flash Next 6).
-   Flash Next starts with the expert statistics of a machine in use, the 35B without any.
+   Flash Next starts with the expert statistics of a machine in use, the 35B and GLM without any.
 2. Send N requests at once and wait for all of them; a round is N requests, the next round takes the next N prompts.
 3. The requests are `tool/coding_prompts.py`'s (an excerpt of one of the repository's files and a task), about 1.3K prompt tokens
    each (1.6K with Inkling's tokenizer), 512 generated tokens, greedy (`temperature 0`), thinking off, streamed. A random tag leads every round's prompts.
@@ -153,6 +179,15 @@ Inkling 2 Mini Q4:
 | 32 | 17.6, 17.7 | 17.8, 17.9 |
 
 With drafts the rate varies with the prompt: how often the drafts stand.
+
+GLM 5.3 Flash Q2:
+
+| streams | DFlash2 | no speculation | llama.cpp |
+|---|---|---|---|
+| 1 | 15.4, 13.9 | 14.1, 13.9 | 12.7, 12.8 |
+| 2 | 9.7, 9.1 | 10.0, 9.5 | 7.8, 7.8 |
+| 4 | 5.3, 5.4 | 5.5, 5.6 | 4.5, 4.5 |
+| 8 | 3.1 | 3.3 | - |
 
 Three lines ran further rounds, on prompts the 27B's did not have. They are not in the charts:
 

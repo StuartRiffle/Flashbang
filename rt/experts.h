@@ -108,7 +108,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         int td = 0;                       // format of the down rows
         size_t ldg = 0;                   // row bytes of gate / up
         size_t ldd = 0;                   // row bytes of down
-        size_t bytes = 0;                 // a slot's bytes
+        size_t bytes = 0;                 // a slot's bytes (0: a layer without experts, GLM's dense ones)
         const fbr::Tensor* g = nullptr;   // the gate, up and down tensors (their files); u null: g holds gate | up
         const fbr::Tensor* u = nullptr;
         const fbr::Tensor* d = nullptr;
@@ -271,6 +271,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     void preload_all(Spaces& spaces, const vector<CpuList>& cpus, uint32_t step, int row0, int nrow) {
         for (int l = 0; l < NL; l++) {
             const size_t n = NE * L[l].bytes;
+            if (!n)
+                continue;
             auto* sp = spaces.add("expert DRAM layer " + to_string(l), -2, n);
             host_layer[l] = sp->alloc(n, "all expert bundles");
             full_bytes += n;
@@ -284,6 +286,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
                          const uint64_t t0 = now_ns();
                          for (int l = 0; l < NL; l++) {
                              auto& y = L[l];
+                             if (!y.bytes)
+                                 continue;
                              auto* p = host_layer[l] + (size_t)e * y.bytes;
                              read_bundle(y, e, p);
                              const size_t payload = 2 * FF * y.ldg + D * y.ldd;
@@ -373,7 +377,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             for (int i : o) {
                 const Layer& y = L[i / NE];
                 const size_t n = 2 * FF * y.ldg + D * y.ldd;
-                if (dom(i % NE) == (int)d && y.slot[i % NE] < 0 && n <= room) {
+                if (y.bytes && dom(i % NE) == (int)d && y.slot[i % NE] < 0 && n <= room) {
                     room -= n;
                     list->push_back(i);
                 }
@@ -394,6 +398,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     void init(fbr::Model& m, const string& prefix = "") {   // prefix: of the tensor names (DSpark's "mtp.")
         for (int l = 0; l < NL; l++) {
             const string b = prefix + "blk." + to_string(l) + ".";
+            if (!m.find(b + "ffn_down_exps.weight"))
+                continue;
             const fbr::Tensor* gu = m.find(b + "ffn_gate_up_exps.weight");   // fused (Inkling)
             const fbr::Tensor& g = gu ? *gu : m.get(b + "ffn_gate_exps.weight");
             const fbr::Tensor& d = m.get(b + "ffn_down_exps.weight");
@@ -485,6 +491,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         int n[NL] = {};
         for (int i : order()) {
             const int l = i / NE, gd = gpu_of[l];
+            if (!L[l].bytes)
+                continue;
             const size_t need = L[l].bytes * (!upload && spare_slots && !n[l] ? 1 + SP : 1);
             if (cap[gd] < need)
                 continue;
@@ -551,6 +559,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         vector<size_t> nchunk(gpu.size(), 0);         // per GPU: chunks so far
         for (int l = 0; l < NL; l++) {
             Layer& y = L[l];
+            if (y.ex.empty())
+                continue;
             const int per = (int)std::max<size_t>(1, CH / y.bytes);   // slots per chunk
             for (int s0 = 0; s0 < (int)y.ex.size(); s0 += per) {
                 const int ns = std::min(per, (int)y.ex.size() - s0);

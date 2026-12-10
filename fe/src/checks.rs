@@ -162,6 +162,92 @@ fn dsml_plain_inner_tags() {
     assert!(parser.push("<｜DSML｜ calls>\n<invoke name=\"get_weather\">\nParis", false).is_err());
 }
 
+#[test]
+fn glm_tool_calls_across_every_boundary() {
+    let tools = json!([{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"},"lines":{"type":"integer"},"opts":{"type":"object"}}}}},
+                       {"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}},
+                       {"type":"function","function":{"name":"list","parameters":{"properties":{}}}}]);
+    let tools = tools.as_array().unwrap();
+    let args = |call: &Value| serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    // as the template writes calls, and with GLM 4.5's newlines between the tags
+    let texts = [
+        "Let me look.<tool_call>read_file<arg_key>path</arg_key><arg_value>src/a b.py</arg_value><arg_key>lines</arg_key><arg_value>12</arg_value><arg_key>opts</arg_key><arg_value>{\"deep\": [1, true]}</arg_value></tool_call><tool_call>bash<arg_key>command</arg_key><arg_value>echo \"x\" </arg_value></tool_call><tool_call>list</tool_call>",
+        "Let me look.<tool_call>read_file\n<arg_key>path</arg_key>\n<arg_value>src/a b.py</arg_value>\n<arg_key>lines</arg_key>\n<arg_value>12</arg_value>\n<arg_key>opts</arg_key>\n<arg_value>{\"deep\": [1, true]}</arg_value>\n</tool_call><tool_call>bash\n<arg_key>command</arg_key>\n<arg_value>echo \"x\" </arg_value>\n</tool_call><tool_call>list\n</tool_call>",
+    ];
+    for text in texts {
+        for split in text.char_indices().map(|(i, _)| i) {
+            let mut parser = text::ToolText::new(tools.clone(), vision::Kind::Glm);
+            let (a, _) = parser.push(&text[..split], false).unwrap();
+            let (b, _) = parser.push(&text[split..], true).unwrap();
+            assert_eq!(a + &b, "Let me look.");
+            assert_eq!(parser.calls.len(), 3);
+            assert_eq!(args(&parser.calls[0]), json!({"path":"src/a b.py","lines":12,"opts":{"deep":[1,true]}}));
+            assert_eq!(args(&parser.calls[1]), json!({"command":"echo \"x\" "}));
+            assert_eq!(parser.calls[2]["function"], json!({"name":"list","arguments":"{}"}));
+        }
+    }
+    // without tools the tags are text; an unknown tool fails once complete, naming it; a call that never ends fails
+    let mut parser = text::ToolText::new(Vec::new(), vision::Kind::Glm);
+    assert_eq!(parser.push(texts[0], true).unwrap().0, texts[0]);
+    let call = "<tool_call>screenshot<arg_key>tab</arg_key><arg_value>esc</arg_value></tool_call>";
+    let mut parser = text::ToolText::new(tools.clone(), vision::Kind::Glm);
+    for c in call.chars().take(call.len() - 1) {
+        parser.push(&c.to_string(), false).unwrap();
+    }
+    assert_eq!(parser.push(">", false).unwrap_err().message, "Model emitted an unknown tool: screenshot");
+    let mut parser = text::ToolText::new(tools.clone(), vision::Kind::Glm);
+    assert!(parser.push("<tool_call>bash<arg_key>command</arg_key><arg_value>ls", true).is_err());
+    // a repeated key, or a value that is not its type's JSON, fails
+    let mut parser = text::ToolText::new(tools.clone(), vision::Kind::Glm);
+    assert!(parser.push("<tool_call>bash<arg_key>command</arg_key><arg_value>a</arg_value><arg_key>command</arg_key><arg_value>b</arg_value></tool_call>", true).is_err());
+    let mut parser = text::ToolText::new(tools.clone(), vision::Kind::Glm);
+    assert!(parser.push("<tool_call>read_file<arg_key>lines</arg_key><arg_value>twelve</arg_value></tool_call>", true).is_err());
+    // cut by the output limit inside a call: its arguments so far (finish_reason length)
+    let mut parser = text::ToolText::new(tools.clone(), vision::Kind::Glm);
+    parser.finish("<tool_call>bash<arg_key>command</arg_key><arg_value>echo hi</arg_va", true).unwrap();
+    assert_eq!(parser.calls[0]["function"]["arguments"], r#"{"command":"echo hi"#);
+}
+
+#[test]
+fn glm_streamed_arguments() {
+    let tools = json!([{"type":"function","function":{"name":"write","parameters":{"properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":["integer","null"]},"flag":{"anyOf":[{"type":"boolean"},{"type":"null"}]}}}}}]);
+    let content = "<html>\n日本語 🛠️ \"q\" \\p </arg_value> x <arg_key> y\n</html>\n";
+    let call = format!("<tool_call>write<arg_key>path</arg_key><arg_value>a.html</arg_value><arg_key>content</arg_key><arg_value>{content}</arg_value><arg_key>mode</arg_key><arg_value>420</arg_value><arg_key>flag</arg_key><arg_value>true</arg_value></tool_call>");
+    let input = format!("Writing.\n{call}{call}");
+    let chars = input.chars().collect::<Vec<_>>();
+    for size in [1, 2, 7, 31, chars.len()] {
+        let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::Glm);
+        let mut calls = Vec::<Value>::new();
+        let mut pieces = vec![0; 2];
+        for chunk in chars.chunks(size) {
+            let (_, deltas) = parser.push(&chunk.iter().collect::<String>(), false).unwrap();
+            for mut delta in deltas {
+                let index = delta["index"].as_u64().unwrap() as usize;
+                pieces[index] += 1;
+                if index == calls.len() {
+                    delta.as_object_mut().unwrap().remove("index");
+                    calls.push(delta);
+                } else {
+                    assert!(delta.get("id").is_none());
+                    let combined = calls[index]["function"]["arguments"].as_str().unwrap().to_owned()
+                        + delta["function"]["arguments"].as_str().unwrap();
+                    calls[index]["function"]["arguments"] = json!(combined);
+                }
+            }
+        }
+        parser.finish("", false).unwrap();
+        assert_eq!(calls, parser.calls);
+        assert_eq!(parser.content, "Writing.\n");
+        for call in &calls {
+            let args = serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(args, json!({"path":"a.html","content":content,"mode":420,"flag":true}));
+        }
+        if size == 1 {
+            assert!(pieces.iter().all(|n| *n > 10), "{pieces:?}");
+        }
+    }
+}
+
 // Inkling's turn through Blocks::route and ToolText as the chat handler runs them: the reasoning, the parser, the
 // streamed tool-call deltas
 fn inkling_turn(chunks: &[&str], tools: &Value, truncated: bool) -> api::Result<(String, text::ToolText, Vec<Value>)> {
@@ -350,6 +436,106 @@ fn qwen4_template_round_trip() {
     }
 }
 
+// GLM's template (installed packages, or GLM_TEMPLATE_DIR: a folder with its tokenizer.json, generation_config.json and
+// chat_template.jinja): its tokens, every effort the API takes as its low, high or max, earlier turns' reasoning as
+// clear_thinking says, an image's one pad, and its turn read back through the parser, also one its budget closed
+#[test]
+fn glm_template_round_trip() {
+    let mut paths = std::fs::read_dir(crate::paths::default_models())
+        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect::<Vec<_>>())
+        .unwrap_or_default();
+    paths.retain(|p| p.to_string_lossy().ends_with(".flashbang.zip"));
+    let dir = std::env::var_os("GLM_TEMPLATE_DIR").map(|d| std::path::PathBuf::from(d).join("x.manifest.txt"));
+    paths.extend(dir.clone());
+    for path in paths {
+        let tokens = std::sync::Arc::new(tokenizer::Tokens::load(&path).unwrap());
+        assert!(tokens.kind == vision::Kind::Glm || Some(&path) != dir.as_ref());
+        if tokens.kind != vision::Kind::Glm {
+            continue;
+        }
+        let id = |t| tokens.tokenizer.token_to_id(t).unwrap();
+        assert_eq!([id("<think>"), id("</think>"), id("<|image|>")], [154841, 154842, vision::GLM_IMAGE]);
+        assert_eq!(tokens.eos.iter().copied().collect::<Vec<_>>(), [154820, 154827, 154829]);
+        let user = json!({"role":"user","content":"Weather in Paris?"});
+        let chat = |req: Value| {
+            let options = api::chat_options(&req, tokens.kind).unwrap();
+            tokens.render(options.messages, options.template).unwrap()
+        };
+        for effort in [None, Some("none"), Some("minimal"), Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("max")] {
+            for thinking in [None, Some(true), Some(false)] {
+                let mut req = json!({"messages":[user]});
+                if let Some(e) = effort {
+                    req["reasoning_effort"] = json!(e);
+                }
+                if let Some(t) = thinking {
+                    req["enable_thinking"] = json!(t);
+                }
+                let level = match effort {
+                    None if thinking == Some(false) => "Low",
+                    None | Some("xhigh" | "max") => "Max",
+                    Some("medium" | "high") => "High",
+                    Some(_) => "Low",
+                };
+                let prompt = chat(req);
+                assert_eq!(prompt, format!("[gMASK]<sop><|system|>Reasoning Effort: {level}<|user|>Weather in Paris?<|assistant|><think>"));
+                assert!(tokenizer::Tokens::opens_thinking(&prompt));
+            }
+        }
+        // an earlier turn's reasoning is dropped unless the client keeps it; the current one's tool loop keeps its own
+        let turn = json!({"role":"assistant","reasoning_content":"Sunny.","content":"It is sunny."});
+        let again = json!({"role":"user","content":"And tomorrow?"});
+        let prompt = chat(json!({"messages":[user, turn, again]}));
+        assert!(prompt.contains("<|assistant|><think></think>It is sunny.<|user|>And tomorrow?"), "{prompt}");
+        let prompt = chat(json!({"messages":[user, turn, again],"chat_template_kwargs":{"clear_thinking":false}}));
+        assert!(prompt.contains("<|assistant|><think>Sunny.</think>It is sunny.<|user|>"), "{prompt}");
+        let tools = json!([{"type":"function","function":{"name":"get_weather","parameters":{"properties":{"city":{"type":"string"},"days":{"type":"integer"},"units":{"type":"object"}}}}}]);
+        let call = |id: &str, city: &str| json!({"id":id,"type":"function","function":{"name":"get_weather","arguments":{"city":city,"days":2,"units":{"t":"°C"}}}});
+        let looped = json!({"role":"assistant","reasoning_content":"Paris.","content":"","tool_calls":[call("call_1", "Paris")]});
+        let result = json!({"role":"tool","tool_call_id":"call_1","content":"Sunny."});
+        let prompt = chat(json!({"messages":[user, looped, result],"tools":tools}));
+        assert!(prompt.ends_with("<|user|>Weather in Paris?<|assistant|><think>Paris.</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value><arg_key>days</arg_key><arg_value>2</arg_value><arg_key>units</arg_key><arg_value>{\"t\": \"°C\"}</arg_value></tool_call><|observation|><tool_response>Sunny.</tool_response><|assistant|><think>"), "{prompt}");
+        assert!(prompt.contains("\"name\": \"get_weather\""));
+        // the cache point: the generation prompt's <|assistant|>
+        let long = json!({"role":"user","content":"Remember this. ".repeat(300)});
+        let ids = tokens.encode(&chat(json!({"messages":[long]}))).unwrap();
+        assert_eq!(tokens.chat_keeps(&ids), [ids.len() as u32 - 2, ids.len() as u32]);
+        // an image is one pad, between its begin and end tokens
+        let picture = json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,"}},{"type":"text","text":"What is it?"}]});
+        let ids = tokens.encode(&chat(json!({"messages":[picture]}))).unwrap();
+        let at = ids.iter().position(|&n| n == vision::GLM_IMAGE).unwrap();
+        assert_eq!((ids[at - 1], ids[at + 1]), (id("<|begin_of_image|>"), id("<|end_of_image|>")));
+        assert_eq!(ids.iter().filter(|&&n| n == vision::GLM_IMAGE).count(), 1);
+        // a turn as the template writes it (an answer before the calls, or none), one the budget closed, split anywhere
+        let options = json!({"tools":tools,"add_generation_prompt":false}).as_object().unwrap().clone();
+        let prompt = tokens.render(json!([user]), json!({"tools":tools}).as_object().unwrap().clone()).unwrap();
+        let close = api::thinking_close(true, tokens.kind);
+        let closed = format!("Hmm.{close}Checking.");
+        for content in ["Checking.", ""] {
+            let turn = json!({"role":"assistant","reasoning_content":"Paris.","content":content,"tool_calls":[call("call_1", "Paris"), call("call_2", "Lyon")]});
+            let reply = tokens.render(json!([user, turn]), options.clone()).unwrap().strip_prefix(&prompt).unwrap().to_owned();
+            assert_eq!(&reply[..reply.find("<tool_call>").unwrap()], format!("Paris.</think>{content}"));
+            for (text, reasoning) in [(reply.as_str(), "Paris."), (closed.as_str(), &closed[..closed.find("</think>").unwrap()])] {
+                for split in text.char_indices().map(|(i, _)| i) {
+                    let mut detok = text::Detokenizer::new(tokens.clone(), true);
+                    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), tokens.kind);
+                    let (r, c) = detok.route(&text[..split], false);
+                    parser.push(&c, false).unwrap();
+                    let (rest, c) = detok.route(&text[split..], true);
+                    parser.finish(&c, false).unwrap();
+                    assert_eq!(r + &rest, reasoning);
+                    assert_eq!(parser.content, if text == reply { content } else { "Checking." });
+                    assert_eq!(parser.calls.len(), if text == reply { 2 } else { 0 });
+                    for (call, city) in parser.calls.iter().zip(["Paris", "Lyon"]) {
+                        let args = serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap();
+                        assert_eq!(args, json!({"city":city,"days":2,"units":{"t":"°C"}}));
+                    }
+                }
+            }
+        }
+        assert_eq!(tokens.encode(&close).unwrap().last(), Some(&id("</think>")));
+    }
+}
+
 #[test]
 fn streamed_tool_arguments_and_indices() {
     let tools = json!([{"type":"function","function":{"name":"write","parameters":{"properties":{
@@ -470,8 +656,8 @@ fn chat_cache_survives_omitted_reasoning() {
             assert_eq!(keep[1] as usize, first.len());
             let n = keep[0] as usize;
             assert_eq!(first[..n], next[..n]);
-            if thinking && tokens.kind != vision::Kind::Qwen4 {
-                assert_ne!(first[..], next[..first.len()]); // (Qwen4's turn keeps its generation prompt)
+            if thinking && !matches!(tokens.kind, vision::Kind::Qwen4 | vision::Kind::Glm) {
+                assert_ne!(first[..], next[..first.len()]); // (Qwen4's and GLM's turns keep their generation prompt)
             }
         }
     }

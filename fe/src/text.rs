@@ -248,6 +248,35 @@ fn dsml_param(text: &str) -> Option<(&str, Option<bool>, &str, Option<&str>)> {
     }
 }
 
+// GLM's calls (its chat template), <tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>:
+// a string value as it is, others as JSON
+const GLM_KEY: &str = "<arg_key>";
+const GLM_KEY_END: &str = "</arg_key>";
+const GLM_VALUE: &str = "<arg_value>";
+const GLM_VALUE_END: &str = "</arg_value>";
+
+// a GLM call, between <tool_call> and </tool_call>: its name and its arguments' keys and values as written (a value
+// ends at the </arg_value> that the next <arg_key> or the call's end follows); None if it is not one
+fn glm_call(body: &str) -> Option<(&str, Vec<(&str, &str)>)> {
+    let at = body.find(GLM_KEY).unwrap_or(body.len());
+    let name = body[..at].trim();
+    if name.is_empty() || name.contains('<') {
+        return None;
+    }
+    let (mut rest, mut args) = (&body[at..], Vec::new());
+    while !rest.trim().is_empty() {
+        let (key, value) = rest.trim_start().strip_prefix(GLM_KEY)?.split_once(GLM_KEY_END)?;
+        let value = value.trim_start().strip_prefix(GLM_VALUE)?;
+        let end = value.match_indices(GLM_VALUE_END).map(|(i, _)| i).find(|i| {
+            let next = value[i + GLM_VALUE_END.len()..].trim_start();
+            next.is_empty() || next.starts_with(GLM_KEY)
+        })?;
+        args.push((key.trim(), &value[..end]));
+        rest = &value[end + GLM_VALUE_END.len()..];
+    }
+    Some((name, args))
+}
+
 // where an invoke's end tag starts and ends, from after `name="`: past its parameters, so a value may hold the tags;
 // None while it may still come, an error once the text can no longer be parameters
 fn dsml_end(body: &str) -> Result<Option<(usize, usize)>> {
@@ -464,7 +493,23 @@ impl ToolText {
 
     fn parse(&self, body: &str) -> Result<Value> {
         let invalid = || ApiError::model("Model emitted an invalid tool call");
-        let (name, args) = if body.trim_start().starts_with('{') {
+        let (name, args) = if self.kind == Kind::Glm {
+            let (name, values) = glm_call(body).ok_or_else(invalid)?;
+            let schema = self
+                .tools
+                .iter()
+                .find(|t| t["function"]["name"] == name)
+                .map(|t| &t["function"]["parameters"]["properties"]);
+            let mut args = Map::new();
+            for (key, raw) in values {
+                let value = parameter_value(schema.map(|s| &s[key]).unwrap_or(&Value::Null), raw)
+                    .map_err(|_| ApiError::model(format!("Invalid JSON for tool parameter {key}")))?;
+                if args.insert(key.into(), value).is_some() {
+                    return Err(ApiError::model(format!("Duplicate tool parameter {key}")));
+                }
+            }
+            (name.to_owned(), Value::Object(args))
+        } else if body.trim_start().starts_with('{') {
             let call: Value = serde_json::from_str(body).map_err(|_| invalid())?;
             let name = call["name"].as_str().ok_or_else(invalid)?.to_owned();
             let args = match &call["arguments"] {
@@ -533,7 +578,7 @@ impl ToolText {
         match self.kind {
             Kind::DeepSeek => return self.push_dsml(final_piece),
             Kind::Inkling => return self.push_inkling(final_piece),
-            Kind::Qwen | Kind::Qwen4 => {}
+            Kind::Qwen | Kind::Qwen4 | Kind::Glm => {}
         }
         let mut content = String::new();
         let mut calls = Vec::new();
@@ -560,7 +605,9 @@ impl ToolText {
                 .match_indices(END)
                 .find(|(at, _)| {
                     let body = &self.pending[START.len()..*at];
-                    if body.trim_start().starts_with('{') {
+                    if self.kind == Kind::Glm {
+                        glm_call(body).is_some()
+                    } else if body.trim_start().starts_with('{') {
                         serde_json::from_str::<Value>(body).is_ok()
                     } else {
                         body.trim_end().ends_with("</function>")
@@ -644,7 +691,60 @@ impl ToolText {
         }
     }
 
+    // an unfinished GLM call so far, a prefix of parse's: its name once a tag follows it, its finished arguments, then
+    // an open string one up to a possible end tag
+    fn preview_glm(&self, body: &str) -> Option<(String, String)> {
+        let at = body.find('<')?;
+        let name = body[..at].trim();
+        let schema = self
+            .tools
+            .iter()
+            .find(|t| t["function"]["name"] == name)
+            .map(|t| &t["function"]["parameters"]["properties"]);
+        let (mut rest, mut args, mut count) = (&body[at..], "{".to_owned(), 0);
+        loop {
+            let Some((key, value)) = rest.trim_start().strip_prefix(GLM_KEY).and_then(|s| s.split_once(GLM_KEY_END))
+            else {
+                break;
+            };
+            let Some(value) = value.trim_start().strip_prefix(GLM_VALUE) else {
+                break;
+            };
+            let key = key.trim();
+            let end = value.match_indices(GLM_VALUE_END).map(|(i, _)| i).find(|i| {
+                let next = value[i + GLM_VALUE_END.len()..].trim_start();
+                next.starts_with(GLM_KEY) || next.starts_with("</tool_call>")
+            });
+            let spec = schema.map(|s| &s[key]).unwrap_or(&Value::Null);
+            let text = if let Some(end) = end {
+                parameter_value(spec, &value[..end]).ok()?.to_string()
+            } else if string_parameter(spec) {
+                let end = value.find(GLM_VALUE_END).unwrap_or(value.len() - suffix_overlap(value, GLM_VALUE_END));
+                let mut text = json!(&value[..end]).to_string();
+                text.pop();
+                text
+            } else {
+                break;
+            };
+            if count > 0 {
+                args.push(',');
+            }
+            args.push_str(&json!(key).to_string());
+            args.push(':');
+            args.push_str(&text);
+            count += 1;
+            let Some(end) = end else {
+                break;
+            };
+            rest = &value[end + GLM_VALUE_END.len()..];
+        }
+        Some((name.to_owned(), args))
+    }
+
     fn preview(&self, body: &str) -> Option<(String, String)> {
+        if self.kind == Kind::Glm {
+            return self.preview_glm(body);
+        }
         if let Some((name, args)) = json_arguments(body, "arguments") {
             return Some((name, args.to_owned()));
         }

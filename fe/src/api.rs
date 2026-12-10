@@ -152,8 +152,8 @@ impl Sampling {
 }
 
 // A chat's sampling defaults by model id and whether its prompt opens the reasoning: the model card's recommendation
-// (Qwen3.5 9B's for general tasks; DeepSeek's one set; Inkling's card states none: Sampling's own defaults), without
-// the Qwen cards' presence penalty: one costs the engine its plain sampling path and MTP chains.
+// (Qwen3.5 9B's for general tasks; DeepSeek's and GLM's one set; Inkling's card states none: Sampling's own defaults),
+// without the Qwen cards' presence penalty: one costs the engine its plain sampling path and MTP chains.
 pub fn recommended(model: &str, thinking: bool) -> Value {
     let qwen = |temperature, top_p| {
         json!({"temperature":temperature,"top_p":top_p,"top_k":20,"min_p":0.0,"repetition_penalty":1.0})
@@ -162,6 +162,7 @@ pub fn recommended(model: &str, thinking: bool) -> Value {
         ("qfn" | "27b" | "35b" | "9b", true) => qwen(1.0, 0.95),
         ("qfn" | "27b" | "35b" | "9b", false) => qwen(0.7, 0.8),
         ("dsf", _) => json!({"temperature":1.0,"top_p":1.0}),
+        ("glm", _) => json!({"temperature":1.0,"top_p":0.95}),
         _ => json!({}),
     }
 }
@@ -224,12 +225,12 @@ pub fn reasoning_budget(req: &Value, setting: [&str; 3], effort: &str, maximum: 
     Ok(Some(maximum * share.unwrap_or(AUTO_BUDGET[level]) / 100))
 }
 // auto: percent of the output limit at low, medium and high reasoning effort (the template's low, medium and xhigh;
-// Qwen4's low, and high or xhigh: a request's medium is its high)
+// Qwen4's low, and high or xhigh: a request's medium is its high; GLM's low, and high or max)
 const AUTO_BUDGET: [usize; 3] = [25, 50, 75];
 
 // In the model's own voice, after the phrase Qwen3 uses for its thinking budget; an agent's turn is told to act now
-// and to grow a large deliverable over later turns, rather than to plan it all again. Qwen4's turn is compact: no
-// newlines around </think>.
+// and to grow a large deliverable over later turns, rather than to plan it all again. Qwen4's and GLM's turns are
+// compact: no newlines around </think>.
 pub fn thinking_close(tools: bool, kind: Kind) -> String {
     let words = if tools {
         "Considering the limited time by the user, I have to stop thinking and act on what I have now: \
@@ -238,7 +239,7 @@ pub fn thinking_close(tools: bool, kind: Kind) -> String {
     } else {
         "Considering the limited time by the user, I have to give the solution based on the thinking directly now."
     };
-    let end = if kind == Kind::Qwen4 { "</think>" } else { "\n</think>\n\n" };
+    let end = if matches!(kind, Kind::Qwen4 | Kind::Glm) { "</think>" } else { "\n</think>\n\n" };
     format!("\n\n{words}{end}")
 }
 
@@ -472,8 +473,31 @@ pub fn chat_options(req: &Value, kind: Kind) -> Result<ChatOptions> {
     // or given an empty one, it writes its reasoning as the answer or opens another). The others get Qwen's low,
     // medium and xhigh (none also turns thinking off). Qwen4's template takes low, high, xhigh and off (also taken
     // here; none and minimal are off, medium is high) and raises when enable_thinking contradicts the effort, so the
-    // effort sets both; without one, enable_thinking false alone is its off.
-    if kind == Kind::Inkling {
+    // effort sets both; without one, enable_thinking false alone is its off. GLM's takes low and high, anything else
+    // is max (also taken here), and has no switch for thinking: none and minimal are low, medium is high, xhigh is
+    // max, and enable_thinking false alone is low.
+    if kind == Kind::Glm {
+        let names = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+        let effort = match &effort {
+            Some(e) => Some(e.as_str().filter(|e| names.contains(e)).ok_or_else(|| {
+                ApiError::bad("Invalid reasoning_effort", "reasoning_effort")
+            })?),
+            None => (template.get("enable_thinking") == Some(&json!(false))).then_some("low"),
+        };
+        if let Some(effort) = effort {
+            let effort = match effort {
+                "none" | "minimal" => "low",
+                "medium" => "high",
+                "xhigh" => "max",
+                e => e,
+            };
+            template.insert("reasoning_effort".into(), json!(effort));
+        }
+        // the model card's setting for chat (its template's default keeps every turn's reasoning): earlier turns'
+        // reasoning is dropped, the turns since the last user message (an agent's tool loop) keep theirs; a client's
+        // clear_thinking false keeps them all
+        template.entry("clear_thinking").or_insert(json!(true));
+    } else if kind == Kind::Inkling {
         let names = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
         if let Some(effort) = &effort
             && !effort.as_str().is_some_and(|e| names.contains(&e))
@@ -575,6 +599,7 @@ mod tests {
         assert_eq!(thinking_close(false, Kind::Qwen4), format!("{close}</think>"));
         assert!(thinking_close(true, Kind::DeepSeek).ends_with(" in later steps.\n</think>\n\n"));
         assert!(thinking_close(true, Kind::Qwen4).ends_with(" in later steps.</think>"));
+        assert_eq!(thinking_close(false, Kind::Glm), format!("{close}</think>"));
     }
 
     #[test]
@@ -587,6 +612,8 @@ mod tests {
         assert_eq!((parse(json!({}), "9b", true).presence, parse(json!({}), "27b", false).top_p), (0., 0.8));
         let s = parse(json!({}), "dsf", false);
         assert_eq!((s.temperature, s.top_p, s.top_k, s.presence), (1., 1., 20, 0.));
+        let s = parse(json!({}), "glm", true);
+        assert_eq!((s.temperature, s.top_p, s.top_k, s.presence), (1., 0.95, 20, 0.));
         // the request's values win; null leaves one out
         let s = parse(json!({"temperature":0.2,"presence_penalty":1.5,"top_p":null,"seed":7}), "35b", false);
         assert_eq!((s.temperature, s.presence, s.top_p, s.seed), (0.2, 1.5, 0.8, 7));
@@ -619,6 +646,28 @@ mod tests {
         assert!(options(json!({"reasoning_effort":"max"}), Kind::Qwen).is_err());
         assert!(options(json!({"reasoning_effort":"off"}), Kind::Qwen).is_err());
         assert!(options(json!({"reasoning_effort":0.5}), Kind::DeepSeek).is_err());
+        // GLM's template takes low and high (else max) and has no thinking switch: every name is one of the three,
+        // top level or in chat_template_kwargs, whatever enable_thinking says; enable_thinking false alone is low
+        let glm = |extra| options(extra, Kind::Glm).map(|[effort, _]| effort);
+        for (effort, want) in [("none", "low"), ("minimal", "low"), ("low", "low"), ("medium", "high"), ("high", "high"),
+                               ("xhigh", "max"), ("max", "max")] {
+            assert_eq!(glm(json!({"reasoning_effort":effort})).unwrap(), Some(json!(want)));
+            let kwargs = json!({"chat_template_kwargs":{"reasoning_effort":effort},"enable_thinking":false});
+            assert_eq!(glm(kwargs).unwrap(), Some(json!(want)));
+        }
+        assert_eq!(glm(json!({})).unwrap(), None); // the template's: max
+        assert_eq!(glm(json!({"enable_thinking":true})).unwrap(), None);
+        assert_eq!(glm(json!({"enable_thinking":false})).unwrap(), Some(json!("low")));
+        assert!(glm(json!({"reasoning_effort":"off"})).is_err());
+        assert!(glm(json!({"reasoning_effort":0.5})).is_err());
+        // clear_thinking: true unless the client sets it
+        let clear = |kwargs: Value, kind| {
+            let req = json!({"messages":[{"role":"user","content":"Hi."}],"chat_template_kwargs":kwargs});
+            chat_options(&req, kind).unwrap().template.get("clear_thinking").cloned()
+        };
+        assert_eq!(clear(json!({}), Kind::Glm), Some(json!(true)));
+        assert_eq!(clear(json!({"clear_thinking":false}), Kind::Glm), Some(json!(false)));
+        assert_eq!(clear(json!({}), Kind::Qwen4), None);
         // Qwen4's template takes low, high, xhigh and off (its default high) and raises on enable_thinking against the
         // effort: whatever is taken here, top level or in chat_template_kwargs, is something it renders
         let renders = |[effort, thinking]: &[Option<Value>; 2]| {

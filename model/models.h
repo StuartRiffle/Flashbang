@@ -6,11 +6,12 @@
 #include "qwen-3.5-9b.h"
 #include "deepseek-v4.1-flash.h"
 #include "inkling-2-mini.h"
+#include "glm-5.3-flash.h"
 #include <cstdio>
 #include <string>
 
 inline constexpr const ModelInfo* kModels[] = {
-    &qwen38_flash_next, &qwen4_35b, &qwen38_27b, &qwen35_9b, &deepseek41_flash, &inkling2_mini
+    &qwen38_flash_next, &qwen4_35b, &qwen38_27b, &qwen35_9b, &deepseek41_flash, &inkling2_mini, &glm53_flash
 };
 
 // the registered model with this architecture, width and layer count (null: not supported)

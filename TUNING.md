@@ -67,6 +67,11 @@ python tool\load.py --n 16                                        the same throu
   `--late <file> [--late-at 10]` adds one prompt (the file's first line of ids) that many seconds into the measured
   pass and reports its time to first token and the streams' decode rate and token gaps before and during its prefill.
 - **Close the dashboard** while measuring: it costs CPU and GPU, and the numbers drift.
+- **GPU clocks**: a GPU that spends most of a step waiting on the CPU's experts can stay in a low P-state through the run
+  (the 3090 beside a 4090 under GLM: 210 - 675 MHz, PCIe Gen2); "Prefer maximum performance" in the NVIDIA Control Panel
+  did not change it. As administrator `nvidia-smi -i <gpu> -lgc 1695,2100` locks its SM clock (`-lmc 9751` the memory
+  clock; `-rgc` and `-rmc` undo them): GLM Q2's one stream wrote code at 13.2 tok/s instead of 11.0 (no speculation)
+  and llama.cpp's at 12.7 instead of 9.6. Note the clocks with every comparison.
 - **Same prompts, warm caches**: expert residency follows the routing statistics, so different prompts hit the GPU
   cache differently. With `direct_io` there is no OS cache: a short cold run measures disk reads. Use
   `--preload wait` (warm) or `--preload off` (cold) for comparisons, not the default `background`.
@@ -98,6 +103,14 @@ python tool\load.py --n 16                                        the same throu
   to 16 workers in panel ranges (as QFN's 10), not the 4 equal chunks its widths allow, and Q2 decoded one stream at
   12.0 tok/s instead of 8.2 (4090 + 3090, 5950X, chat completions of 3 x 300 tokens, greedy, `--mtp 0 --preload wait`;
   the same goldens bit for bit); `trace.py layers --decode` shows the wait.
+- **GLM** (GLM 5.3 Flash): two 24 GB GPUs hold about a quarter of its 12,960 experts (8.3 MB each in Q2) beside 160K
+  of context, 3000 with DFlash2's 1.25 GiB and 3283 without, and decode finds 51% and 58% of its routings there. The
+  hottest quarter by the saved statistics, fixed in advance, would catch 56%: the promotions (70 - 125 a second) add
+  little. The CPU's experts set the pace of decode and of prompts. Q2_K and Q4_K run `mk_i8b` at every row count
+  (`src/README.md`): a 1185-token prompt's first token after 12.3 s instead of 17.1 with the packed path (Q2, `--mode
+  bench --streams 1 --gen 64 --mtp 0 --promote 0 --preload wait`). DFlash2 drafts for one stream by default
+  (`mtp_streams` auto 1: the KDA states of more drafting slots would take the VRAM of experts): 14.6 tok/s writing code
+  against 14.0 without; from two streams it does not draft, and the experts its VRAM would hold cost 4 - 6%.
 - **Expert policy**: `cpu` (default) was fastest in the four cases below, so the others are only in the file and on the
   command line. Tokens a second in all, then seconds to the first token (4090 + 3090, 5950X, `--mode bench --gen 256
   --expert-preload-all 1 --preload wait --reserve-mib 2048,1024`, the 35B with `--expert-mib 4000` so that experts

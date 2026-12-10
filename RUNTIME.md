@@ -35,10 +35,11 @@ engine identifies a loaded package by architecture (from its tensors), width and
 reads it at startup, so adding a model is a header, its `kModels` entry and its sources in `tool/model_sources.json`.
 A `ModelInfo` may also carry its own setting defaults (`defaults`: over the engine's, under the file's and its section).
 
-Four architectures. QFN and DENSE are 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated
+Five architectures. QFN and DENSE are 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated
 attention; GDN has 16 k heads of 128 (v head h uses k head h % 16), attention heads are 256 wide. DSF has no recurrent
 layers: sliding-window plus compressed sparse latent attention in every layer (2.3). INK loops a block of its layers
-three times a token, with window and global attention and short convolutions (2.4):
+three times a token, with window and global attention and short convolutions (2.4). GLM is 3 of 4 layers Kimi Delta
+Attention (KDA) and every 4th sparse latent attention, with hyper-connections (2.5):
 
 | arch | code | models | shape |
 |---|---|---|---|
@@ -46,13 +47,15 @@ three times a token, with window and global attention and short convolutions (2.
 | `Arch::DENSE` (`qwen35`) | `rt/dense.h` | Qwen3.8 27B, Qwen3.5 9B | runtime globals in `dn::`, set once by `dn::shape(info->shape)` before any Model exists |
 | `Arch::DSF` (`deepseek41`) | `rt/dsf.h`, `rt/dsf.cu`, `rt/dsf_vision.h` | DeepSeek V4.1 Flash 1017 | compile time: `model/deepseek-v4.1-flash.h`, namespace `dsf`; the attention layout from the package |
 | `Arch::INK` (`inkling2_loop`) | `rt/ink.h`, `rt/ink.cu`, `rt/ink_vision.h` | Inkling 2 Mini | compile time: `model/inkling-2-mini.h`, namespace `ink` |
+| `Arch::GLM` (`glm5-next`) | `rt/glm.h`, `rt/glm.cu`, `rt/glm_vision.h` | GLM 5.3 Flash | compile time: `model/glm-5.3-flash.h`, namespace `glm` |
 
 The dense path reuses QFN's `Seq`, `Seg`, `Wt`, sampling and step machinery; it has no experts, n-grams or
 hyper-connections, and one wave per GPU by default. DSF reuses the same and QFN's expert machinery (`ExpertCacheT`
 shaped by its model: residency, promotions, DRAM caches, CPU expert jobs) and n-gram row cache. The conductor's body
 in `main()` is a generic lambda over an arch traits type (`QfnArchT<shape>`, `DsfArch`, `InkArch`: the stage types, the
 shape, a few sizes), so QFN and the dense models compile to the same code as before. INK reuses DSF's pattern (stages of
-layers, its experts all resident, positional state) and its DSpark conductor paths.
+layers, its experts all resident, positional state) and its DSpark conductor paths. GLM reuses QFN's recurrent-state
+buffers, expert machinery and DFlash2 paths, and DSF's CPU expert legs.
 
 ### 2.1 QFN forward pass
 
@@ -293,7 +296,43 @@ probabilities run high). The conductor verifies them as DSF's (section 5); `mtp_
 Vision (`rt/ink_vision.h`, llama.cpp's inkling2v): a ViT of 23 layers of 1024 over 20 x 20 patches (LayerNorm, a CLS
 token, 2-D rotary embedding, GELU), a 2 x 2 merge and a GELU MLP to 2304.
 
-### 2.5 Packages
+### 2.5 GLM forward pass (llama.cpp `glm5-next`)
+
+GLM 5.3 Flash: 45 layers, width 4096, vocab 154880, native context 1M. Routed experts 93 GiB at Q2 (layers 3-44, 288
+of 2048 each): as QFN's, the hottest are resident and the misses run on the CPU.
+
+```
+R_c = E[tok] (4 copies)                                           hyper-connections: R is 4 x 4096 a token
+for L in 0..44:
+  for (sub, F) in [(mixer, L % 4 == 3 ? Attention : KDA), (ffn, L < 3 ? SwiGLU 12288 : MoE)]:
+    m = W_sub vec(R) / rms(vec(R))                                24 a token
+    pre = sigmoid(m_0..3 s0 + b) + eps, post = 2 sigmoid(m_4..7 s1 + b), comb = Sinkhorn(m_8..23 s2 + b) (4 x 4)
+    y = F(RMSNorm(sum_c pre_c R_c))                               as DSF's, without the lag
+    R_k = post_k y + sum_j comb_jk R_j
+logits = W_out RMSNorm(mean_c R_c)
+
+KDA(x):  q, k, v = SiLU(causal conv4(W x)) (64 heads of 128), q and k L2-normed per head; the gated delta rule with
+         beta = sigmoid(W_beta x) and a decay per channel exp(-5 sigmoid((W_fb W_fa x + dt_bias) exp(A_log)));
+         out = W_o (RMSNorm(o) sigmoid(W_gb W_ga x))
+Attention(x): MLA without rotary dims: q = W_qb RMSNorm(W_qa x) (64 heads of 256), kv = RMSNorm(W_kv x) (one 512
+         latent, K = V); W_k_b absorbed into q, W_v_b applied to each head's output; scores / 16
+         keys: every position while the query has at most 512 complete pools of 4, else the 512 pools its indexer
+         scores best and its own pool's tail; the indexer: 32 heads of 128 over pooled keys (LayerNorm-ed keys, a
+         softmax-gated mix of a pool's 4)
+MoE(x):  8 of 288 by sigmoid(W_r x) + bias, weights the scores over their sum times 2.5; plus a shared expert; every
+         SwiGLU clamped at 10
+```
+
+State: a slot holds each KDA layer's state (64 x 128 x 128) and convolution tails in QFN's buffers (a step with drafts
+writes the state after each of them, as QFN's GDN); a KV page holds each attention layer's latents, index keys, pool
+gates and pooled keys of its 128 positions (about 12 KB a token in f16). Any layer may start a stage.
+
+DFlash2, the drafter (the package's `dflash.manifest.txt`, incoai's, `Shape<4096, 32, 8, 12288, false, 4>`): QFN's
+code, its context the mean of R's copies at the inputs of layers 6, 15, 25, 34 and 43, blocks of 8 (mask token 154856).
+The GGUF's MTP layer (`mtp.manifest.txt`: one plain residual layer, no hyper-connections, with its own indexer and 288
+experts) is packaged but not run.
+
+### 2.6 Packages
 
 One stored (uncompressed) ZIP64 per model and quant, `<stem>-<Q2|Q3|Q4|Q6|Q8>.flashbang.zip`, built by
 `tool/model_zip.py` from pinned GGUFs (`tool/model_sources.json`, a recipe per model and quant): `manifest.txt` (one
@@ -301,8 +340,8 @@ line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte bou
 of whole rows named `<entry>.0+<entry>.1+..` on its line, since Hub scanners flag members over 10 GB; `--split-parts`
 rewrites an older package so), `mtp.manifest.txt` (Flash
 Next; DSF's DSpark drafter with its tensors under `mtp.`; the dense models' and the 35B's MTP layer is the text's nextn
-layer), `dflash.manifest.txt` (Flash Next's, the 35B's and the 27B's DFlash2 drafters, converted from incoai's, RadixArk's and
-z-lab's pinned safetensors by `tool/dflash_pack.py`), `vision.manifest.txt`, `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
+layer; GLM's MTP layer is there but not run), `dflash.manifest.txt` (Flash Next's, the 35B's, the 27B's and GLM's DFlash2
+drafters, converted from incoai's, RadixArk's and z-lab's pinned safetensors by `tool/dflash_pack.py`), `vision.manifest.txt`, `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
 config (a recipe may bring its own assets), the base model's `LICENSE`, provenance. Each model's quants share its
 vision encoder and MTP layer; Flash Next's and the 35B's Q2 - Q4 each share their n-gram table (the GGUFs' second
 shard; the 35B's Q6 has its own, Q8_0). A GGUF's first shard also loads directly (`--model
@@ -455,7 +494,7 @@ loop:
 - **Timeslicing**: a sequence that fills its last page is at a boundary. With a free page and nobody waiting it
   takes one more; otherwise it is parked (slot state and pages copied to a host blob, slot and pages freed) and
   waits at the back of the queue.
-- **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model and Inkling 64, every load). A
+- **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model and Inkling 64, every load; GLM 1). A
   sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). QFN's drafting
   slots (the first `mtp_streams`) keep two recurrent-state buffers, the first `mtp_chain_streams` of them (chain
   slots) the larger of `mtp_depth` and `copy_drafts` (QFN) + 1: the kernels also write the state after each drafted step's tokens but its last to the next
@@ -799,7 +838,11 @@ tokens.
   `vision_max_tokens`, to sides of multiples of 40), its `<|unused_200054|>` (after `<|content_image|>`) expanded to
   (w / 40) x (h / 40) pads, rounded up; the encoder pads it right and bottom (a ViT of 23 blocks of 1024 over 20 x 20
   patches with a CLS token, 2-D rotary embedding and layer scales; a 2 x 2 merge and a GELU MLP to 2304), and the text
-  model takes its rows as they are, at consecutive positions.
+  model takes its rows as they are, at consecutive positions. GLM's (`rt/glm_vision.h`, llama.cpp's glm5v): a canvas
+  of sides of multiples of 28 (16 to `vision_max_tokens` tokens, 8000 at most), the image scaled into its top left on
+  black, its `<|image|>` (between `<|begin_of_image|>` and `<|end_of_image|>`) expanded to (w / 28) x (h / 28) pads;
+  a ViT of 24 blocks of 1024 over 14 x 14 patches in 2 x 2 merge order (RMSNorm, q and k norms, 2-D rotary
+  embedding, SwiGLU clamped at 10; q8_0 weights made f16 when placed), a 2 x 2 merge and a clamped SwiGLU MLP to 4096.
 - **UI** (`ui/`, plain JS modules, Canvas 2D / WebGL 2, no build step; the front end embeds the files at build
   time): timeline of every lane, the experts' marks and the KV store's copies and files, load strip (right-click: the
   pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;

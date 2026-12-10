@@ -8,6 +8,8 @@ pub const IMAGE_PAD: u32 = 248056;
 pub const DEEPSEEK_IMAGE: u32 = 129264;
 // Inkling's <|unused_200054|>, after <|content_image|>
 pub const INKLING_IMAGE: u32 = 200054;
+// GLM's <|image|>, between <|begin_of_image|> and <|end_of_image|>
+pub const GLM_IMAGE: u32 = 154854;
 
 // whose chat format (its replies' reasoning and tool calls) and image plan and pad token a model takes (from its chat
 // template)
@@ -17,6 +19,7 @@ pub enum Kind {
     Qwen4, // Qwen's, its reasoning compact (<think>reasoning</think>answer) and its efforts low, high, xhigh and off
     DeepSeek,
     Inkling,
+    Glm, // compact reasoning as Qwen4's, <arg_key> / <arg_value> tool calls, efforts low, high and max
 }
 
 impl Kind {
@@ -25,6 +28,7 @@ impl Kind {
             Kind::Qwen | Kind::Qwen4 => IMAGE_PAD,
             Kind::DeepSeek => DEEPSEEK_IMAGE,
             Kind::Inkling => INKLING_IMAGE,
+            Kind::Glm => GLM_IMAGE,
         }
     }
 }
@@ -127,6 +131,57 @@ fn inkling_plan(image: &RgbImage, maximum: usize) -> Picture {
     }
 }
 
+// GLM 5.3's plan (llama.cpp's glm5v): a canvas of the image's sides rounded up to 28 (14-pixel patches, 2 x 2 merge),
+// (w / 28) x (h / 28) tokens, kept within 16 to maximum tokens (and the model's 8000): below, its sides scaled up;
+// past it, the canvas of the largest image height (the width in proportion) that fits. The image, scaled to fit the
+// canvas (never up but to reach the minimum), at its top left on black
+fn glm_plan(image: &RgbImage, maximum: usize) -> Picture {
+    const F: i64 = 28;
+    let align = |v: i64| (v + F - 1) / F * F;
+    let (w, h) = (image.width() as i64, image.height() as i64);
+    let max_px = maximum.min(8000) as i64 * F * F;
+    let min_px = (16 * F * F).min(max_px);
+    let (mut cw, mut ch) = (align(w), align(h));
+    if cw * ch < min_px {
+        let scale = (min_px as f64 / (w * h) as f64).sqrt();
+        ch = align(((h as f64 * scale).ceil() as i64).max(1));
+        cw = align(((w as f64 * scale).ceil() as i64).max(1));
+    }
+    if cw * ch > max_px {
+        let (mut lo, mut hi) = (1, h);
+        (cw, ch) = (F, F);
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let (aw, ah) = (align((w * mid / h).max(1)), align(mid));
+            if aw * ah <= max_px {
+                (cw, ch) = (aw, ah);
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+    }
+    let mut scale = (ch as f64 / h as f64).min(cw as f64 / w as f64);
+    if w * h >= min_px {
+        scale = scale.min(1.);
+    }
+    let nw = ((w as f64 * scale).floor() as i64).min(cw).max(1) as u32;
+    let nh = ((h as f64 * scale).floor() as i64).min(ch).max(1) as u32;
+    let (cw, ch) = (cw as usize, ch as usize);
+    let mut rgb = vec![0u8; cw * ch * 3];
+    for (y, row) in resize(image, nw, nh).chunks(nw as usize * 3).enumerate() {
+        rgb[y * cw * 3..][..row.len()].copy_from_slice(row);
+    }
+    Picture {
+        position: 0,
+        nx: cw as u32 / 28,
+        ny: ch as u32 / 28,
+        w: cw as u32,
+        h: ch as u32,
+        rgb,
+    }
+}
+
 pub async fn prepare(part: &Value, maximum: usize, kind: Kind) -> Result<Picture> {
     let url = part
         .get("image_url")
@@ -166,6 +221,7 @@ pub async fn prepare(part: &Value, maximum: usize, kind: Kind) -> Result<Picture
         match kind {
             Kind::DeepSeek => return Ok(deepseek_plan(&image, maximum)),
             Kind::Inkling => return Ok(inkling_plan(&image, maximum)),
+            Kind::Glm => return Ok(glm_plan(&image, maximum)),
             Kind::Qwen | Kind::Qwen4 => {}
         }
         let (w, h) = (w as f64, h as f64);
@@ -283,5 +339,29 @@ mod tests {
         assert_eq!(plan(1, 1, 8), (1, 1, 1, 1));
         assert_eq!(plan(2000, 1000, 1024), (45, 22, 1800, 880));
         assert_eq!(plan(100000, 10, 8), (8, 1, 320, 40));
+    }
+
+    // llama.cpp's glm5v sizes: tokens, canvas, and the image inside it (its top left; the rest black)
+    #[test]
+    fn glm_plans() {
+        let plan = |w, h, maximum| {
+            let p = glm_plan(&RgbImage::from_pixel(w, h, image::Rgb([255, 255, 255])), maximum);
+            assert_eq!(p.rgb.len(), (p.w * p.h * 3) as usize);
+            let white = |x: u32, y: u32| p.rgb[((y * p.w + x) * 3) as usize] == 255;
+            let iw = (0..p.w).take_while(|&x| white(x, 0)).count() as u32;
+            let ih = (0..p.h).take_while(|&y| white(0, y)).count() as u32;
+            assert!((0..p.w).all(|x| white(x, ih - 1) == (x < iw)) && (0..p.h).all(|y| white(iw - 1, y) == (y < ih)));
+            (p.nx, p.ny, p.w, p.h, iw, ih)
+        };
+        assert_eq!(plan(640, 480, 1024), (23, 18, 644, 504, 640, 480)); // as it is, padded
+        assert_eq!(plan(448, 448, 1024), (16, 16, 448, 448, 448, 448));
+        assert_eq!(plan(30, 20, 1024), (5, 4, 140, 112, 140, 93)); // up to 16 tokens
+        assert_eq!(plan(50, 40, 1024), (5, 4, 140, 112, 140, 112));
+        assert_eq!(plan(4000, 3000, 1024), (36, 27, 1008, 756, 1008, 756));
+        assert_eq!(plan(1920, 1080, 1024), (42, 24, 1176, 672, 1176, 661));
+        assert_eq!(plan(1920, 1080, 16384), (69, 39, 1932, 1092, 1920, 1080)); // the model's 8000 at most
+        assert_eq!(plan(100, 3000, 64), (2, 32, 56, 896, 29, 896));
+        assert_eq!(plan(1, 1, 8), (1, 1, 28, 28, 28, 28));
+        assert_eq!(plan(100000, 10, 8), (1, 1, 28, 28, 27, 1));
     }
 }

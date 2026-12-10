@@ -11,9 +11,10 @@ ROOT = HERE.parent
 SOURCES = json.loads((HERE / "model_sources.json").read_text())
 CATALOG = ROOT / "fe/catalog.json"
 REPOS = {"qfn": "Qwen3.8-Flash-Next-Flashbang", "35b": "Qwen4-35B-A3B-Flashbang", "27b": "Qwen3.8-27B-Flashbang",
-         "9b": "Qwen3.5-9B-Flashbang", "dsf": "DeepSeek-V4.1-Flash-1017-Flashbang", "ink": "Inkling-2-Mini-Flashbang"}
+         "9b": "Qwen3.5-9B-Flashbang", "dsf": "DeepSeek-V4.1-Flash-1017-Flashbang", "ink": "Inkling-2-Mini-Flashbang",
+         "glm": "GLM-5.3-Flash-Flashbang"}
 BASE = {"qfn": "Qwen/Qwen3.8-Flash-Next", "35b": "Qwen/Qwen4-35B-A3B", "27b": "Qwen/Qwen3.8-27B", "9b": "Qwen/Qwen3.5-9B",
-        "dsf": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "ink": "thinkingmachines/Inkling-2-Mini"}
+        "dsf": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "ink": "thinkingmachines/Inkling-2-Mini", "glm": "zai-org/GLM-5.3-Flash"}
 PIECE = 16 << 20   # torrent piece length
 
 
@@ -53,16 +54,16 @@ def source(recipe):   # the GGUF a package repackages: its repo and file (withou
 
 
 def card(model, recipes, ns):
-    lic = {"qfn": "license: other\nlicense_name: qwen-community-1.0\nlicense_link: LICENSE", "dsf": "license: mit"}.get(model, "license: apache-2.0")
+    lic = {"qfn": "license: other\nlicense_name: qwen-community-1.0\nlicense_link: LICENSE", "dsf": "license: mit", "glm": "license: mit"}.get(model, "license: apache-2.0")
     link = lambda r: "[{0}](https://huggingface.co/{0}) {1}".format(*source(r).split(" ", 1))
     rows = "\n".join(f"| {r['quant']} | `{r['name']}.flashbang.zip` | {link(r)} |" for r in recipes)
-    mtp = {"dsf": " (a Q2_K DSpark drafter)", "ink": " (its Q8_0 DSpark drafter)"}.get(model, "")
-    drafter = ""   # a DFlash2 drafter's credit (incoai's for Flash Next, RadixArk's for the 35B, z-lab's for the 27B)
+    mtp = {"dsf": " (a Q2_K DSpark drafter)", "ink": " (its Q8_0 DSpark drafter)", "glm": " (not run yet)"}.get(model, "")
+    drafter = ""   # a DFlash2 drafter's credit (incoai's for Flash Next and GLM, RadixArk's for the 35B, z-lab's for the 27B)
     if "dflash" in recipes[0]:
         d, s = recipes[0]["dflash"], SOURCES[recipes[0]["dflash"]["source"]]
         repo, rev = s["repo"].split("huggingface.co/")[1].rstrip("/").split("/resolve/")
         how = f"its matrices as in `{d['quants']['name']}`" if "quants" in d else "its matrices converted to Q8_0"
-        when = "by default from 0.8.9 on (`dflash`)" if model == "qfn" else "when `dflash` is on (MTP stays the default)"
+        when = {"qfn": "by default from 0.8.9 on (`dflash`)", "glm": "by default (`dflash`)"}.get(model, "when `dflash` is on (MTP stays the default)")
         drafter = (f"\nThe packages also carry the DFlash2 drafter of [{repo}](https://huggingface.co/{repo}) (revision "
                    f"`{rev[:8]}`), {how}; Flashbang drafts with it {when}. Its license: {s['license']}.\n")
     return f"""---

@@ -15,7 +15,7 @@ clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 libc = "0.2"
-minijinja = { version = "2", features = ["loader", "json", "preserve_order"] }
+minijinja = { version = "2", features = ["loader", "json", "preserve_order", "loop_controls"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 nvml-wrapper = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

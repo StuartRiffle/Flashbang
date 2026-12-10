@@ -15,7 +15,7 @@ pub struct Tokens {
     // tokens that end inside a character (alone they decode to U+FFFD), ascending: a reasoning budget waits past them
     pub partial: Vec<u32>,
     // its chat format (Qwen's <think> and <tool_call> blocks, Qwen4's compact ones, DeepSeek's DSML tool calls,
-    // Inkling's message blocks) and image plan
+    // Inkling's message blocks, GLM's <arg_key> tool calls) and image plan
     pub kind: crate::vision::Kind,
 }
 
@@ -85,6 +85,8 @@ impl Tokens {
             crate::vision::Kind::DeepSeek
         } else if template.contains("<|content_image|>") {
             crate::vision::Kind::Inkling
+        } else if template.contains("<arg_key>") {
+            crate::vision::Kind::Glm
         } else if env.get_template("chat")?.render(off).is_ok_and(|p| p.ends_with("<think></think>")) {
             crate::vision::Kind::Qwen4
         } else {
@@ -104,7 +106,8 @@ impl Tokens {
         })
     }
 
-    // the prompt opens the model's reasoning: its generation prompt ends "<think>\n" (Qwen) or "<think>" (Qwen4, DeepSeek)
+    // the prompt opens the model's reasoning: its generation prompt ends "<think>\n" (Qwen) or "<think>" (Qwen4, DeepSeek,
+    // GLM)
     pub fn opens_thinking(prompt: &str) -> bool {
         prompt.ends_with("<think>\n") || prompt.ends_with("<think>")
     }
@@ -124,7 +127,8 @@ impl Tokens {
         let start = self
             .tokenizer
             .token_to_id("<|im_start|>")
-            .or_else(|| self.tokenizer.token_to_id("<｜User｜>"));
+            .or_else(|| self.tokenizer.token_to_id("<｜User｜>"))
+            .or_else(|| self.tokenizer.token_to_id("<|assistant|>").filter(|_| self.kind == crate::vision::Kind::Glm));
         match ids.iter().rposition(|id| Some(*id) == start) {
             Some(n) if n >= 256 => vec![n as u32, ids.len() as u32],
             _ => Vec::new(),
@@ -146,6 +150,7 @@ fn to_json(value: TemplateValue, kwargs: Kwargs) -> std::result::Result<Template
     let indent: Option<TemplateValue> = kwargs.get("indent")?;
     let separators: Option<Vec<String>> = kwargs.get("separators")?;
     let sort: Option<bool> = kwargs.get("sort_keys")?;
+    let _: Option<bool> = kwargs.get("ensure_ascii")?; // python_json writes non-ASCII as it is: Hugging Face's default
     kwargs.assert_all_used()?;
     let indent = indent
         .filter(|v| !v.is_none() && !v.is_undefined())

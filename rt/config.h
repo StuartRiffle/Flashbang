@@ -148,7 +148,7 @@ struct Config {
         add("mtp_streams", "0", "drain", "Model and server", "int", "",
             "drafts only while at most this many streams run (QFN's and DeepSeek's drafts pay at light load; under load their GPUs are "
             "better used without), and that many slots keep what undoes a rejected draft: QFN's a second state buffer, a dense "
-            "model's a log of its drafts (DSF: every slot may draft; 0: auto: 8, a dense model and Inkling 64, every load)");
+            "model's a log of its drafts (DSF: every slot may draft; 0: auto: 8, a dense model and Inkling 64, every load, GLM 1)");
         add("mtp_depth", "0", "restart", "Model and server", "int", "",
             "MTP drafts a step at most (QFN and the dense models, with a draft vocabulary; up to 4): the MTP layer runs again on its "
             "own output for each further draft, which runs while the draft head is at least mtp_min_p sure of it; a QFN chain "
@@ -187,7 +187,7 @@ struct Config {
             "the bundled vision encoder: images in chat requests; its weights and workspace take VRAM from its GPU (vision_gpu): from "
             "QFN's expert cache, from a dense model's slots");
         add("vision_max_tokens", "1024", "restart", "Model and server", "int", "",
-            "the largest image, in tokens (2 x 2 patches of 16 pixels each; Inkling's of 20); the front end scales bigger ones down");
+            "the largest image, in tokens (2 x 2 patches of 16 pixels each; Inkling's of 20, GLM's of 14); the front end scales bigger ones down");
         add("vision_gpu", "-1", "restart", "Model and server", "int", "",
             "the GPU the vision encoder runs on, between that GPU's steps (-1: the one with the most SMs)");
         add("stats", "", "restart", "Model and server", "str", "",
