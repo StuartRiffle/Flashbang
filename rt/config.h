@@ -220,20 +220,22 @@ struct Config {
             "DRAM cache of expert bundles, MiB in all, split evenly over CPU domains (CPU policy: a prompt's misses evict the lowest DRAM "
             "scores, decode's the least recent, and a promotion's demoted expert comes back from the GPU); expert_host_copies also retains "
             "uploaded experts here (0: read misses from the file; -1: auto, every CPU expert as far as RAM allows beside the other "
-            "caches and a reserve of an eighth of RAM, at least 16 GiB or a quarter of a smaller RAM; ignored with expert_preload_all)");
+            "caches, an auto kv_dram_mib making way down to 1 GiB, and a reserve of an eighth of RAM, at least 16 GiB or a quarter of "
+            "a smaller RAM; ignored with expert_preload_all)");
         add("ngram_dram_mib", "-1", "restart", "Caches", "int", "",
             "DRAM cache of n-gram table rows, MiB (0: read from the file every time; -1: auto, 1/32 of RAM, 512 to 4096); with a preload "
             "and room for the whole table, the table itself");
         add("preload", "background", "restart", "Caches", "choice", "off,background,wait",
-            "fill the expert DRAM cache and the n-gram table if it fits whole (background: while serving with CPU policy; upload/hybrid "
-            "wait; wait: before serving); expert_preload_all always waits independently");
+            "fill the expert DRAM cache and the n-gram table if it fits whole (background: while serving with CPU policy, the expert "
+            "reads waiting while a step's are in flight; upload/hybrid wait; wait: before serving); expert_preload_all always waits "
+            "independently");
         add("cpu_domains", "numa", "restart", "Caches", "choice", "numa,l3,one",
             "each layer's CPU experts dealt over CPU domains (expert mod domains), each with its workers and DRAM cache: one per NUMA "
             "node, one per L3 cache (a Ryzen's CCDs), or one");
         add("kv_dram_mib", "-1", "live", "Caches", "int", "",
             "DRAM LRU of stream snapshots (recurrent state and KV pages at the end of a prompt or a stream; a KV page is stored once "
             "for every snapshot that shares it), MiB; a request that starts with a snapshot's tokens resumes there (-1: auto, 1/16 of "
-            "RAM, 1024 to 16384)");
+            "RAM, 1024 to 16384, less what an auto expert_dram_mib needs to hold every CPU expert, down to 1024)");
         add("kv_dir", "", "restart", "Caches", "str", "",
             "folder of the KV disk cache, a file per snapshot and per KV page, safe to delete at any time (empty: flashbang-kv in the "
             "temp folder)");

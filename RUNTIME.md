@@ -379,8 +379,8 @@ Loose `*.manifest.txt` trees (`tool/export_gguf.py`, `tool/manifest.py`) load to
 | experts | GPU, CPU | grouped GEMVs over resident (or uploaded) experts; CPU experts for misses |
 | combine | GPU, CPU | CPU: the misses' weighted sum into mapped host memory; GPU: FFN sum into `R` (GR write) |
 | head | GPU, CPU, IO | GR read + lm head, MTP pass; CPU sampling; IO the MTP inputs' embeddings |
-| copy | GPU streams | metadata, stage boundaries, routing, logits, MTP rows |
-| load | IO, GPU | weight loading, expert transfers, slot resets |
+| copy | GPU streams, IO | metadata, stage boundaries, routing, logits, MTP rows; IO: promotions' bundles through DRAM |
+| load | IO, GPU | weight loading, expert transfers, reads from the files, slot resets |
 | vision | GPU | one image through the encoder: a step of its own |
 
 ### 3.3 One QFN layer (`Pipe::plan` in `rt/qfn.h`)
@@ -389,13 +389,16 @@ Loose `*.manifest.txt` trees (`tool/export_gguf.py`, `tool/manifest.py`) load to
 GPU compute                     GPU copy                          CPU pool
 mixer L
 route L ───────── launch ─────► d2h routing + xf ─── done ──────► routing(): count, misses by domain
-experts L (resident)                                              per domain: IO reads of missing bundles,
-combine L ◄─────────────── completion edge ─────────────────────  gate/up, down, column sums into hyr (mapped)
+experts L (resident)                                              per domain: gate/up of DRAM hits at once, of
+                                                                  misses as IO reads them; down, column sums
+combine L ◄─────────────── completion edge ─────────────────────  into hyr (mapped)
 mixer L+1 ...
 ```
 
 - No misses (every expert resident in that layer): no CPU leg at all. Otherwise the combine waits on the CPU sum
   (a completion edge; with no actual misses that step it completes as soon as the routing lands).
+- A domain's experts in its DRAM cache start as soon as the routing lands, each missed one when its read is done,
+  so the reads overlap the CPU's work (GLM and DeepSeek the same).
 - CPU experts are dealt to domains by `expert % domains`, largest first. With enough experts each work item runs a
   whole expert; with few, rows are split in `C` chunks, and the last down chunk touching a sum column reduces it
   (`reduce_ready`). The sum order is always by expert number (deterministic rounding).
@@ -613,15 +616,18 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   `expert_host_copies` keeps uploaded bundles in DRAM so evictions need no d2h copy. Promotions are off.
 - **DRAM caches**: per CPU domain a cache of bundles `[gate | up | down]` (`expert_dram_mib` split evenly; -1, the
   default: every CPU expert as far as the RAM available at the start allows beside the n-gram and snapshot caches and
-  a reserve of an eighth of RAM, at least 16 GiB or a quarter of a smaller RAM), filled by IO reads (`fio::BlobLru`).
-  `preload` fills them at startup with the hottest non-resident experts, on their domain's CPUs (first touch).
+  a reserve of an eighth of RAM, at least 16 GiB or a quarter of a smaller RAM; an auto snapshot cache makes way for
+  it, down to 1 GiB, since a snapshot it drops is still on disk), filled by IO reads (`fio::BlobLru`).
+  `preload` fills them at startup with the hottest non-resident experts, on their domain's CPUs (first touch); in the
+  background its reads wait while a step's are in flight (`reading`), so a prompt that comes meanwhile has the drive.
   `expert_preload_all` instead loads every bundle into one immutable store (no cache). Under the cpu policy:
   - A miss of a step with prompt tokens evicts the lowest DRAM score (`drec`: the residency score with each step's
     units divided by its 1 + T / 32, so what a copy saves per unit of time), in order from a scan's 32 lowest. A
     prompt chunk uses nearly every expert of a layer, so an LRU cycles through them all; this way a prompt's experts
     make way for each other, and a decode's stay. Every other insertion evicts the least recent: decode misses less
     with recency than with scores.
-  - A promotion takes its hot expert out of DRAM (it moves to the GPU) and copies its cold one back from its slot:
+  - A promotion takes its hot expert out of DRAM (it moves to the GPU; a `copy` in the timeline, a `load` only when
+    DRAM lacks it and it is read from the files, which bench counts) and copies its cold one back from its slot:
     d2h into an 8-bundle pinned ring, paced by the hot reads, then an IO worker. Most of those are hit on the CPU
     later; without it a demoted expert is a file read away even when the cache could hold every CPU expert.
   - Up to 16 evicted bundles nobody holds are reused by the next loads of their size: fresh pages cost about as much
@@ -673,8 +679,8 @@ of other names (older versions') are deleted. A snapshot's record holds its toke
 tails, n-gram history, DFlash2's ring) and its last, partial page; a page holds every attention layer's K/V rows, the
 MTP layer's and QFN's indexer page; both in layer order (restores under any split). A save copies only the pages not
 stored yet and a restore only those not still in VRAM (section 6.4), so a tool loop's turn moves the slot state (59
-MiB for QFN) and its new pages, not the whole context's KV. Records and pages share a DRAM LRU (`kv_dram_mib`) in
-front of a file each (`kv_dir`, by default `flashbang-kv` in the temporary folder; aged out by `kv_disk_days`,
+MiB for QFN) and its new pages, not the whole context's KV. Records and pages share a DRAM LRU (`kv_dram_mib`; auto
+gives way to an auto expert DRAM cache, section 6.3) in front of a file each (`kv_dir`, by default `flashbang-kv` in the temporary folder; aged out by `kv_disk_days`,
 `kv_disk_gib`; a save touches the page files it refers to, at most hourly). One worker does the copies and, while no
 copy waits, the file writes. A request resumes from the longest snapshot that is a proper prefix of its prompt.
 `kv_fp` (model, formats, MTP, YaRN, layout) is hashed into every key: change it whenever what a page or snapshot holds

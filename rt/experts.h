@@ -20,6 +20,7 @@ struct ExpertCounts {
     atomic<uint64_t> n_all{ 0 };    // and all
     atomic<uint64_t> n_miss{ 0 };   // experts computed on the CPU so far (per step and layer)
     atomic<uint64_t> n_promo{ 0 };  // promotions so far
+    atomic<uint64_t> n_promo_read{ 0 };   // of them read from the files (not in a DRAM cache)
     vector<unique_ptr<fio::BlobLru>> dram;   // per CPU domain: bundles [gate rows | up rows | down rows]
 
     uint64_t dram_misses() const {
@@ -81,6 +82,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     } gate[NL];
 
     Lane* io = nullptr;   // the IO workers: file reads and DRAM copies
+    atomic<int> reading{ 0 };   // the steps' bundle() calls in flight: the preload waits while there are any
 
     // the expert policy (expert_policy): misses computed on the CPU, or exchanged with the GPU cache
     bool upload = false;     // upload or hybrid: misses can be uploaded
@@ -258,11 +260,15 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         }
     }
 
-    // expert e of layer l through its domain's DRAM cache
+    // expert e of layer l through its domain's DRAM cache; count: a step's (the preload's not)
     fio::BlobLru::Blob bundle(int l, int e, bool count = true, bool prompt = false) {
         const Layer& y = L[l];
-        return dram[dom(e)]->get((uint64_t)l * NE + e, 2 * FF * y.ldg + D * y.ldd, [&](uint8_t* p) { read_bundle(y, e, p); }, count,
-                                 prompt);
+        reading += count;
+        auto b = dram[dom(e)]->get((uint64_t)l * NE + e, 2 * FF * y.ldg + D * y.ldd, [&](uint8_t* p) { read_bundle(y, e, p); }, count,
+                                   prompt);
+        if (count && --reading == 0)
+            reading.notify_all();
+        return b;
     }
 
     const uint8_t* preloaded(int l, int e) const { return host_layer[l] + (size_t)e * L[l].bytes; }
@@ -364,7 +370,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     }
 
     // each domain's cache filled with its hottest experts that no GPU holds, the hottest last (most recent), read by up to
-    // 4 threads on that domain's CPUs (cpus[d]); join the returned threads to wait
+    // 4 threads on that domain's CPUs (cpus[d]), which wait while a step reads (the disk is theirs); join the returned
+    // threads to wait
     vector<thread> preload(const vector<CpuList>& cpus, bool background) {
         vector<thread> all;
         if (full)
@@ -386,8 +393,11 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             std::reverse(list->begin(), list->end());
             auto next = make_shared<atomic<size_t>>(0);
             for (auto& t : spawn(4, cpus[d], background, [this, list, next](int) {
-                     for (size_t k; (k = (*next)++) < list->size();)
+                     for (size_t k; (k = (*next)++) < list->size();) {
+                         for (int r; (r = reading.load()) > 0;)
+                             reading.wait(r);
                          bundle((*list)[k] / NE, (*list)[k] % NE, false);
+                     }
                  }))
                 all.push_back(std::move(t));
         }
@@ -672,13 +682,17 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             uint8_t* buf = ring + (n % RING) * stride;
             Job* rd = add_job(s, io, K_LOAD, l);   // immutable preload, else the DRAM cache (moves to the GPU), else files
             rd->aux = (uint32_t)nb;
-            rd->cpu = [this, &y, l, h, buf, nb](Job&, int) {
+            rd->cpu = [this, &y, l, h, buf, nb](Job& j, int) {
+                j.kind = K_COPY;   // in the timeline a load only when it reads the files
                 if (full)
                     memcpy(buf, preloaded(l, h), nb);
                 else if (auto bb = dram[dom(h)]->find((uint64_t)l * NE + h))
                     memcpy(buf, bb->data(), nb);
-                else
+                else {
+                    j.kind = K_LOAD;
                     read_bundle(y, h, buf);
+                    n_promo_read++;
+                }
                 if (!full)
                     dram[dom(h)]->erase((uint64_t)l * NE + h);
             };
@@ -703,7 +717,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
                 dn->what = C_XOUT;
                 dn->gpu = [bb, src, nb](Job&, void* st) { CK(cudaMemcpyAsync(bb, src, nb, cudaMemcpyDeviceToHost, (cudaStream_t)st)); };
                 dn->aux = (uint32_t)nb;
-                Job* kp = add_job(s, io, K_LOAD, l);
+                Job* kp = add_job(s, io, K_COPY, l);
                 kp->cpu = [this, l, c, bb, nb](Job&, int) {
                     heap::Scope scope(heap::Experts);
                     auto b = dram[dom(c)]->blob(nb);

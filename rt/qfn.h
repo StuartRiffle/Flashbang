@@ -2020,13 +2020,15 @@ template <class Sh> struct ModelT {
         Scratch buf;
         int C = 1;                          // row chunks per expert (work items per expert and phase)
         vector<fio::BlobLru::Blob> w;       // held until the CPU experts finish
-        vector<vector<int>> reads;
+        vector<vector<int>> reads;          // per CPU domain: the experts its DRAM cache misses
+        vector<vector<int>> hits;           // and those it holds
+        vector<Job*> after;                 // a missed expert's gate / up, released by its read
         std::once_flag once;   // routing and split down jobs, before the first domain starts
         vector<Job*> down;
         atomic<int> columns[RC]{};
     };
 
-    // loaded by the IO job before any CPU expert runs
+    // loaded by the IO job before its expert runs
     const uint8_t* bundle(Moe& mo, int l, int ui) {
         if (xc->full)
             return xc->preloaded(l, mo.used[ui]);
@@ -2117,7 +2119,6 @@ template <class Sh> struct ModelT {
         mo.h.resize(n);
         mo.out.resize(n);
         mo.w.resize(n);
-        mo.reads.resize(nd);
         size_t R = 0;
         for (int e : mo.used)
             R += mo.rows[e].size();
@@ -2249,12 +2250,32 @@ template <class Sh> struct PipeT {
         };
 
         sum->cpu = [m, mo, T](Job&, int i) { m->reduce(*mo, T, i); };
+        auto gate_up = [m, mo, l](int item) {   // chunk item % C of expert item / C (C 1: its down rows too)
+            m->expert_gu(l, *mo, item);
+            if (mo->C == 1)
+                m->expert_down(l, *mo, item);
+            else
+                release(mo->down[item / mo->C]);
+        };
+
+        // per CPU domain: the experts in its DRAM cache start at once (gu, released by rd's prep), each missed one when
+        // its read is done, so the reads overlap the CPU's work
         for (int d = 0; d < (int)xc->lane.size(); d++) {
+            Job* gu = add_job(s, xc->lane[d], K_EXPERTS, l);
+            gu->wait = 1;
+            gu->deps.push_back(ready);   // (for the hop statistics)
+            gu->prep = [mo, d](Job& j) { j.items = (int)mo->hits[d].size() * mo->C; };
+            gu->cpu = [mo, d, gate_up](Job&, int i) { gate_up(mo->hits[d][i / mo->C] * mo->C + i % mo->C); };
+            edge(gu, sum);
+
             Job* rd = add_job(s, xc->io, K_LOAD, l);
             rd->prep = [=](Job& j) {
                 std::call_once(mo->once, [&] {
                     if (route)
                         route();
+                    mo->reads.resize(xc->lane.size());
+                    mo->hits.resize(xc->lane.size());
+                    mo->after.resize(mo->used.size());
                     if (!mo->used.empty()) {   // a batch of misses reached the CPU: a mark with its experts
                         const uint64_t t = now_ns();
                         xc->n_miss += mo->used.size();
@@ -2292,43 +2313,40 @@ template <class Sh> struct PipeT {
                     s->left += (int)mo->down.size();
                 });
 
-                if (xc->full) {
+                if (xc->full)
                     xc->full_hits += mo->u0[d + 1] - mo->u0[d];
-                    j.items = 0;
-                    return;
-                }
-
-                auto& cache = *xc->dram[d];
                 for (int ui = mo->u0[d]; ui < mo->u0[d + 1]; ui++) {
-                    mo->w[ui] = cache.find((uint64_t)l * NE + mo->used[ui]);
-                    if (mo->w[ui])
+                    if (!xc->full) {
+                        auto& cache = *xc->dram[d];
+                        mo->w[ui] = cache.find((uint64_t)l * NE + mo->used[ui]);
+                        if (!mo->w[ui]) {
+                            Job* g = mo->after[ui] = add_job(s, xc->lane[d], K_EXPERTS, l);
+                            g->items = mo->C;
+                            g->wait = 1;
+                            g->cpu = [mo, ui, gate_up](Job&, int i) { gate_up(ui * mo->C + i); };
+                            edge(g, sum);
+                            s->left++;
+                            mo->reads[d].push_back(ui);
+                            continue;
+                        }
+
                         cache.hits++;
-                    else
-                        mo->reads[d].push_back(ui);
+                    }
+
+                    mo->hits[d].push_back(ui);
                 }
 
                 j.items = (int)mo->reads[d].size();
+                release(gu);
             };
 
             rd->cpu = [xc, mo, l, d, prompt = s->prefill > 0](Job&, int i) {
                 const int ui = mo->reads[d][i];
                 mo->w[ui] = xc->bundle(l, mo->used[ui], true, prompt);
+                release(mo->after[ui]);
             };
 
             edge(ready, rd);
-            Job* gu = add_job(s, xc->lane[d], K_EXPERTS, l);
-            gu->prep = [mo, d](Job& j) { j.items = (mo->u0[d + 1] - mo->u0[d]) * mo->C; };
-            gu->cpu = [m, mo, l, d](Job&, int i) {
-                const int item = mo->u0[d] * mo->C + i;
-                m->expert_gu(l, *mo, item);
-                if (mo->C == 1)
-                    m->expert_down(l, *mo, item);
-                else
-                    release(mo->down[item / mo->C]);
-            };
-
-            edge(rd, gu);
-            edge(gu, sum);
         }
 
         Job* done = add_job(s, m->cpu, K_COMBINE, l);   // the rows back to the pool once summed

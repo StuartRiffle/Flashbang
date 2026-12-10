@@ -1930,17 +1930,30 @@ int main(int argc, char** argv) {
     for (size_t d = 0; d < dcpus.size(); d++)
         dlanes.push_back(make_unique<CpuLane>(ndev + 2 + (int)d, "CPU d" + to_string(d), &cpool, 1 + (int)d, dworkers[d]));
     // the expert DRAM cache: expert_dram_mib, or (-1) every CPU expert as far as the RAM available at the start allows
-    // beside the n-gram (a model with a table) and snapshot caches (which fill as they go) and the reserve
+    // beside the n-gram (a model with a table) and snapshot caches (which fill as they go) and the reserve; an auto
+    // snapshot cache makes way for it, down to 1 GiB (a snapshot it drops is still on disk; an expert is read every miss)
     const bool ngram_tab = tc.model.find("per_layer_token_embd.weight");
+    auto cpu_room = [&](size_t& cpu) {   // the non-resident experts' bundles; returns the RAM for them and the snapshots
+        cpu = 0;
+        for (int l = 0; l < A::NL; l++)
+            cpu += (size_t)(A::NE - xc.resident_of(l)) * xc.L[l].bytes;
+        const size_t other = ram_reserve(ram_total) + ((size_t)(ngram_tab ? ngram_mib() : 0) << 20) + (spark ? spark_bytes() : 0);
+        return ram_avail > other ? ram_avail - other : 0;
+    };
+    auto kv_dram = [&]() -> size_t {
+        const size_t mib = (size_t)snapshot_mib() << 20;
+        if (dense || xc.full || cfg.i("kv_dram_mib") >= 0 || cfg.i("expert_dram_mib") >= 0)
+            return mib;
+        size_t cpu;
+        const size_t room = cpu_room(cpu);
+        return std::clamp<size_t>(room > cpu ? room - cpu : 0, 1ull << 30, mib);
+    };
     auto expert_dram = [&]() -> size_t {
         if (cfg.i("expert_dram_mib") >= 0)
             return (size_t)cfg.i("expert_dram_mib") << 20;
-        size_t cpu = 0;   // the non-resident experts' bundles
-        for (int l = 0; l < A::NL; l++)
-            cpu += (size_t)(A::NE - xc.resident_of(l)) * xc.L[l].bytes;
-        const size_t other = ((size_t)((ngram_tab ? ngram_mib() : 0) + snapshot_mib()) << 20) + (spark ? spark_bytes() : 0);
-        const size_t room = ram_avail > ram_reserve(ram_total) + other ? ram_avail - ram_reserve(ram_total) - other : 0;
-        return std::max<size_t>(std::min(cpu, room), 2ull << 30);
+        size_t cpu;
+        const size_t room = cpu_room(cpu), kv = kv_dram();
+        return std::max<size_t>(std::min(cpu, room > kv ? room - kv : 0), 2ull << 30);
     };
 
     if (!dense) {
@@ -1950,8 +1963,10 @@ int main(int argc, char** argv) {
         xc.domains(v, expert_dram());
         dxc.domains(v, 0);
         if (cfg.i("expert_dram_mib") < 0 && !xc.full)
-            printf("expert DRAM cache (auto): %.1f GiB of %.1f GiB available RAM (%.0f GiB in all, %.0f GiB kept free)\n",
-                   expert_dram() / 1073741824.0, ram_avail / 1073741824.0, ram_total / 1073741824.0, ram_reserve(ram_total) / 1073741824.0);
+            printf("expert DRAM cache (auto): %.1f GiB of %.1f GiB available RAM (%.0f GiB in all, %.0f GiB kept free, snapshots "
+                   "%.1f GiB)\n",
+                   expert_dram() / 1073741824.0, ram_avail / 1073741824.0, ram_total / 1073741824.0, ram_reserve(ram_total) / 1073741824.0,
+                   kv_dram() / 1073741824.0);
     }
 
     CpuLane io(ndev + 1, "IO", cfg.i("io_workers") > 0 ? cfg.i("io_workers") : workers);
@@ -2460,7 +2475,7 @@ int main(int argc, char** argv) {
     };
 
     auto kv_sizes = [&] {   // the DRAM caches' live settings
-        kv.dram.set_cap((size_t)snapshot_mib() << 20);
+        kv.dram.set_cap(kv_dram());
         kv.days = cfg.i("kv_disk_days");
         kv.gib = cfg.i("kv_disk_gib");
         if (!xc.dram.empty())
@@ -3759,8 +3774,8 @@ int main(int argc, char** argv) {
                         pstep = nullptr;
                     }
             if (!dense)
-                printf("bench: %llu expert promotions, residency check %s\n", (unsigned long long)xc.n_promo.load(),
-                       xc.verify_all() ? "FAILED" : "ok");
+                printf("bench: %llu expert promotions (%llu read from the files), residency check %s\n",
+                       (unsigned long long)xc.n_promo.load(), (unsigned long long)xc.n_promo_read.load(), xc.verify_all() ? "FAILED" : "ok");
             printf("bench: process CPU %.2f cores (all threads), GPU lane naps %.0f/s (poll spin %d us, max %d us)\n",
                    (cpu_seconds() - bench_cpu) / wall, bench_naps / wall, cfg.i("poll_spin_us"), cfg.i("poll_max_us"));
             for (int d = 0; d < ndev; d++) {
