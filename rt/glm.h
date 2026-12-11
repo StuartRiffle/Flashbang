@@ -31,7 +31,7 @@ using qfn::Wt;
 
 using XCache = ExpertCacheT<NL, NE, FF, D>;   // (layers 0 - 2: none)
 
-constexpr int TMAX = MT, LMAX = MS;   // tokens, logit rows a step
+inline int &TMAX = step_tokens, &LMAX = step_rows;   // tokens, logit rows a step
 constexpr int QC = 16;                // indexer queries a pass (its score rows)
 inline int& CTX = context_tokens;
 
@@ -81,7 +81,8 @@ struct Model {
     float* lg;              // router logits
     int* ids;
     float* wts;
-    int *pos, *ng, *gslot, *goff, *rows, *nmiss;
+    int *pos, *ng, *gslot, *goff, *rows, *tiles, *nmiss;
+    float* xs;               // NVFP4 experts' second scales (else 1): [layer][gate, up, down][expert]
     float *xf, *hg, *hu, *ys;   // the FFN input, the shared expert (dense layers: their FFN)
     float *gu, *hh, *yd, *yg;   // the resident experts
     float *Rg, *xh;             // the head's rows
@@ -123,11 +124,14 @@ struct Model {
     int *hids, *hpos;
     Meta* hm;
 
+    vector<float> hxs;   // xs for the CPU experts (empty: no scales)
+
     int graph_max = 16;
     GraphCache graphs;
 
     static constexpr int ER = 16;                      // embedding rows per work item
-    static constexpr size_t A2 = (TMAX + 2) * TOPK;    // routing entries per layer
+    static constexpr int MMA_T = 64;                   // tokens a step from which the experts run on the tensor cores
+    static size_t a2() { return (size_t)(TMAX + 2) * TOPK; }   // routing entries per layer
     static constexpr int RC = 8;                       // the CPU sum in RC column chunks
 
     Model(TensorCache& t, GpuLane* gl, CpuLane* c, XCache* x_, int a_, int b_, int ns) : tc(t), g(gl), cpu(c), xc(x_), l0(a_), l1(b_), nslot(ns) {}
@@ -245,6 +249,7 @@ struct Model {
         act.q = (int8_t*)dv(T2 * AQN / 4, "workspace: act.q");
         act.s = dv(T2 * AQN / 32, "workspace: act.s");
         act.m = dv(T2 * AQN / 16, "workspace: act.m");
+        const size_t A2 = a2();
         wts = dv(A2, "workspace: wts");
         gu = dv(A2 * 2 * FF, "Expert gate/up rows");
         hh = dv(A2 * FF, "Expert hidden rows");
@@ -254,6 +259,8 @@ struct Model {
         pos = (int*)dv(A2, "workspace: pos");
         rows = (int*)dv(A2, "workspace: rows");
         ng = (int*)dv(1, "workspace: ng");
+        tiles = (int*)dv(2 + NE + A2 / 8, "workspace: tiles");
+        xs = dv(3 * NL * NE, "workspace: expert scales");
         gslot = (int*)dv(NE, "workspace: gslot");
         goff = (int*)dv(NE + 1, "workspace: goff");
         nmiss = (int*)dv(1, "workspace: nmiss");
@@ -357,6 +364,20 @@ struct Model {
         else
             state_buffers(space_dv(sspace));
 
+        for (int l = NDENSE; l < NL; l++)   // (llama.cpp's conversion of an NVFP4 checkpoint keeps them beside the weights)
+            for (int k = 0; k < 3; k++)
+                if (const Tensor* t = m.find("blk." + to_string(l) + (k == 0 ? ".ffn_gate_exps.scale" : k == 1 ? ".ffn_up_exps.scale" : ".ffn_down_exps.scale"))) {
+                    hxs.resize((size_t)3 * NL * NE, 1.f);
+                    t->read(0, NE * 4, &hxs[((size_t)l * 3 + k) * NE]);
+                }
+        if (!hxs.empty()) {
+            int d0 = 0;
+            CK(cudaGetDevice(&d0));
+            CK(cudaSetDevice(g->device));
+            CK(cudaMemcpy(xs, hxs.data(), hxs.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaSetDevice(d0));
+        }
+
         const size_t T2 = TMAX + 2;
         auto hp = [&](size_t n, const char* label) {
             float* p = (float*)pinned->alloc(n * 4, label);
@@ -379,6 +400,7 @@ struct Model {
         }
         if (df_on())
             df.staging(hp, l0 == 0);
+        const size_t A2 = a2();
         hwts = hp(A2 * NL, "staging: hwts");
         hids = (int*)hp(A2 * NL, "staging: hids");
         hpos = (int*)hp(A2 * NL, "staging: hpos");
@@ -431,20 +453,33 @@ struct Model {
 
     // ---- GPU pieces
 
-    // Y[M][N] = X[M][K] W^T: float weights by op_gemvf (bf16 decode sizes op_gemvb), quantized ones by fbcu
+    // Y[M][N] = X[M][K] W^T: float weights in a GEMV that splits their long rows (op_gemvf; bf16 at few rows op_gemvb) or, read
+    // once, on the tensor cores (op_gemmf: about 20 us at least); quantized ones by fbcu
     void gemm(const Wt& wt, const float* X, float* Y, int M, cudaStream_t st, const Wt* prev = nullptr) {
-        if (wt.type == fb::T_BF16 && op_gemvb(wt.p, wt.N, Y, nullptr, 0, nullptr, X, M, wt.K, st))
+        if (wt.type == fb::T_BF16 && M <= (wt.K < 1024 ? 8 : 4) && op_gemvb(wt.p, wt.N, Y, nullptr, 0, nullptr, X, M, wt.K, st))
             return;
         if (wt.type == fb::T_F32 || wt.type == fb::T_F16 || wt.type == fb::T_BF16) {
-            op_gemvf(wt.p, wt.type == fb::T_F32 ? 0 : wt.type == fb::T_F16 ? 1 : 2, X, Y, M, wt.N, wt.K, st);
+            const int ft = wt.type == fb::T_F32 ? 0 : wt.type == fb::T_F16 ? 1 : 2;
+            if (wt.K < 1024 ? M > 8 : M > 16 && wt.N > 32 && wt.N * M > 12000)
+                op_gemmf(wt.p, ft, X, Y, M, wt.N, wt.K, 1, st);
+            else
+                op_gemvf(wt.p, ft, X, Y, M, wt.N, wt.K, st, 1024);
             return;
         }
 
         const auto fl = [](int t) { return t == fb::T_F32 || t == fb::T_F16 || t == fb::T_BF16; };
         if (!prev || fl(prev->type) || prev->K != wt.K || cu_act(prev->type) != cu_act(wt.type))
             cu_quant(wt.type, X, M, wt.K, act);   // every K is a multiple of 256
-        const bool gemv = M <= 8 || (M <= 16 && wt.N <= 16384) || (M <= 32 && wt.N <= 4096);
-        cu_gemm(wt.type, wt.p, wt.ld, act, Y, M, wt.N, wt.K, gemv ? CU_GEMV : CU_MMA);
+        // the GEMV reads the weights once for every 8 rows: more on the tensor cores, up to 32 in 32-row tiles
+        cu_gemm(wt.type, wt.p, wt.ld, act, Y, M, wt.N, wt.K, M <= 8 ? CU_GEMV : M <= 32 ? CU_MMA32 : CU_MMA);
+    }
+
+    // y[t][h] = W[h] x[t][h] for the attention's heads: W bf16 [AH][N][K]
+    void headmm(const Wt& wt, const float* x, float* y, int N, int K, int T, cudaStream_t st) {
+        if (T > 16)
+            op_gemmf(wt.p, 2, x, y, T, N, K, AH, st);
+        else
+            glm_headmm(wt.p, x, (size_t)AH * K, y, AH, N, K, T, st);
     }
 
     static const float* fp(const Wt& t) { return (const float*)t.p; }
@@ -455,8 +490,7 @@ struct Model {
         if (qfn::dflash)
             df.tap(R, l, T, st);   // the drafter's taps: the mean of the layer input's copies
         gemm(lw.hc_fn[0], R, raw, T, st);
-        glm_hc_mix(raw, R, fp(lw.hc_scale[0]), fp(lw.hc_base[0]), eps, heps, iters, mixa, T, st);
-        glm_hc_pre(R, mixa, fp(lw.attn_norm), x, eps, T, st);
+        glm_hc_in(raw, R, fp(lw.hc_scale[0]), fp(lw.hc_base[0]), fp(lw.attn_norm), eps, heps, iters, mixa, x, T, st);
         if (is_attn(l))
             attention(l, T, st);
         else
@@ -495,7 +529,7 @@ struct Model {
         gemm(lw.q_a, x, qr, T, st);
         op_rms(qr, QR, qr, QR, fp(lw.q_norm), 1, T, QR, eps, st);
         gemm(lw.q_b, qr, q, T, st);
-        glm_headmm(lw.kb.p, q, (size_t)AH * AQ, qa, AH, AD, AQ, T, st);
+        headmm(lw.kb, q, qa, AD, AQ, T, st);
         gemm(lw.kv, x, lat, T, st);
         op_rms(lat, AD, lat, AD, fp(lw.kv_norm), 1, T, AD, eps, st);
         gemm(lw.ik, x, ikb, T, st);
@@ -515,7 +549,7 @@ struct Model {
         }
 
         glm_attn(qa, pg, sel, kvt, o, part, T, md, st);
-        glm_headmm(lw.vb.p, o, (size_t)AH * AD, ov, AH, AQ, AD, T, st);
+        headmm(lw.vb, o, ov, AQ, AD, T, st);
         gemm(lw.wo, ov, y, T, st);
     }
 
@@ -523,8 +557,7 @@ struct Model {
     void route(int l, int T, cudaStream_t st) {
         Layer& lw = L[l];
         gemm(lw.hc_fn[1], R, raw, T, st);
-        glm_hc_mix(raw, R, fp(lw.hc_scale[1]), fp(lw.hc_base[1]), eps, heps, iters, mixf, T, st);
-        glm_hc_pre(R, mixf, fp(lw.ffn_norm), xf, eps, T, st);
+        glm_hc_in(raw, R, fp(lw.hc_scale[1]), fp(lw.hc_base[1]), fp(lw.ffn_norm), eps, heps, iters, mixf, xf, T, st);
         if (l < NDENSE) {
             gemm(lw.gate, xf, hg, T, st);
             gemm(lw.up, xf, hu, T, st, &lw.gate);
@@ -544,11 +577,23 @@ struct Model {
     void moe(int l, int T, cudaStream_t st) {
         const XCache::Layer& xl = xc->L[l];
         const int A = T * TOPK, gmax = std::min({ A, (int)xl.ex.size(), NE });
-        cu_quant(xl.tg, xf, T, D, act);
-        cu_gemv_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
-        glm_swiglu_rows(gu, hh, A, clamp, st);
-        cu_quant(xl.td, hh, A, FF, act);
-        cu_gemv_grouped(xl.td, xl.slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
+        const uint8_t* wd = xl.slab + 2 * FF * xl.ldg;
+        const bool mma = T >= MMA_T;   // many rows an expert: each expert's weights read once, on the tensor cores
+        cu_quant(xl.tg, xf, T, D, act, mma ? CU_GROUPED : CU_AUTO);
+        if (mma) {
+            cu_mma_tiles(xl.tg, D, ng, goff, gmax, tiles);
+            cu_mma_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, tiles, gslot, goff, rows, gmax, A, act, gu, 2 * FF, D);
+        } else {
+            cu_gemv_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
+        }
+        glm_swiglu_rows(gu, hh, A, clamp, hxs.empty() ? nullptr : xs + (size_t)l * 3 * NE, ids, pos, st);
+        cu_quant(xl.td, hh, A, FF, act, mma ? CU_GROUPED : CU_AUTO);
+        if (mma && cu_fp4(xl.td, FF) != cu_fp4(xl.tg, D))
+            cu_mma_tiles(xl.td, FF, ng, goff, gmax, tiles);
+        if (mma)
+            cu_mma_grouped(xl.td, wd, xl.ldd, xl.bytes, tiles, gslot, goff, nullptr, gmax, A, act, yd, D, FF);
+        else
+            cu_gemv_grouped(xl.td, wd, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, act, yd, D, FF);
         glm_moe_gather(yd, pos, wts, yg, T, st);
     }
 
@@ -573,7 +618,7 @@ struct Model {
 
     void head(int nlog, cudaStream_t st) {
         op_gather_rows(R, DR, nlog, Rg, md, st);
-        glm_hc_pre(Rg, nullptr, fp(out_norm), xh, eps, nlog, st);
+        glm_hc_mean(Rg, fp(out_norm), xh, eps, nlog, st);
         gemm(out, xh, logits, nlog, st);
     }
 
@@ -703,9 +748,9 @@ struct Model {
 
     // layer l's routing of T tokens (from the GPU): the misses' rows by expert
     void routing(Moe& mo, int l, int T, int workers) {
-        const int* rid = hids + l * A2;
-        const int* rpos = hpos + l * A2;
-        const float* rwts = hwts + l * A2;
+        const int* rid = hids + l * a2();
+        const int* rpos = hpos + l * a2();
+        const float* rwts = hwts + l * a2();
         mo.rows.resize(NE);
         int hit = 0;
         for (int i = 0; i < T * TOPK; i++) {
@@ -773,6 +818,8 @@ struct Model {
         const int r0 = span(FF, mo.C, item % mo.C), n = span(FF, mo.C, item % mo.C + 1) - r0;
         const int M = (int)mo.rows[mo.used[ui]].size();
         const uint8_t* b = bundle(mo, l, ui);
+        const float* sc = hxs.empty() ? nullptr : &hxs[(size_t)l * 3 * NE + mo.used[ui]];
+        const float sg = sc ? sc[0] : 1, su = sc ? sc[NE] : 1, sd = sc ? sc[2 * NE] : 1;
         vector<float> gate((size_t)M * n), up((size_t)M * n);
         cpu_gemm(xl.tg, b + r0 * xl.ldg, xl.ldg, mo.xe[ui], M, D, gate.data(), n);
         cpu_gemm(xl.tg, b + (FF + r0) * xl.ldg, xl.ldg, mo.xe[ui], M, D, up.data(), n);
@@ -780,8 +827,8 @@ struct Model {
             float* h = mo.h[ui] + (size_t)i * FF + r0;
             const float *gr = gate.data() + (size_t)i * n, *ur = up.data() + (size_t)i * n;
             for (int k = 0; k < n; k++) {
-                const float gv = std::min(gr[k], clamp), uv = std::clamp(ur[k], -clamp, clamp);
-                h[k] = qfn::silu(gv) * uv;
+                const float gv = std::min(sg * gr[k], clamp), uv = std::clamp(su * ur[k], -clamp, clamp);
+                h[k] = sd * qfn::silu(gv) * uv;
             }
         }
     }
@@ -1182,7 +1229,7 @@ struct Pipe {
                     Job* to_cpu = add_job(s, m->g, K_COPY, l, 2);
                     to_cpu->what = C_TO_CPU;
                     to_cpu->gpu = [m, l, T](Job&, void* st) {
-                        const size_t A = (size_t)T * TOPK, o = l * Model::A2;
+                        const size_t A = (size_t)T * TOPK, o = l * Model::a2();
                         CK(cudaMemcpyAsync(m->hids + o, m->ids, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
                         CK(cudaMemcpyAsync(m->hwts + o, m->wts, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
                         CK(cudaMemcpyAsync(m->hpos + o, m->pos, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));

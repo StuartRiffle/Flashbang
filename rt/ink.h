@@ -747,13 +747,13 @@ struct Model {
         gemm(lw.router, xf, lg, T, st);
         ink_route(lg, fp(lw.bias), rscale, gs + NE, T, ids, wts, xl.dslot, ng, gslot, goff, rows, pos, nmiss, st);
         cu_mark(CU_BRANCH);
+        const bool mma = T >= MMA_T;   // many rows an expert: each expert's weights read once, on the tensor cores
         if (xl.tg != fb::T_BF16)
-            cu_quant(xl.tg, xf, T, D, act);
+            cu_quant(xl.tg, xf, T, D, act, mma ? CU_GROUPED : CU_AUTO);
         cu_mark(CU_JOIN);
         const int A = T * TOPK, gmax = std::min({ A, (int)xl.ex.size(), NE });
-        const bool mma = T >= MMA_T;   // many rows an expert: each expert's weights read once, on the tensor cores
         if (mma)
-            cu_mma_tiles(ng, goff, gmax, tiles);
+            cu_mma_tiles(xl.tg, D, ng, goff, gmax, tiles);
         if (xl.tg == fb::T_BF16) {
             ink_gemv_bf16_grouped(xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, xf, gu, 2 * FF, D, st);
         } else {
@@ -762,14 +762,17 @@ struct Model {
             else
                 cu_gemv_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
         }
-        const int qd = xl.td == fb::T_BF16 ? 0 : cu_act(xl.td), fq = (qd >> 8) <= 128 ? qd : 0;   // the down rows quantized by ink_situ
+        const int qd = xl.td == fb::T_BF16 || (mma && cu_fp4(xl.td, FF)) ? 0 : cu_act(xl.td);
+        const int fq = (qd >> 8) <= 128 ? qd : 0;   // the down rows quantized by ink_situ
         ink_situ(gu, hh, ids, pos, gs, beta, lbeta, T, act, fq, st);
         const uint8_t* wd = xl.slab + 2 * FF * xl.ldg;
         if (xl.td == fb::T_BF16) {
             ink_gemv_bf16_grouped(wd, xl.ldd, xl.bytes, ng, gslot, goff, nullptr, gmax, hh, yd, D, FF, st);
         } else {
             if (!fq)
-                cu_quant(xl.td, hh, A, FF, act);
+                cu_quant(xl.td, hh, A, FF, act, mma ? CU_GROUPED : CU_AUTO);
+            if (mma && cu_fp4(xl.td, FF) != cu_fp4(xl.tg, D))
+                cu_mma_tiles(xl.td, FF, ng, goff, gmax, tiles);
             if (mma)
                 cu_mma_grouped(xl.td, wd, xl.ldd, xl.bytes, tiles, gslot, goff, nullptr, gmax, A, act, yd, D, FF);
             else

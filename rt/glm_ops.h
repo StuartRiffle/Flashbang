@@ -4,12 +4,13 @@
 #include "ops.h"
 
 // ---- hyper-connections, as DSF's (rt/dsf_ops.h dsf_hc_*), copies of 4096
-// a sublayer's coefficients from raw = fn . R (before the RMS of R's 4 x 4096): per token [pre 4 | post 4 | comb 16] =
-// sigmoid(raw s0 / rms + b) + heps, 2 sigmoid(raw s1 / rms + b), Sinkhorn(raw s2 / rms + b)
-void glm_hc_mix(const float* raw, const float* R, const float* scale, const float* base, float eps, float heps, int iters, float* mix,
-                int T, cudaStream_t st);
-// out[t] = RMSNorm(sum_c pre[t][c] R[t][c]; w), pre the first 4 of mix's rows of 24 (mix null: the mean of the copies)
-void glm_hc_pre(const float* R, const float* mix, const float* w, float* out, float eps, int T, cudaStream_t st);
+// a sublayer's coefficients from raw = fn . R (before the RMS of R's 4 x 4096): per token mix = [pre 4 | post 4 | comb 16] =
+// sigmoid(raw s0 / rms + b) + heps, 2 sigmoid(raw s1 / rms + b), Sinkhorn(raw s2 / rms + b); and the sublayer's input
+// out[t] = RMSNorm(sum_c pre[t][c] R[t][c]; w)
+void glm_hc_in(const float* raw, const float* R, const float* scale, const float* base, const float* w, float eps, float heps, int iters,
+               float* mix, float* out, int T, cudaStream_t st);
+// out[t] = RMSNorm(the mean of the copies R[t]; w)
+void glm_hc_mean(const float* R, const float* w, float* out, float eps, int T, cudaStream_t st);
 // R[t][k] = post[t][k] y[t] + sum_j comb[t][j][k] R[t][j]
 void glm_hc_post(float* R, const float* y, const float* mix, int T, cudaStream_t st);
 // the FFN's sum y = ys + yg (resident experts, if yg) + yr (the CPU's, mapped host memory, if *nmiss), then glm_hc_post
@@ -50,8 +51,8 @@ void glm_attn(const float* q, const void* pages, const int* sel, int kvt, float*
 void glm_route(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off,
                int* rows, int* pos, int* nmiss, cudaStream_t st);
 // SwiGLU with the clamps: silu(min(g, c)) clamp(u, -c, c); rows of [gate 2048 | up 2048] into h rows of 2048, or (two
-// buffers) g *= .. in place
-void glm_swiglu_rows(const float* gu, float* h, int rows, float c, cudaStream_t st);
+// buffers) g *= .. in place. xs (or null): the experts' scales of gate, up and, on h, down; assignment i (ids) is row pos[i]
+void glm_swiglu_rows(const float* gu, float* h, int rows, float c, const float* xs, const int* ids, const int* pos, cudaStream_t st);
 void glm_swiglu(float* g, const float* u, size_t n, float c, cudaStream_t st);
 // yg[t] = sum over the token's resident experts k of wts * yd[pos]
 void glm_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st);

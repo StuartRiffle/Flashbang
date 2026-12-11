@@ -197,6 +197,15 @@
       "sha256": "8984a026e4f779d1b5d5421a845b963bed5c1bc0f95f4bd512a66f43eb3bff16",
       "core": 139390201208,
       "source": "ggml-org/GLM-5.3-Flash-GGUF GLM-5.3-Flash-Q2_K"
+    },
+    {
+      "key": "glm-q4",
+      "file": "GLM-5.3-Flash-Q4.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/GLM-5.3-Flash-Flashbang/resolve/1feecd382f11bacbdf31435f1bf97b25a3733dfb/GLM-5.3-Flash-Q4.flashbang.zip",
+      "size": 188325974246,
+      "sha256": "f04e3674d74ee04823148a36fcce7d7c5d2c7997f4295f1bffbc410b89f651ee",
+      "core": 186953608568,
+      "source": "ggml-org/GLM-5.3-Flash-GGUF GLM-5.3-Flash-Q4_K"
     }
   ]
 }

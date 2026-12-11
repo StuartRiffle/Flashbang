@@ -1294,6 +1294,73 @@
         "sha256": "30b85b6b9659f2e78aa259f8faf5d920a68dee7c9ced3fa6dba1f19f2bc4fca1",
         "size": 1070
       }
+    },
+    "glm-q4": {
+      "model": "glm",
+      "quant": "Q4",
+      "name": "GLM-5.3-Flash-Q4",
+      "text": [
+        {
+          "url": "https://huggingface.co/ggml-org/GLM-5.3-Flash-GGUF/resolve/93ae818df1f051c6ae901ca798baf5e13be654b3/GLM-5.3-Flash-Q4_K-00001-of-00002.gguf",
+          "name": "GLM-5.3-Flash-Q4_K-00001-of-00002.gguf",
+          "sha256": "a1e9bcead2fce5ca96f5a4ef54dc77ad6dd9ba77ecde57f812e875e6d3e33f07",
+          "size": 9429856
+        },
+        {
+          "url": "https://huggingface.co/ggml-org/GLM-5.3-Flash-GGUF/resolve/93ae818df1f051c6ae901ca798baf5e13be654b3/GLM-5.3-Flash-Q4_K-00002-of-00002.gguf",
+          "name": "GLM-5.3-Flash-Q4_K-00002-of-00002.gguf",
+          "sha256": "27636dd16f76d39aa95db1de081cf458f705f1c78f8f1010b2fac3edc416c116",
+          "size": 181363033792
+        }
+      ],
+      "vision": [
+        {
+          "url": "https://huggingface.co/ggml-org/GLM-5.3-Flash-GGUF/resolve/93ae818df1f051c6ae901ca798baf5e13be654b3/mmproj-GLM-5.3-Flash-Q8_0.gguf",
+          "name": "mmproj-GLM-5.3-Flash-Q8_0.gguf",
+          "sha256": "b15ac9937afb0f6f89f0619edad57439dea658101b65e68cbcb63abec3700d73",
+          "size": 652829376
+        }
+      ],
+      "mtp": {
+        "url": "https://huggingface.co/ggml-org/GLM-5.3-Flash-GGUF/resolve/93ae818df1f051c6ae901ca798baf5e13be654b3/mtp-GLM-5.3-Flash-Q4_0.gguf",
+        "name": "mtp-GLM-5.3-Flash-Q4_0.gguf",
+        "sha256": "05aad8174f8dbc86510eb416f51d990adc971ff302a0f920e2437ecf01aacb02",
+        "size": 4947286976,
+        "prefix": "mtp."
+      },
+      "dflash": {
+        "name": "glm-5.3-flash-dflash2-q8.gguf",
+        "source": "dflash2_glm",
+        "sha256": "19ac1a58a466a80dc00702aa16759a71ecc93eee285d34697e67ca73ddc66bec",
+        "size": 1319250080,
+        "quant": "q8_0"
+      },
+      "assets": [
+        {
+          "url": "https://huggingface.co/zai-org/GLM-5.3-Flash/resolve/46a050bec13002ad29ee795c16e61cf4fa3c4a9c/tokenizer.json",
+          "name": "tokenizer.json",
+          "sha256": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+          "size": 20217442
+        },
+        {
+          "url": "https://huggingface.co/zai-org/GLM-5.3-Flash/resolve/46a050bec13002ad29ee795c16e61cf4fa3c4a9c/chat_template.jinja",
+          "name": "chat_template.jinja",
+          "sha256": "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
+          "size": 10830
+        },
+        {
+          "url": "https://huggingface.co/zai-org/GLM-5.3-Flash/resolve/46a050bec13002ad29ee795c16e61cf4fa3c4a9c/generation_config.json",
+          "name": "generation_config.json",
+          "sha256": "230c30609ecbbb9e6583bedde8e7bdda0c6eb8fe5fad0eaeb3d1b293d751cb4f",
+          "size": 194
+        }
+      ],
+      "license": {
+        "url": "https://huggingface.co/zai-org/GLM-5.3-Flash/resolve/46a050bec13002ad29ee795c16e61cf4fa3c4a9c/LICENSE",
+        "name": "LICENSE",
+        "sha256": "30b85b6b9659f2e78aa259f8faf5d920a68dee7c9ced3fa6dba1f19f2bc4fca1",
+        "size": 1070
+      }
     }
   },
   "qfn_mtp": {

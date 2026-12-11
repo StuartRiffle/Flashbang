@@ -78,7 +78,7 @@ __global__ void k_ctx(const float* kv, size_t ls, DfNorms kn, float eps, float t
         a[i] = src[l + 32 * i];
     if (w < NKV)
         head_norm_rope(a, kn.w[layer], eps, l, p, theta);
-    __nv_bfloat16* dst = ring + (((size_t)slot * NL + layer) * RING + p % RING) * 2 * KVW + w * HD;
+    __nv_bfloat16* dst = ring + (((size_t)slot * NL + layer) * S::RING + p % S::RING) * 2 * KVW + w * HD;
     for (int i = 0; i < 4; i++)
         dst[l + 32 * i] = __float2bfloat16(a[i]);
 }
@@ -119,7 +119,7 @@ template <class S> __global__ void k_qk(float* qkv, const float* qn, const float
 // part, merged by the last block of the (draft block, q heads) to finish: each row's split weights first
 constexpr int QR = BS * 4, SKT = 32, KLD = HD + 2, SQ = HD + 4;
 static_assert(SPLIT <= 16 && QR * 8 == 256, "the merge: 8 threads a row, two splits each");
-__device__ unsigned g_cnt[NDM * 8];   // (up to 32 q heads)
+__device__ unsigned g_cnt[MSX / BS * 8];   // (up to 32 q heads)
 template <class S>
 __global__ void __launch_bounds__(256) k_attn(const float* qkv, const __nv_bfloat16* ring, int layer, float* out, const Meta* m, float* part) {
     constexpr int NH = S::NH, QKV = S::QKV, KVW = S::KVW;
@@ -141,7 +141,7 @@ __global__ void __launch_bounds__(256) k_attn(const float* qkv, const __nv_bfloa
         return;
 
     const int kb = sp * nt / ne * SKT, ke = min(nk, (sp + 1) * nt / ne * SKT);
-    const __nv_bfloat16* rl = ring + ((size_t)m->sslot[g] * NL + layer) * RING * 2 * KVW;
+    const __nv_bfloat16* rl = ring + ((size_t)m->sslot[g] * NL + layer) * S::RING * 2 * KVW;
     {   // (every load issued before the first store)
         constexpr int NQ = QR * HD / 256;
         float qv[NQ];
@@ -174,7 +174,7 @@ __global__ void __launch_bounds__(256) k_attn(const float* qkv, const __nv_bfloa
                 const int u = k0 + w + 8 * j;
                 kf[j] = vf[j] = make_float4(0.f, 0.f, 0.f, 0.f);
                 if (u < nc) {   // the context's, from the ring (bf16)
-                    const __nv_bfloat16* kr = rl + (size_t)((j0 + u) % RING) * 2 * KVW + kh * HD + 4 * lane;
+                    const __nv_bfloat16* kr = rl + (size_t)((j0 + u) % S::RING) * 2 * KVW + kh * HD + 4 * lane;
                     const uint2 a = *(const uint2*)kr, b = *(const uint2*)(kr + KVW);
                     kf[j] = make_float4(__uint_as_float(a.x << 16), __uint_as_float(a.x & 0xffff0000u), __uint_as_float(a.y << 16),
                                         __uint_as_float(a.y & 0xffff0000u));
@@ -334,7 +334,7 @@ __device__ __forceinline__ bool better(float av, int ai, float bv, int bi) {
 // a block of 256 a draft block, its positions in turn: the TOPK candidates best first (each round the best below the
 // last one picked), the bilinear scores of the token before against them (warp w: candidates w, w + 8), the argmax
 __global__ void __launch_bounds__(256) k_walk(const float* cval, const int* cidx, const int* ccnt, int ccap, const float* gate,
-                                              const __nv_bfloat16* prev, const __nv_bfloat16* next, int* did, float* conf) {
+                                              const __nv_bfloat16* prev, const __nv_bfloat16* next, int* did, float* conf, int ndm) {
     __shared__ float sv[TOPK], sag[RANK], ssc[TOPK], wv[8];
     __shared__ int si[TOPK], wi[8];
     const int g = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
@@ -385,7 +385,7 @@ __global__ void __launch_bounds__(256) k_walk(const float* cval, const int* cidx
             __syncthreads();
         }
 
-        const int pred = did[(i - 1) * NDM + g];
+        const int pred = did[(i - 1) * ndm + g];
         for (int q = tid; q < RANK; q += 256)
             sag[q] = __bfloat162float(prev[(size_t)pred * RANK + q]) * gate[(size_t)r * RANK + q];
         __syncthreads();
@@ -407,8 +407,8 @@ __global__ void __launch_bounds__(256) k_walk(const float* cval, const int* cidx
             float z = 0;
             for (int c = 0; c < TOPK; c++)
                 z += expf(ssc[c] - ssc[j]);
-            did[i * NDM + g] = si[j];
-            conf[i * NDM + g] = 1.f / z;
+            did[i * ndm + g] = si[j];
+            conf[i * ndm + g] = 1.f / z;
         }
         __syncthreads();
     }
@@ -454,6 +454,6 @@ DF_OPS(D27)
 DF_OPS(Glm)
 
 void df_walk(const float* cval, const int* cidx, const int* ccnt, int ccap, const float* gate, const void* prev, const void* next, int* did,
-             float* conf, int nd, cudaStream_t st) {
-    cu_launch(k_walk, nd, 256, 0, st, cval, cidx, ccnt, ccap, gate, (const __nv_bfloat16*)prev, (const __nv_bfloat16*)next, did, conf);
+             float* conf, int ndm, int nd, cudaStream_t st) {
+    cu_launch(k_walk, nd, 256, 0, st, cval, cidx, ccnt, ccap, gate, (const __nv_bfloat16*)prev, (const __nv_bfloat16*)next, did, conf, ndm);
 }

@@ -254,15 +254,18 @@ template <int WT> __global__ void __launch_bounds__(256) k_gemvf_k(const void* W
 
 // prefill-sized GEMM on the tensor cores: Y = X W^T with X f32 as two TF32 terms (hi + lo: about f32 accuracy) and W
 // f16 / bf16 (exact in TF32) or f32 (two terms as well). Block tile 64 x 64, K steps of 32, 4 warps of 32 x 32;
-// gridDim.z > 1 splits K (g_part)
+// gridDim.z > 1 splits K (g_part). H matrices, each with its own K of a row's inputs and N of its outputs
 using namespace nvcuda;
 
-template <int WT> __global__ void __launch_bounds__(128) k_gemm_tc(const void* W, const float* X, float* Y, int M, int N, int K, int kc) {
+template <int WT> __global__ void __launch_bounds__(128) k_gemm_tc(const void* Wp, const float* Xp, float* Yp, int M, int N, int K, int H, int kc) {
     constexpr int BM = 64, BN = 64, BK = 32, LD = BK + 4, LC = BN + 4;
     __shared__ __align__(32) float tile[(BM + BN) * LD];
     float *As = tile, *Bs = tile + BM * LD, *Cs = tile;   // the epilogue reuses the input tiles after the final barrier
-    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN, wid = threadIdx.x >> 5, wm = wid >> 1, wn = wid & 1;
+    const int nb = gridDim.x / H, h = blockIdx.x / nb;
+    const int m0 = blockIdx.y * BM, n0 = blockIdx.x % nb * BN, wid = threadIdx.x >> 5, wm = wid >> 1, wn = wid & 1;
     const int k0 = blockIdx.z * kc, k1 = min(K, k0 + kc);
+    const void* W = (const char*)Wp + (size_t)h * N * K * (WT ? 2 : 4);
+    const float* X = Xp + (size_t)h * K;
     wmma::fragment<wmma::accumulator, 16, 16, 8, float> c[2][2];
     for (int i = 0; i < 2; i++)
         for (int j = 0; j < 2; j++)
@@ -270,7 +273,7 @@ template <int WT> __global__ void __launch_bounds__(128) k_gemm_tc(const void* W
     for (int kb = k0; kb < k1; kb += BK) {
         for (int i = threadIdx.x; i < BM * BK / 4; i += 128) {   // X tile, float4s
             const int r = i / (BK / 4), c4 = i % (BK / 4);
-            const float4 v = m0 + r < M ? *(const float4*)(X + (size_t)(m0 + r) * K + kb + c4 * 4) : make_float4(0, 0, 0, 0);
+            const float4 v = m0 + r < M ? *(const float4*)(X + (size_t)(m0 + r) * K * H + kb + c4 * 4) : make_float4(0, 0, 0, 0);
             float* d = As + r * LD + c4 * 4;
             d[0] = v.x;
             d[1] = v.y;
@@ -280,7 +283,7 @@ template <int WT> __global__ void __launch_bounds__(128) k_gemm_tc(const void* W
 
         for (int i = threadIdx.x; WT == 0 && i < BN * BK / 4; i += 128) {   // W tile, float4s
             const int r = i / (BK / 4), c4 = i % (BK / 4);
-            const float4 v = *(const float4*)((const float*)W + (size_t)(n0 + r) * K + kb + c4 * 4);
+            const float4 v = n0 + r < N ? *(const float4*)((const float*)W + (size_t)(n0 + r) * K + kb + c4 * 4) : make_float4(0, 0, 0, 0);
             float* d = Bs + r * LD + c4 * 4;
             d[0] = v.x;
             d[1] = v.y;
@@ -290,7 +293,7 @@ template <int WT> __global__ void __launch_bounds__(128) k_gemm_tc(const void* W
 
         for (int i = threadIdx.x; WT && i < BN * BK / 8; i += 128) {   // or 8 halves at a time
             const int r = i / (BK / 8), c8 = i % (BK / 8);
-            const uint4 v = *(const uint4*)((const uint16_t*)W + (size_t)(n0 + r) * K + kb + c8 * 8);
+            const uint4 v = n0 + r < N ? *(const uint4*)((const uint16_t*)W + (size_t)(n0 + r) * K + kb + c8 * 8) : make_uint4(0, 0, 0, 0);
             const uint32_t w4[4] = { v.x, v.y, v.z, v.w };
             float* d = Bs + r * LD + c8 * 8;
             for (int e = 0; e < 4; e++) {
@@ -345,32 +348,41 @@ template <int WT> __global__ void __launch_bounds__(128) k_gemm_tc(const void* W
         for (int j = 0; j < 2; j++)
             wmma::store_matrix_sync(Cs + (wm * 32 + i * 16) * LC + wn * 32 + j * 16, c[i][j], LC, wmma::mem_row_major);
     __syncthreads();
-    float* out = gridDim.z > 1 ? g_part + (size_t)blockIdx.z * M * N : Y;
+    float* out = (gridDim.z > 1 ? g_part + (size_t)blockIdx.z * M * N * H : Yp) + (size_t)h * N;
     for (int i = threadIdx.x; i < BM * BN; i += 128) {
         const int r = i / BN, cc = i % BN;
-        if (m0 + r < M)
-            out[(size_t)(m0 + r) * N + n0 + cc] = Cs[r * LC + cc];
+        if (m0 + r < M && n0 + cc < N)
+            out[(size_t)(m0 + r) * N * H + n0 + cc] = Cs[r * LC + cc];
     }
 }
 
-// K split so that about 256 blocks run, each still over >= unit of K, the partials within g_part
-static int ksplit(int nb, int unit, int M, int N, int K) {
+// K split so that about most blocks run, each still over >= unit of K, the partials within g_part
+static int ksplit(int nb, int unit, int M, int N, int K, int most = 256) {
     int S = 1;
-    while (S * 2 * unit <= K && nb * S < 256)
+    while (S * 2 * unit <= K && nb * S < most)
         S *= 2;
     while (S > 1 && (size_t)S * M * N > (1u << 21))
         S /= 2;
     return S;
 }
 
-template <int WT> static void gemvf(const void* W, const float* Xp, float* Y, int M, int N, int K, cudaStream_t st) {
-    if (M >= 64 && N % 64 == 0 && K % 32 == 0) {   // below 64 rows the GEMV is faster (router at 32: 37 vs 11 us)
-        const int S = ksplit((N / 64) * (int)blocks(M, 64), 128, M, N, K), kc = (K / S + 31) / 32 * 32;
-        cu_launch(k_gemm_tc<WT>, dim3(N / 64, blocks(M, 64), S), 128, 0, st, W, Xp, Y, M, N, K, kc);
-        if (S > 1)
-            cu_launch(k_sum_parts, blocks((size_t)M * N, 256), 256, 0, st, Y, S, M * N);
-    } else if (K >= 2048) {
-        const int nt = (int)(blocks(N, 4) * blocks(M, 8)), S = M <= 8 && nt <= 4096 ? ksplit(nt, 1024, M, N, K) : 1,
+template <int WT> static void gemmf(const void* W, const float* X, float* Y, int M, int N, int K, int H, cudaStream_t st) {
+    const int nb = (int)(H * blocks(N, 64) * blocks(M, 64));
+    const int S = ksplit(nb, 128, M, H * N, K, H > 1 ? 1024 : 256), kc = (K / S + 31) / 32 * 32;
+    cu_launch(k_gemm_tc<WT>, dim3(H * blocks(N, 64), blocks(M, 64), S), 128, 0, st, W, X, Y, M, N, K, H, kc);
+    if (S > 1)
+        cu_launch(k_sum_parts, blocks((size_t)M * H * N, 256), 256, 0, st, Y, S, M * H * N);
+}
+
+void op_gemmf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, int H, cudaStream_t st) {
+    (wt == 0 ? gemmf<0> : wt == 1 ? gemmf<1> : gemmf<2>)(W, X, Y, M, N, K, H, st);
+}
+
+template <int WT> static void gemvf(const void* W, const float* Xp, float* Y, int M, int N, int K, int unit, cudaStream_t st) {
+    if (!unit && M >= 64 && N % 64 == 0 && K % 32 == 0) {   // below 64 rows the GEMV is faster (router at 32: 37 vs 11 us)
+        gemmf<WT>(W, Xp, Y, M, N, K, 1, st);
+    } else if (K >= (unit ? 1024 : 2048)) {
+        const int nt = (int)(blocks(N, 4) * blocks(M, 8)), S = nt > 4096 ? 1 : unit ? ksplit(nt, unit, M, N, K, 2048) : M <= 8 ? ksplit(nt, 1024, M, N, K) : 1,
                   kc = (K / S + 255) / 256 * 256;
         cu_launch(k_gemvf_k<WT>, dim3(blocks(N, 4), blocks(M, 8), S), 256, 0, st, W, Xp, Y, M, N, K, kc);
     } else {
@@ -378,13 +390,8 @@ template <int WT> static void gemvf(const void* W, const float* Xp, float* Y, in
     }
 }
 
-void op_gemvf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, cudaStream_t st) {
-    if (wt == 0)
-        gemvf<0>(W, X, Y, M, N, K, st);
-    else if (wt == 1)
-        gemvf<1>(W, X, Y, M, N, K, st);
-    else
-        gemvf<2>(W, X, Y, M, N, K, st);
+void op_gemvf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, cudaStream_t st, int unit) {
+    (wt == 0 ? gemvf<0> : wt == 1 ? gemvf<1> : gemvf<2>)(W, X, Y, M, N, K, unit, st);
 }
 
 // decode-sized bf16 GEMV (M <= MT rows): groups of G threads, each group RN output rows, 16-byte weight loads, U loads

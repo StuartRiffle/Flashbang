@@ -1115,6 +1115,18 @@ int main(int argc, char** argv) {
     auto run = [&](auto arch) -> int {
     using A = decltype(arch);
     const bool dense = info->arch == Arch::DENSE;
+    if (A::glm) {   // its longer prompt steps (their workspaces too) where the GPUs hold the whole model: every expert read serves more rows
+        size_t need = 0, have = 0;
+        for (auto& [name, t] : tc.model.t)
+            need += t.size;
+        for (int d = 0; d < ndev; d++)
+            have += gpu_info(gperm[d]).total;
+        const int n = cfg.i("step_tokens");
+        step_tokens = std::clamp(n > 0 ? n : need * 1.2 < have ? MTX : MT, MT, MTX);
+        step_rows = step_tokens > MT ? MSX : MS;
+    }
+    cu_fp4_parts = std::clamp(cfg.i("fp4_parts"), 0, 2);
+    const int TMAX = A::glm ? step_tokens : qfn::TMAX, LMAX = A::glm ? step_rows : qfn::LMAX;   // tokens, logit rows a step
     // what K_QSA's jobs are, as the UI names them: QFN's QSA mixers, the other models' attention, Inkling's layer visits
     kKindNames[K_QSA] = A::qfn && !dense ? "qsa" : A::ink ? "layer" : "attention";
     if (dense)
@@ -1294,7 +1306,7 @@ int main(int argc, char** argv) {
 
     // ---- layer split and expert residency: the free VRAM of each GPU, less its reserve, dense weights and stage
     // buffers, holds experts. Default split: layers in proportion to each GPU's speed on a decode-sized GEMV over real
-    // weights.
+    // weights, one without experts counting as 0.6.
     typename A::XC xc;
     xc.full = cfg.b("expert_preload_all");
     xc.upload = cfg.s("expert_policy") == "upload" || cfg.s("expert_policy") == "hybrid";
@@ -1375,22 +1387,27 @@ int main(int argc, char** argv) {
         return (int)std::clamp<size_t>(f / 8 / per, 2, 32);
     };
 
-    // the layer ranges from the split setting (each GPU's first layer after GPU0's), else in proportion to the GPUs' speed, the
-    // head counting as hl layers on the last
+    // the layer ranges from the split setting (each GPU's first layer after GPU0's), else in proportion to the GPUs' speed, layer
+    // l counting as cost[l] and the head as hl layers on the last
     vector<double> gemv_ms(ndev, 1.0);   // per GPU: the startup GEMV benchmark
     const vector<int> sp = cfg.list("split");
     const bool auto_split = (int)sp.size() != ndev - 1 || std::any_of(sp.begin(), sp.end(), [](int v) { return v <= 0; });
-    auto set_bounds = [&](int nl, double hl) {
+    auto set_bounds = [&](const vector<double>& cost, double hl) {
+        const int nl = (int)cost.size();
         bnd.assign(1, 0);
         if (!auto_split) {
             bnd.insert(bnd.end(), sp.begin(), sp.end());
         } else {
-            double tot = 0, acc = 0;
+            double tot = 0, acc = 0, all = 0, sum = 0;
             for (double t : gemv_ms)
                 tot += 1 / t;
-            for (int d = 0; d + 1 < ndev; d++) {
+            for (double c : cost)
+                all += c;
+            for (int d = 0, l = 0; d + 1 < ndev; d++) {
                 acc += 1 / gemv_ms[d] / tot;
-                bnd.push_back(std::clamp((int)std::lround((nl + hl) * acc), bnd.back() + 2, nl - 2 * (ndev - 1 - d)));
+                while (l < nl && sum + cost[l] / 2 <= (all + hl) * acc)   // the nearest boundary
+                    sum += cost[l++];
+                bnd.push_back(std::clamp(l, bnd.back() + 2, nl - 2 * (ndev - 1 - d)));
             }
         }
 
@@ -1594,7 +1611,7 @@ int main(int argc, char** argv) {
             printf("decode GEMV (attn_qkv of 12 layers, 4 rows): %s; the head as %.1f layers\n", gemv_str().c_str(), hl);
         }
 
-        set_bounds(dn::NL, hl);
+        set_bounds(vector<double>(dn::NL, 1), hl);
 
         spare = [&](int d) {
             dn::Model m(tc, nullptr, nullptr, bnd[d], bnd[d + 1], slots);
@@ -1730,7 +1747,11 @@ int main(int argc, char** argv) {
             printf("decode GEMV (attn_qkv of 12 layers, 4 rows): %s; the head as %.1f layers\n", gemv_str().c_str(), hl);
         }
 
-        set_bounds(A::NL, hl);
+        vector<double> cost(A::NL, 1);
+        for (int l = 0; l < A::NL; l++)
+            if (!xc.L[l].bytes)
+                cost[l] = 0.6;   // (GLM's dense layers: their GPU time beside the others', 16 streams a wave)
+        set_bounds(cost, hl);
         vector<int> cuts;   // the stage boundaries allowed: DSF's where no later layer reads an earlier stage's latents or picks
         {
             typename A::Model probe(tc, nullptr, nullptr, &xc, 0, A::NL, 1);
@@ -1901,6 +1922,7 @@ int main(int argc, char** argv) {
         for (GpuLane* g : gpu) {
             g->poll_max_us = cfg.i("poll_max_us");
             g->poll_spin_us = cfg.i("poll_spin_us");
+            g->drafts_first = cfg.i("drafts_first") ? cfg.i("drafts_first") > 0 : A::glm;
         }
     };
 
@@ -2465,7 +2487,7 @@ int main(int argc, char** argv) {
     };
 
     auto kv_fp = [&] {   // what a snapshot must match: the model, the state and KV formats, the MTP layer, the layout
-        const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : A::dsf ? "dsf+tails4" : A::glm ? "glm+kda+pools" : "ink+rings16") + "|" + kv_name(kvt) + "|" + cfg.s("state_format") +
+        const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : A::dsf ? "dsf+tails4" : A::glm ? "glm+kda+pools+ring3k" : "ink+rings16") + "|" + kv_name(kvt) + "|" + cfg.s("state_format") +
                          "|" + (has_mtp ? "mtp-prefill" : "") + (has_df ? "|dflash2-ring" : "") + "|yarn:" + to_string(yarn_factor) + ":" + to_string(yarn_original) +
                          "|pages";
         uint64_t h = 1469598103934665603ull;
@@ -2559,7 +2581,7 @@ int main(int argc, char** argv) {
                 gpu[d]->reserve_events(2 * (waves * jobs + TensorCache::K));
 
                 // Give every wave the common small shapes before spending remaining VRAM on larger ones.
-                for (int T = 1; T <= std::min(graph_max, qfn::TMAX); T++)
+                for (int T = 1; T <= std::min(graph_max, TMAX); T++)
                     for (int w = 0; w < waves; w++) {
                         if (dense)
                             dpipes[w].stages[d]->prepare_graphs(T, st);
@@ -2620,16 +2642,16 @@ int main(int argc, char** argv) {
     // a dense model's by its rows, which its GEMM's row tiles make a stair (a 3090, 27B Q4: 25 ms for 1, 46 for 5, 48 for 8, 76
     // for 32): the average of the latest steps of each count, a line between the counts seen, flat past them (so more get tried)
     struct RowCost {
-        double ms[qfn::LMAX + 1] = {};
+        double ms[dn::LMAX + 1] = {};
         void add(int r, double t) {
-            if (r <= qfn::LMAX)
+            if (r <= dn::LMAX)
                 ms[r] = ms[r] ? 0.9 * ms[r] + 0.1 * std::min(t, 2 * ms[r]) : t;
         }
         double at(int r) const {
-            int lo = std::min(r, qfn::LMAX), hi = lo;
+            int lo = std::min(r, dn::LMAX), hi = lo;
             while (lo > 0 && !ms[lo])
                 lo--;
-            while (hi < qfn::LMAX && !ms[hi])
+            while (hi < dn::LMAX && !ms[hi])
                 hi++;
             if (!lo || !ms[hi])
                 return std::max(1.0, ms[lo ? lo : hi]);
@@ -2740,7 +2762,7 @@ int main(int argc, char** argv) {
             size_t take = 0;   // dense: the drafts that make the most of the step's time and the draft pass's
             if (dense) {
                 double sum = tok, best = tok / (rcost.at((int)tok) + sgate.d);
-                for (size_t k = 1; k <= cand.size() && n + k <= qfn::LMAX; k++) {
+                for (size_t k = 1; k <= cand.size() && n + k <= LMAX; k++) {
                     sum += cand[k - 1].first;
                     if (const double r = sum / (rcost.at((int)(n + k)) + sgate.d); r > best)
                         best = r, take = k;
@@ -2760,7 +2782,7 @@ int main(int argc, char** argv) {
         }
 
         for (qfn::Seq* q : act) {
-            if (!decodes(q) || T + 2 > qfn::TMAX || nl + 2 > qfn::LMAX)
+            if (!decodes(q) || T + 2 > TMAX || nl + 2 > LMAX)
                 continue;
 
             const size_t room = q->pages.size() * KP;   // the positions its pages hold
@@ -2779,7 +2801,7 @@ int main(int argc, char** argv) {
                     const size_t n = tk.size() + 1;
                     if ((int)tk.size() > nv)
                         break;
-                    if (T + (int)n > qfn::TMAX || nl + (int)n > qfn::LMAX || q->toks.size() + n > room || q->toks.size() + n + 1 > (size_t)qfn::CTX)
+                    if (T + (int)n > TMAX || nl + (int)n > LMAX || q->toks.size() + n > room || q->toks.size() + n + 1 > (size_t)qfn::CTX)
                         break;
                     tk.push_back(d);
                 }
@@ -2793,10 +2815,10 @@ int main(int argc, char** argv) {
             }
         }
 
-        const int cap = T ? std::min(qfn::TMAX, T + prefill_budget) : qfn::TMAX;
+        const int cap = T ? std::min(TMAX, T + prefill_budget) : TMAX;
         for (qfn::Seq* q : act) {
-            if (q->wave != w || q->fly || q->kv || q->vis_wait() || q->pending.empty() || T >= cap || nl >= qfn::LMAX ||
-                (int)segs->size() >= qfn::LMAX)
+            if (q->wave != w || q->fly || q->kv || q->vis_wait() || q->pending.empty() || T >= cap || nl >= LMAX ||
+                (int)segs->size() >= LMAX)
                 continue;
             const int room = (int)(q->pages.size() * KP - q->toks.size());
             if (room <= 0)
@@ -3124,7 +3146,7 @@ int main(int argc, char** argv) {
             auto c = make_unique<Case>();
             c->nv = A::NV;
             c->np = g.np;
-            c->ng = std::min(g.ng, qfn::LMAX);
+            c->ng = std::min(g.ng, LMAX);
             c->ids = g.ids;
             c->cs = (int)todo.size();
             todo.push_back(std::move(c));
@@ -3152,7 +3174,7 @@ int main(int argc, char** argv) {
         if (!incr && batch <= 1) {
             // teacher-forced: the whole case in one step, logits for the last ng rows
             for (auto& c : todo) {
-                if (c->np + c->ng - 1 > qfn::TMAX) {
+                if (c->np + c->ng - 1 > TMAX) {
                     printf("case %d: too long for one step, skipped\n", c->cs);
                     continue;
                 }
@@ -4156,7 +4178,7 @@ int main(int argc, char** argv) {
                     q->vis_wait() || room <= 0)
                     continue;
 
-                int n = std::min({ (int)q->pending.size(), qfn::TMAX, room });
+                int n = std::min({ (int)q->pending.size(), TMAX, room });
                 for (int k : q->keep)   // a chunk ends at a cache point
                     if (k > at) {
                         n = std::min(n, k - at);

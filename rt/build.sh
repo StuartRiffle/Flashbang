@@ -6,6 +6,11 @@ ALL=$1
 cd "$(dirname "$0")"
 mkdir -p ../build/rt
 CUDA=${CUDA:-/usr/local/cuda}
+# ARCH: targets besides sm_86; unset, an sm_120 GPU's own code, with NVFP4 on its FP4 tensor cores (nvcc 12.9 and up)
+if [ -z "${ARCH+x}" ] && nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | grep -q '^12\.0' &&
+        $CUDA/bin/nvcc --help | grep -q sm_120a; then
+    ARCH="-DFB_SM120A -gencode arch=compute_120a,code=sm_120a"
+fi
 NV="$CUDA/bin/nvcc -c -O3 -std=c++17 -lineinfo -gencode arch=compute_86,code=[sm_86,compute_86] ${ARCH:-}"
 [ -f ../build/rt/fbcu_rt.o ] && [ "$ALL" != all ] || $NV --default-stream per-thread -o ../build/rt/fbcu_rt.o ../cuda/fbcu.cu &
 $NV -o ../build/rt/ops.o ops.cu &

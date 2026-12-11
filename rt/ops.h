@@ -7,7 +7,10 @@
 
 // per-step metadata (device copy per wave and stage): token rows are segments of sequences, each with a state slot.
 // Ops that mix positions within a sequence read it, so a captured graph serves every step with the same T.
-constexpr int MT = 256, MS = 64;   // tokens, segments / logit rows per step
+constexpr int MT = 256, MS = 64;        // tokens, segments / logit rows per step
+constexpr int MTX = 1024, MSX = 128;    // of GLM's longer steps at most
+inline int step_tokens = MT;            // GLM's (step_tokens: MT to MTX)
+inline int step_rows = MS;
 
 // The KV cache is a pool of pages of KP tokens, the same page numbers on every GPU (each holds its own attention
 // layers' rows of a page). A sequence's pages, in order, are its page table: position p is row p % KP of page
@@ -43,25 +46,25 @@ struct Meta {
     int nb;     // state buffers of such a slot (2: one draft a step)
 
     // per token
-    int pos[MT];     // position in its sequence
-    int slot[MT];    // its sequence's slot
-    int tseg[MT];    // its segment
-    int rp[MT][3];   // rotary position (t, row, col); the three are equal for text
+    int pos[MTX];     // position in its sequence
+    int slot[MTX];    // its sequence's slot
+    int tseg[MTX];    // its segment
+    int rp[MTX][3];   // rotary position (t, row, col); the three are equal for text
 
     // per segment
-    int s0[MS];      // first row
-    int sn[MS];      // rows
-    int sslot[MS];   // slot
-    int sbuf[MS];    // the slot's current state buffer
-    int ckpt[MS];    // first checkpoint token: the state after it and each later token but the last goes to the
-                     // next buffers in turn (-1: none)
-    int poff[MS];    // its first entry in page
+    int s0[MSX];      // first row
+    int sn[MSX];      // rows
+    int sslot[MSX];   // slot
+    int sbuf[MSX];    // the slot's current state buffer
+    int ckpt[MSX];    // first checkpoint token: the state after it and each later token but the last goes to the
+                      // next buffers in turn (-1: none)
+    int poff[MSX];    // its first entry in page
 
-    int lrow[MS];          // rows whose logits are computed
+    int lrow[MSX];         // rows whose logits are computed
     float rope_factor;     // YaRN
     int rope_original;
     int npages;
-    int page[MS * KPS];    // packed page tables; only npages entries travel to the GPU
+    int page[MSX * KPS];   // packed page tables; only npages entries travel to the GPU
 };
 
 __host__ __device__ inline int sbuf_count(int s, int n2, int nc, int nb) {
@@ -86,8 +89,10 @@ inline void meta_init(Meta& m) {
 void op_rms(const float* x, int ldx, float* y, int ldy, const float* w, int wmod, int rows, int n, float eps, cudaStream_t st);
 // op_rms (wmod 1) then op_sigmul(y, z) in one launch: the GDN output's gated norm (z rows of ldy, as y)
 void op_rms_gate(const float* x, int ldx, float* y, int ldy, const float* w, int rows, int n, float eps, const float* z, cudaStream_t st);
-// Y[M][N] = X[M][K] W[N][K]^T, W float type wt: 0 f32, 1 f16, 2 bf16
-void op_gemvf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, cudaStream_t st);
+// Y[M][N] = X[M][K] W[N][K]^T, W float type wt: 0 f32, 1 f16, 2 bf16. unit > 0: a GEMV at any M, K split down to unit a block
+void op_gemvf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, cudaStream_t st, int unit = 0);
+// the same on the tensor cores at any M, K % 32 == 0. H > 1: H such matrices one after the other in W, rows X[M][H][K], Y[M][H][N]
+void op_gemmf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, int H, cudaStream_t st);
 // decode-sized bf16 GEMV, M <= 8: Y1[M][N1] = X W1^T and (N2 > 0) Y2[M][N2] = X W2^T in one launch; false if not applicable.
 // silu1 > 0: then Y1 = op_silu_scale(Y1, silu1) in the same launch
 bool op_gemvb(const void* W1, int N1, float* Y1, const void* W2, int N2, float* Y2, const float* X, int M, int K, cudaStream_t st,
