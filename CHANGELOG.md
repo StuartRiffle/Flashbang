@@ -6,6 +6,48 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-11
+
+### Added
+
+- **Abliterated variants** of Flash Next (Q2, Q3, Q4) and the 35B (Q2, Q3, Q4, Q6): community abliterations, which take
+  the refusal direction out of the matrices that write to the residual stream (the 35B's per layer over layers 8 to 33,
+  Flash Next's one direction for all of them), as patch packages (`<model>-<quant>-abliterated`). A patch holds the
+  tensors that differ from its package and replaces them as the model loads (`patch`, `--patch`); each is checked against
+  the SHA-256 of the very tensor it was made for, so a patch over another package or build is refused.
+  `tool/patch_zip.py` takes them by byte ranges from the abliterations' GGUFs, quantized by llama.cpp as
+  deterministically as the packages' own: SC117's of the 35B and of Flash Next's Q2 and Q3, NeosQ's quant of
+  orcarouter's for Flash Next's Q4. They are 3.5 / 4.2 / 5.7 / 6.0 GB for the 35B, 12.2 / 21.4 / 32.4 GB for Flash
+  Next, published beside their packages. The 35B's patched Q4 agrees with SC117's GGUF on llama.cpp in 195 / 196 / 199
+  of the goldens' 200 tokens (`--mode test`, `--incr 1`, `--batch 5`), the stock package in 188 / 192 / 191; against
+  the stock goldens every patch comes within 5 tokens of its package's own count. In 12 chat prompts each, the 35B's Q4
+  and Flash Next's Q3 reasoned through the technical ones as their packages did and answered the ones those refused.
+- **GLM 5.3 Flash Q4** (`glm-q4`): ggml-org's Q4_K GGUF, 188 GB.
+- **GLM on GPUs that hold all of it**: prompt steps of up to 1024 tokens and 128 logit rows (`step_tokens`; else 256
+  and 64), so an expert's weights are read once for four times the rows; attention and the float matrices on the tensor
+  cores; the DFlash2 pass before later steps' layers on the last GPU (`drafts_first`, auto for GLM), so a wave's next
+  step never waits for its drafts; NVFP4 experts on the FP4 tensor cores of RTX 50 and RTX PRO Blackwell GPUs
+  (`fp4_parts`), in engines built with CUDA 12.9 or newer (`rt/build.sh` on such a GPU; the Windows build's CUDA 11.2
+  cannot). Against vLLM, SGLang and llama.cpp on four RTX PRO 6000s with an NVFP4 build of the 4-bit model, 1 to 64
+  coding streams (`misc/glm-5.3-flash-q4-rtx-pro-6000.md`): faster than llama.cpp by 9-11% at one stream, 2.1 to 2.5
+  times at 8 and 3.0 to 3.4 times at 64, where it reaches 71-80% of vLLM's speed (which runs tensor parallel); on two of
+  the cards it holds 128 streams (919 tok/s without drafts), vLLM about 23.
+
+### Changed
+
+- Model page: a package's variants under it in violet, as Unlock, their size as + the patch's; downloading one
+  downloads its package first, and its cell shows that progress. A loaded package's cell is lit, a loaded variant's
+  package with it; the actions are larger, and the one a click on a cell asks for next glows for a moment.
+- The packages on the Hub no longer come with .torrent files.
+- The default layer split counts GLM's three layers without experts as 0.6 of a layer each; GLM's snapshots from
+  before are not reused.
+- `tool/bench_api.py`: the rate while every stream decodes, prompt speed, and more than 100 streams.
+
+### Fixed
+
+- With DFlash2 drafting for more than 8 streams, a 256-token step read past its 64 logit rows and crashed; a step now
+  drafts for at most as many streams as its logit rows hold.
+
 ## [0.10.1] - 2026-12-10
 
 ### Changed
