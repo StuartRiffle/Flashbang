@@ -336,10 +336,15 @@ input[type=range] { width: 100%; padding: 0; border: 0; background: none; accent
 .mdl-name b { display: block; font-weight: 600; }
 .mdl-name span { color: var(--text-muted); font-size: 12px; }
 .mdl-cells { display: grid; grid-template-columns: repeat(var(--quants), minmax(0, 132px)); gap: 6px; }
+.mdl-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .mdl-cell { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 6px 9px; text-align: left; background: transparent; border: 1px dashed var(--axis); }
 .mdl-cell.have { background: var(--surface-3); border-style: solid; color: var(--text-primary); }
 .mdl-cell.live { border-color: rgba(74, 222, 128, 0.6); box-shadow: 0 0 8px rgba(74, 222, 128, 0.25); }
 .mdl-cell.sel { border: 1px solid var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 0 10px var(--accent-glow); }
+.mdl-cell.var { border-color: rgba(192, 132, 252, 0.55); }   /* a variant (abliterated): violet */
+.mdl-cell.var .mdl-ct b { color: #c084fc; font-size: 12px; font-weight: 600; }
+.mdl-cell.var.have { background: rgba(192, 132, 252, 0.1); }
+.mdl-cell.var.sel { border-color: #c084fc; box-shadow: 0 0 0 1px #c084fc, 0 0 10px rgba(192, 132, 252, 0.45); }
 .mdl-ct { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 6px; white-space: nowrap; }
 .mdl-ct b { font-size: 14px; }
 .mdl-ct .mdl-sz { margin-left: auto; }
@@ -356,6 +361,8 @@ input[type=range] { width: 100%; padding: 0; border: 0; background: none; accent
 .mdl-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .mdl-swatch { display: inline-block; width: 14px; height: 10px; border: 1px dashed var(--axis); border-radius: 3px; }
 .mdl-swatch.have { background: var(--surface-3); border-style: solid; }
+.mdl-swatch.var { border: 1px solid rgba(192, 132, 252, 0.7); background: rgba(192, 132, 252, 0.1); }
+.mdl-var { color: #d8b4fe; }
 .mdl-detail .card-h h2 { margin-right: auto; }
 .mdl-about { color: var(--text-secondary); line-height: 1.45; margin-bottom: 10px; }
 .mdl-facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin-bottom: 10px; }

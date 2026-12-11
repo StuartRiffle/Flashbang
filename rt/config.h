@@ -147,6 +147,9 @@ struct Config {
         add("model", "Qwen-3.8-Flash-Next-Q3.flashbang.zip", "restart", "Model and server", "str", "",
             "the .flashbang.zip model package (one of model/models.h; a file name alone is looked for in FLASHBANG_MODEL_PATH, "
             "else .cache/flashbang/models in the home folder); a loose manifest.txt also works");
+        add("patch", "", "restart", "Model and server", "str", "",
+            "a patch package over the model package (the Model page's abliterated variants; found as model is): its tensors are read "
+            "in place of the model's, each over the very tensor it was made for (empty: none)");
         add("mtp", "1", "restart", "Model and server", "bool", "",
             "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth) or its DSpark drafter (a block of "
             "up to 5 a step for DeepSeek, 7 for Inkling), verified in the next step");

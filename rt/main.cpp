@@ -991,6 +991,7 @@ int main(int argc, char** argv) {
 
     // ---- memory and formats
     string manifest = model_path(cfg.s("model")), stats = cfg.s("stats");
+    const string patch = cfg.s("patch").empty() ? "" : model_path(cfg.s("patch"));
     const bool direct = cfg.b("direct_io");
     size_t ram_avail = 0, ram_total = 0;
     host_memory(ram_avail, ram_total);
@@ -1048,6 +1049,11 @@ int main(int argc, char** argv) {
     if (!tc.model.load(manifest, false, direct)) {
         fprintf(stderr, "cannot open %s\n", manifest.c_str());
         return 1;
+    }
+    if (!patch.empty()) {   // an abliterated variant: its tensors in place of the package's
+        if (!tc.model.patch(patch, direct))
+            return 1;
+        printf("patch: %s\n", patch.c_str());
     }
 
     if (mode == "histograms") {   // every tensor's distribution (a big one's sampled), a JSON line each (tool/histograms.py)
@@ -2486,8 +2492,8 @@ int main(int argc, char** argv) {
         }
     };
 
-    auto kv_fp = [&] {   // what a snapshot must match: the model, the state and KV formats, the MTP layer, the layout
-        const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : A::dsf ? "dsf+tails4" : A::glm ? "glm+kda+pools+ring3k" : "ink+rings16") + "|" + kv_name(kvt) + "|" + cfg.s("state_format") +
+    auto kv_fp = [&] {   // what a snapshot must match: the model (and its patch), the state and KV formats, the MTP layer, the layout
+        const string s = manifest + (patch.empty() ? "" : "+" + patch) + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : A::dsf ? "dsf+tails4" : A::glm ? "glm+kda+pools+ring3k" : "ink+rings16") + "|" + kv_name(kvt) + "|" + cfg.s("state_format") +
                          "|" + (has_mtp ? "mtp-prefill" : "") + (has_df ? "|dflash2-ring" : "") + "|yarn:" + to_string(yarn_factor) + ":" + to_string(yarn_original) +
                          "|pages";
         uint64_t h = 1469598103934665603ull;
