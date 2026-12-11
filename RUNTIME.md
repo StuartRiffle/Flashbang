@@ -352,10 +352,21 @@ vision encoder and MTP layer; Flash Next's and the 35B's Q2 - Q4 each share thei
 shard; the 35B's Q6 has its own, Q8_0). A GGUF's first shard also loads directly (`--model
 <name>-00001-of-0000N.gguf`, development only: no MTP, vision or front end assets).
 `tool/model_publish.py` puts them in the app's catalog (`fe/catalog.json`: URL at a pinned revision, size, SHA-256,
-the bytes that want RAM or VRAM) and onto the Hugging Face Hub, a public repository per model with a `.torrent` per
-package whose web seed is the Hub. The engine reads tensor ranges in place (`rt/zip.h`, `rt/model.h`), never extracts.
+the bytes that want RAM or VRAM) and onto the Hugging Face Hub, a public repository per model. The engine reads tensor ranges in place (`rt/zip.h`, `rt/model.h`), never extracts.
 Loose `*.manifest.txt` trees (`tool/export_gguf.py`, `tool/manifest.py`) load too; their parts are
 `<manifest>-mtp.manifest.txt` and `<manifest>-vision.manifest.txt` (`fbr::model_part`).
+
+A **patch package** (`<package stem>-<Variant>.flashbang.zip`, `tool/patch_zip.py`, a recipe in the sources'
+`patches`) makes a variant of one package, an abliterated one so far: replacement tensors for some of its tensors,
+taken by byte ranges from a published GGUF of the variant at a pinned revision (llama.cpp's quantization is a function
+of the tensor, its type and the imatrix, so a variant quantized like the package differs from it only in the tensors
+it changed). A tensor the variant's GGUFs hold in none of the package's types comes in the fewest bits per weight of
+those at least as many as the package's (the engine sizes each layer's experts by their own type). `--patch` loads it
+over the package (`Model::patch`): `patch.manifest.txt` holds its tensors' manifest lines and, per tensor, `base <name>
+<sha256>`, the SHA-256 of the package entries it replaces, which must match the package's `sha256sums.json` (a patch
+made for another build of the package is refused); its tensors are then read from the patch in place of the
+package's. The KV snapshots' fingerprint includes the patch. `tool/model_publish.py` publishes patches in their
+model's repository beside the packages.
 
 ## 3. Jobs and steps
 
@@ -799,7 +810,9 @@ tokens.
   package of it. The catalog (built in; a `catalog.json` in the data folder replaces it) lists every package, whether
   it runs at full speed here (an MoE's weights apart from n-gram tables in RAM plus VRAM with 16 GiB to spare, a
   dense model's in VRAM with 4 GiB) and the QFN package to recommend (the largest published one that does, else the
-  smallest). A download runs on threads of its own: 32 HTTP range requests of 32 MiB at once (the Hub's CDN gives a
+  smallest). A patch package's entry (`base`, `variant`, `about`) is a package of its own, `<model>-<quant>-<variant>`,
+  installed when both files are; it loads its base with `--patch`, downloading it downloads the base first, and
+  deleting it deletes only the patch. A download runs on threads of its own: 32 HTTP range requests of 32 MiB at once (the Hub's CDN gives a
   connection 2 - 3 MB/s), in file order, to the CDN address the Hub redirects to (asked for again every half hour,
   since the Hub allows 3000 redirects in 5 minutes), written into a preallocated `.part` file as they arrive. A
   connection silent for 30 s is dropped and its chunk asked for again (20 tries; a chunk that runs out stops the
@@ -868,7 +881,8 @@ tokens.
   pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;
   "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars; redrawn once a
   second, and when a memory report arrives), Model (the loaded model's settings, section 10; a row per model with a
-  cell per package: size colored by fit, installed, loaded or a download's progress; the selected package's details and
+  cell per package: size colored by fit, installed, loaded or a download's progress, a package's variants in violet
+  under it; the selected package's details and
   actions: download, cancel, resume, load, unload, reload, delete; updates), Tensors (tensor viewer), Chat (below),
   Settings (the machine's and the server's, section 10). While settings wait for a restart, or the engine stopped, the
   header has Restart engine on every page. During startup the

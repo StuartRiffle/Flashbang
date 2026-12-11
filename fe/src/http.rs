@@ -310,7 +310,7 @@ async fn tensor_sample(State(app): State<Arc<App>>, request: JsonBody) -> Result
 }
 async fn settings_post(State(app): State<Arc<App>>, request: JsonBody) -> Result<Json<Value>> {
     let request = body(request)?;
-    if ["model", "ipc"].iter().any(|k| request.get(k).is_some()) {
+    if ["model", "patch", "ipc"].iter().any(|k| request.get(k).is_some()) {
         return Err(ApiError::bad(
             "Select the model from the tray menu; the frontend manages the engine transport",
             "",

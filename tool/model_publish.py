@@ -1,8 +1,10 @@
 # Packages into the app's catalog (fe/catalog.json) and, with --upload, onto the Hugging Face Hub: one public model
 # repo per model (<namespace>/<repo>, e.g. Qwen3.8-Flash-Next-Flashbang) with its card, its license and, per package,
-# the .flashbang.zip and a .torrent whose web seed is the Hub URL. The catalog pins each package's URL to the
-# revision that uploaded it and carries its size, SHA-256 and the bytes that want RAM or VRAM for full speed.
-#   python tool/model_publish.py <recipe|model|all> --dir <packages> [--upload --namespace <user>]
+# the .flashbang.zip. The catalog pins each package's URL to the
+# revision that uploaded it and carries its size, SHA-256 and the bytes that want RAM or VRAM for full speed. A patch
+# (tool/patch_zip.py: a package's abliterated variant) goes in the catalog under its own key and into its model's
+# repository beside the packages, the card's section on the variants listing it.
+#   python tool/model_publish.py <recipe|patch|model|all> --dir <packages> [--upload --namespace <user>]
 import argparse, hashlib, json, re, subprocess, urllib.request, zipfile
 from pathlib import Path
 
@@ -15,7 +17,6 @@ REPOS = {"qfn": "Qwen3.8-Flash-Next-Flashbang", "35b": "Qwen4-35B-A3B-Flashbang"
          "glm": "GLM-5.3-Flash-Flashbang"}
 BASE = {"qfn": "Qwen/Qwen3.8-Flash-Next", "35b": "Qwen/Qwen4-35B-A3B", "27b": "Qwen/Qwen3.8-27B", "9b": "Qwen/Qwen3.5-9B",
         "dsf": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "ink": "thinkingmachines/Inkling-2-Mini", "glm": "zai-org/GLM-5.3-Flash"}
-PIECE = 16 << 20   # torrent piece length
 
 
 def core(path):   # tensor bytes that want RAM or VRAM: every tensor but the Qwen MoE models' n-gram table
@@ -26,31 +27,30 @@ def core(path):   # tensor bytes that want RAM or VRAM: every tensor but the Qwe
         return sum(z.getinfo(n).file_size for n in names)
 
 
-def digests(path):   # SHA-256 of the file and the SHA-1 of each torrent piece, in one read
-    h, pieces = hashlib.sha256(), []
+def sha256(path):
+    h = hashlib.sha256()
     with open(path, "rb") as f:
-        while b := f.read(PIECE):
+        while b := f.read(16 << 20):
             h.update(b)
-            pieces.append(hashlib.sha1(b).digest())
-    return h.hexdigest(), b"".join(pieces)
+    return h.hexdigest()
 
 
-def bencode(v):
-    if isinstance(v, int):
-        return b"i%de" % v
-    if isinstance(v, (bytes, str)):
-        b = v.encode() if isinstance(v, str) else v
-        return b"%d:%s" % (len(b), b)
-    if isinstance(v, list):
-        return b"l" + b"".join(map(bencode, v)) + b"e"
-    return b"d" + b"".join(bencode(k) + bencode(v[k]) for k in sorted(v)) + b"e"
+def patched_core(path, base):   # a patch's: its package's, with the tensors it replaces swapped for its own
+    with zipfile.ZipFile(path) as z, zipfile.ZipFile(base) as b:
+        mine = {p[1]: sum(z.getinfo(e).file_size for e in p[-1].split("+")) for p in
+                (l.split() for l in z.read("patch.manifest.txt").decode().splitlines()) if p[:1] == ["t"]}
+        theirs = {p[1]: sum(b.getinfo(e).file_size for e in p[-1].split("+")) for p in
+                  (l.split() for l in b.read("manifest.txt").decode().splitlines()) if p[:1] == ["t"] and p[1] in mine}
+    return core(base) + sum(mine.values()) - sum(theirs.values())
 
 
-def source(recipe):   # the GGUF a package repackages: its repo and file (without a shard's suffix)
-    url = recipe["text"][0]["url"].split("huggingface.co/")[1]
-    repo, rest = url.split("/resolve/")
-    name = re.sub(r"-\d{5}-of-\d{5}$", "", rest.rsplit("/", 1)[1].removesuffix(".gguf"))
-    return f"{repo} {name}"
+def source(recipe):   # the GGUF a package repackages (a patch: those it takes its tensors from): repo and files (without shard suffixes)
+    names = []
+    for s in recipe["text"][:1] if "text" in recipe else recipe["from"]:
+        repo, rest = s["url"].split("huggingface.co/")[1].split("/resolve/")
+        name = re.sub(r"-\d{5}-of-\d{5}$", "", rest.rsplit("/", 1)[1].removesuffix(".gguf"))
+        names += [name] if name not in names else []
+    return f"{repo} {', '.join(names)}"
 
 
 def card(model, recipes, ns):
@@ -75,14 +75,43 @@ tags: [flashbang]
 
 Packages of [{BASE[model]}](https://huggingface.co/{BASE[model]}) for the Flashbang inference engine: each is one
 uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer{mtp}, the vision encoder, the tokenizer
-and the chat template. The Flashbang app downloads them; a `.torrent` beside each uses this repository as its web seed.
+and the chat template. The Flashbang app downloads them.
 
 | quant | package | repackages |
 |---|---|---|
 {rows}
 
 The weights are those of the quantized GGUFs named above, under the license of the base model (LICENSE here).
-{drafter}"""
+{drafter}{variants(model)}"""
+
+
+def variants(model):   # the card's section on a model's patches (abliterated variants), if it has any
+    recipes = [r for r in SOURCES.get("patches", {}).values() if r["model"] == model]
+    if not recipes:
+        return ""
+    rows = "\n".join(f"| {SOURCES['models'][r['base']]['quant']} | `{r['name']}.flashbang.zip` | `{SOURCES['models'][r['base']]['name']}.flashbang.zip` | {source(r)} |"
+                     for r in recipes)
+    abouts = {}   # what each is, with the quants it is so for
+    for r in recipes:
+        abouts.setdefault(r["about"], []).append(SOURCES["models"][r["base"]]["quant"])
+    about = "\n\n".join((f"{', '.join(q)}: " if len(abouts) > 1 else "") + f"{t}." for t, q in abouts.items())
+    return f"""
+## Abliterated variants
+
+The `-Abliterated` files are patches over the packages: each holds the tensors an abliteration changes, at the quant's
+own types, and Flashbang reads them in place of the package's as the model loads (its Model page offers them under
+each package; downloading one downloads its package too). The engine checks that each replaces the very tensor it was
+made for.
+
+{about}
+
+| quant | patch | over | tensors from |
+|---|---|---|---|
+{rows}
+
+**The variants' refusals are removed: they have no built-in guardrails and will answer requests the stock model
+declines.** Use them where you can supply your own moderation. Their weights are under the license of the base model.
+"""
 
 
 def main():
@@ -95,16 +124,18 @@ def main():
     a = ap.parse_args()
     cat = json.loads(CATALOG.read_text()) if CATALOG.exists() else {"packages": []}
     have = {p["key"]: p for p in cat["packages"]}
-    keys = [k for k, r in SOURCES["models"].items() if a.which in (k, r["model"], "all")]
+    recipes = {**SOURCES["models"], **SOURCES.get("patches", {})}
+    keys = [k for k, r in recipes.items() if a.which in (k, r["model"], "all")]
 
     def save(e):   # the catalog after each step, in the recipes' order
         have[e["key"]] = e
-        order = list(SOURCES["models"])
+        order = list(recipes)
         cat["packages"] = sorted(have.values(), key=lambda p: order.index(p["key"]))
         CATALOG.write_text(json.dumps(cat, indent=2) + "\n")
 
     for key in keys:
-        r = SOURCES["models"][key]
+        r = recipes[key]
+        patch = "base" in r
         path = a.dir / f"{r['name']}.flashbang.zip"
         if not path.exists():
             print("missing", path)
@@ -112,28 +143,24 @@ def main():
         e = have.get(key, {})
         if e.get("size") != path.stat().st_size or not e.get("sha256"):
             print("hashing", path, flush=True)
-            sha, pieces = digests(path)
-            e = {"key": key, "file": path.name, "url": "", "size": path.stat().st_size, "sha256": sha, "core": core(path),
-                 "source": source(r)}
-            torrent = a.dir / (path.name + ".torrent")
-            torrent.write_bytes(bencode({"info": {"name": path.name, "length": path.stat().st_size, "piece length": PIECE,
-                                                  "pieces": pieces}, "url-list": [""], "created by": "flashbang"}))
+            sha = sha256(path)
+            base = a.dir / f"{SOURCES['models'][r['base']]['name']}.flashbang.zip" if patch else None
+            e = {"key": key, "file": path.name, "url": "", "size": path.stat().st_size, "sha256": sha,
+                 "core": patched_core(path, base) if patch else core(path), "source": source(r)}
+            if patch:
+                e.update(base=r["base"], variant=r["variant"], about=r["about"])
             save(e)
         if a.upload and not e["url"]:
             repo = f"{a.namespace}/{REPOS[r['model']]}"
             work = a.dir / ".publish" / r["model"]
             work.mkdir(parents=True, exist_ok=True)
             (work / "README.md").write_text(card(r["model"], [s for s in SOURCES["models"].values() if s["model"] == r["model"]], a.namespace))
-            (work / "LICENSE").write_bytes(urllib.request.urlopen(r["license"]["url"]).read())
+            (work / "LICENSE").write_bytes(urllib.request.urlopen((SOURCES["models"][r["base"]] if patch else r)["license"]["url"]).read())
             subprocess.run([a.hf, "repos", "create", repo, "--public", "--exist-ok"], check=True)
             subprocess.run([a.hf, "upload", repo, str(work), ".", "--commit-message", f"Card and license for {r['name']}"], check=True)
             subprocess.run([a.hf, "upload", repo, str(path), path.name, "--commit-message", f"Add {path.name}"], check=True)
             rev = json.load(urllib.request.urlopen(f"https://huggingface.co/api/models/{repo}"))["sha"]
             e["url"] = f"https://huggingface.co/{repo}/resolve/{rev}/{path.name}"
-            torrent = a.dir / (path.name + ".torrent")   # its web seed: the pinned URL
-            t = torrent.read_bytes().replace(b"8:url-listl0:e", b"8:url-listl" + bencode(e["url"]) + b"e")
-            torrent.write_bytes(t)
-            subprocess.run([a.hf, "upload", repo, str(torrent), torrent.name, "--commit-message", f"Add {torrent.name}"], check=True)
             save(e)
         print(key, e["size"], e["sha256"][:12], e["url"] or "(not uploaded)", flush=True)
 

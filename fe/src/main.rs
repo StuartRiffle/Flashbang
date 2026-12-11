@@ -124,7 +124,7 @@ fn hint(downloads: &catalog::Downloads) -> String {
     if let Some((key, why)) = downloads.failed() {
         return format!("The download of {key} stopped: {why}");
     }
-    if engine::packages().iter().any(|p| p.path.is_file()) {
+    if engine::packages().iter().any(|p| p.installed()) {
         return String::new();
     }
     match catalog::recommend().and_then(|e| Some((e, engine::package(&e.key)?))) {
@@ -179,9 +179,9 @@ async fn run() -> Result<()> {
                 .engine_args
                 .chunks_exact(2)
                 .all(|p| p[0].starts_with("--")
-                    && !["model", "ipc", "config", "mode"]
+                    && !["model", "patch", "ipc", "config", "mode"]
                         .contains(&p[0][2..].replace('-', "_").as_str())),
-        "Engine settings must be --key value pairs; the frontend owns model, transport, config and mode"
+        "Engine settings must be --key value pairs; the frontend owns model, patch, transport, config and mode"
     );
     let root = options.root.unwrap_or_else(root).canonicalize()?;
     paths::init(root.clone());
@@ -253,7 +253,7 @@ async fn run() -> Result<()> {
         None
     };
     if let Some(tray) = &tray
-        && !engine::packages().iter().any(|p| p.path.is_file())
+        && !engine::packages().iter().any(|p| p.installed())
     {
         tray.show(); // the first run: the status window suggests a package
     }
