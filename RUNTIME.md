@@ -881,7 +881,7 @@ tokens.
   pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;
   "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars; redrawn once a
   second, and when a memory report arrives), Model (the loaded model's settings, section 10; a row per model with a
-  cell per package: size colored by fit, installed, loaded (lit green, a loaded variant's package too) or a download's
+  cell per package: size colored by fit, installed, loaded (lit, a loaded variant's package too) or a download's
   progress, a package's variants in violet under it (Unlock: the abliterated one, its size the patch's, + over the
   package); the selected package's details and
   actions: download, cancel, resume, load, unload, reload, delete, the one a click on a cell asks for next pulsing;
