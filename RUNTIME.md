@@ -327,7 +327,12 @@ State: a slot holds each KDA layer's state (64 x 128 x 128) and convolution tail
 writes the state after each of them, as QFN's GDN); a KV page holds each attention layer's latents, index keys, pool
 gates and pooled keys of its 128 positions (about 12 KB a token in f16). Any layer may start a stage.
 
-DFlash2, the drafter (the package's `dflash.manifest.txt`, incoai's, `Shape<4096, 32, 8, 12288, false, 4>`): QFN's
+Steps of 64 tokens or more run the resident experts on the tensor cores (`cu_mma_grouped`), shorter ones in GEMVs. Where the
+GPUs hold the whole model a step takes up to 1024 tokens and 128 logit rows (`step_tokens`; else 256 and 64): an expert's
+weights are then read once for four times the rows. NVFP4 experts multiply their per-expert scales (`.scale`) into the
+gate, the up and the down output (`k_swiglu_scaled`, `expert_gu`).
+
+DFlash2, the drafter (the package's `dflash.manifest.txt`, incoai's, `Shape<4096, 32, 8, 12288, false, 4, 1024, 128>`): QFN's
 code, its context the mean of R's copies at the inputs of layers 6, 15, 25, 34 and 43, blocks of 8 (mask token 154856).
 The GGUF's MTP layer (`mtp.manifest.txt`: one plain residual layer, no hyper-connections, with its own indexer and 288
 experts) is packaged but not run.
@@ -432,7 +437,9 @@ mixer L+1 ...
 - **GPU lane**: one thread per GPU. Streams: compute (the thread's per-thread default stream, where fbcu launches),
   h2d, d2h. Launches every ready job, oldest step first, except that while some stream decodes at most
   `prefill_kernels` compute jobs of prompt work (steps with prompt tokens) are in flight, so a decoding step's kernel
-  waits behind that many of a prompt's kernels rather than its queued layers. Every job records an end event; polls
+  waits behind that many of a prompt's kernels rather than its queued layers. With `drafts_first` (auto: GLM) the last GPU
+  starts no later step's layers between a step's head and its DFlash2 pass, while the step samples: queued there they would
+  all run before the pass, and the wave's next step, which needs its drafts, would leave GPU0 idle. Every job records an end event; polls
   them for completion; yields for `poll_spin_us` with nothing done, then naps up to `poll_max_us`. Event times are
   mapped to the host clock through a reference event. A GeForce card under WDDM has one copy engine for both
   directions, so an upload can wait behind downloads queued before it (the last GPU's logits, for one).
@@ -465,8 +472,8 @@ loop:
 ```
 
 - `build(w)`: one decode token per decoding sequence of wave w ([next, draft, ..] when it may draft), then prompt chunks
-  up to 256 tokens in all, at most `prefill_budget` beside decode tokens, at most 64 logit rows / segments. A chunk
-  ends at the next cache point. Only positions its KV pages hold. A sequence in a step in flight is skipped.
+  up to 256 tokens in all (GLM: `step_tokens`), at most `prefill_budget` beside decode tokens, at most 64 logit rows /
+  segments (GLM's longer steps: 128). A chunk ends at the next cache point. Only positions its KV pages hold. A sequence in a step in flight is skipped.
 - Chained chunks (`prefill_overlap`, default 3 in flight per prompt, 1: off): while a prompt chunk runs, the prompt's
   next one starts on an idle wave that no sequence calls home, so one chunk's GPU work overlaps another's CPU experts
   and the GPUs pipeline a single prompt. The waves share the slot state, so the later step's slot-state work waits for
@@ -483,7 +490,7 @@ loop:
   every stream.
 - Waves (`waves`, 0: two per GPU for QFN with CPU experts, about four in all for DSF, one per GPU for dense models or
   when every expert fits):
-  each has fixed per-stage workspaces sized for 256 tokens, so the count is fixed at startup. The streams are spread
+  each has fixed per-stage workspaces sized for 256 tokens (GLM: `step_tokens`), so the count is fixed at startup. The streams are spread
   evenly over them. More waves than needed only add weight reads; a count that is not a multiple of the GPUs convoys.
 - Waves in use (QFN with `waves` 0): while the CPU has little to do for them, the decoding sequences share one wave per GPU
   (a step reads each weight once for all of them) and the other waves are for prompts; where CPU experts leave gaps, every
@@ -711,15 +718,22 @@ tokens.
   and the routing beside the shared expert.
 - `cuda/fbcu.cu` (fbcu): quantized GEMV (M <= 8 rows a pass, the full passes in one launch) and int8 `mma.sync` GEMM
   over the GGUF integer formats, GPU activation quantization (`cu_quant`), the grouped expert GEMV, and the grouped
-  experts on the tensor cores for steps of 32 tokens or more (Inkling: 64), which read each expert's weights once:
+  experts on the tensor cores for steps of 32 tokens or more (Inkling, GLM: 64), which read each expert's weights once:
   experts with up to 16 rows in a tile of 16, the others in tiles of 32, both from a list of the step's tiles
-  (`cu_mma_tiles`, `cu_mma_grouped`). `Model::gemm` picks GEMV up to 16
-  rows (32 for outputs <= 4096 wide), MMA above; Inkling's GEMV up to 8 rows, MMA in 32-row tiles up to 32
+  (`cu_mma_tiles`, `cu_mma_grouped`); NVFP4 ones on sm_120 in 4 bits, weights and activations (`fp4_parts`, `cu_fp4`:
+  cuda/README.md). `Model::gemm` picks GEMV up to 16
+  rows (32 for outputs <= 4096 wide), MMA above; Inkling's and GLM's GEMV up to 8 rows, MMA in 32-row tiles up to 32
   (`CU_MMA32`), 128-row tiles above. The dense models' (`dn::Model::gemm`) takes the matrices of one input together: up
   to 64 rows of q2_K, q4_K, q6_K and the IQ types but iq4_nl run in `k_few` (`cu_gemm_few`; from 1, 2 or 3 rows by type:
   `cu_few`), 8 in about the time of one, with one quantization an input and a launch per type (GDN's qkv and gates,
   attention's q, k and v, the FFN's gate and up); the rest in GEMVs up to 4 rows, 32-row tiles up to 32 and 128-row
   tiles above. `cu_quant` needs `M * K % 256 == 0`.
+- `rt/glm.cu`: GLM's ops. Attention runs q.K and P V on the tensor cores with f16 operands under an online softmax, a block
+  per token, 32 heads and split of the keys (16 splits in steps of up to 16 tokens, 1 above 128; `k_attn_join`), 32 keys a
+  tile. A sublayer's hyper-connection coefficients and its normed input take one kernel (`k_hc_in`), R in registers.
+  Its float matrices (the hyper-connections', the router, the KDA's low-rank gates, the indexer's; `Model::gemm`) run in a
+  GEMV that splits their long rows over many blocks, or where that would read many weights more than twice on the tensor
+  cores (`op_gemmf`), as do the heads' absorbed k and v matrices above 16 rows.
 - `rt/ink.cu`: Inkling's ops. Decode attention splits a row's keys over up to 32 blocks (4 on a window visit), a key
   a lane, and the last block to finish merges the splits; the depth mix is a block a token with every state in
   registers; decode rows' loop gates run in three kernels a set (down with the norms, up, norm; the q, k and v gates

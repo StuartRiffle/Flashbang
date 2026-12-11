@@ -70,7 +70,7 @@ static vector<string> split(const string& s) {
 
 int main(int argc, char** argv) {
     vector<int> Ms = { 1, 8, 512 };
-    int N = 4096, K = 4096, dev = 0, path = CU_AUTO;
+    int N = 4096, K = 4096, G = 0, dev = 0, path = CU_AUTO;
     double min_time = 0.3;
     vector<string> wsel;
     for (int i = 1; i < argc; i++) {
@@ -84,6 +84,8 @@ int main(int argc, char** argv) {
             N = atoi(next().c_str());
         else if (s == "-k")
             K = atoi(next().c_str());
+        else if (s == "-g")
+            G = atoi(next().c_str());
         else if (s == "-w")
             wsel = split(next());
         else if (s == "-d")
@@ -92,12 +94,15 @@ int main(int argc, char** argv) {
             min_time = atof(next().c_str());
         else if (s == "-p") {
             string p = next();
-            path = p == "mma" ? CU_MMA : p == "gemv" ? CU_GEMV : p == "mma32" ? CU_MMA32 : p == "few" ? CU_FEW : CU_AUTO;
+            path = p == "mma" ? CU_MMA : p == "gemv" ? CU_GEMV : p == "mma32" ? CU_MMA32 : p == "few" ? CU_FEW : p == "fp4" || p == "fp4x2" ? CU_FP4 : CU_AUTO;
+            cu_fp4_parts = path != CU_FP4 ? 0 : p == "fp4" ? 1 : 2;
         } else {
             printf("fbcu: C[MxN] = A[MxK] * W[NxK]^T on the GPU\n"
                    "  -m M,M,..  rows (default 1,8,512)   -n N -k K (default 4096; N %% 128, K %% 256)\n"
                    "  -w types   weight types (default all supported)   -d device   -s sec min timing (0.3)\n"
-                   "  -p path    auto (gemv for M <= 8, else mma), mma, mma32, gemv, few (M <= 64)\n");
+                   "  -p path    auto (gemv for M <= 8, else mma), mma, mma32, gemv, few (M <= 64),\n"
+                   "             fp4, fp4x2 (nvfp4 on sm_120, activations of one or two parts)\n"
+                   "  -g groups  a MoE layer: each of G matrices times its own M rows (gemv, mma, fp4)\n");
             return 1;
         }
     }
@@ -114,7 +119,7 @@ int main(int argc, char** argv) {
            clk * 1e-3, 2.0 * mclk * 1e3 * (pr.memoryBusWidth / 8) * 1e-9);
     cu_init();
 
-    const int Mmax = *std::max_element(Ms.begin(), Ms.end());
+    const int NG = std::max(G, 1), Mmax = *std::max_element(Ms.begin(), Ms.end()) * NG;
     vector<float> A((size_t)Mmax * K);
     Rng r(42);
     for (float& x : A)
@@ -127,14 +132,22 @@ int main(int argc, char** argv) {
     CK(cudaMalloc((void**)&act.s, A.size() / 32 * 4));
     CK(cudaMalloc((void**)&act.m, A.size() / 16 * 4));
     CK(cudaMemcpy(dA, A.data(), A.size() * 4, cudaMemcpyHostToDevice));
+    int *dng, *doff, *dslot, *dtiles;   // groups: their number, rows, matrices; tiles
+    CK(cudaMalloc((void**)&dng, 4));
+    CK(cudaMalloc((void**)&doff, (NG + 1) * 4));
+    CK(cudaMalloc((void**)&dslot, NG * 4));
+    CK(cudaMalloc((void**)&dtiles, (2 + NG + Mmax / 8) * 4));
+    CK(cudaMemcpy(dng, &NG, 4, cudaMemcpyHostToDevice));
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
 
-    printf("N=%d K=%d\n%-8s %5s %10s %9s %9s %9s\n", N, K, "weights", "M", "us", "TOPS", "W GB/s", "err");
+    if (G)
+        printf("%d groups of M rows, ", G);
+    printf("N=%d K=%d\n%-8s %5s %10s %9s %9s %9s %9s\n", N, K, "weights", "M", "us", "TOPS", "W GB/s", "err", "act err");
     int fails = 0;
     for_each(WeightTypes{}, [&]<class W>() {
-        if (!cu_supported(W::id) || (path == CU_FEW && !cu_few(W::id, 32, K)))
+        if (!cu_supported(W::id) || (path == CU_FEW && !cu_few(W::id, 32, K)) || (path == CU_FP4 && !cu_fp4(W::id, K)))
             return;
 
         if (!wsel.empty() && std::find(wsel.begin(), wsel.end(), kTypes[W::id].name) == wsel.end())
@@ -144,8 +157,9 @@ int main(int argc, char** argv) {
         vector<uint8_t> Wh(ldw * N);
         gen_weights(W::id, Wh.data(), N, K, 7 + W::id);
         uint8_t* dW;
-        CK(cudaMalloc((void**)&dW, Wh.size() + 16));   // cu_gemm may read a few bytes past the last row
-        CK(cudaMemcpy(dW, Wh.data(), Wh.size(), cudaMemcpyHostToDevice));
+        CK(cudaMalloc((void**)&dW, Wh.size() * NG + 16));   // cu_gemm may read a few bytes past the last row
+        for (int g = 0; g < NG; g++)
+            CK(cudaMemcpy(dW + g * Wh.size(), Wh.data(), Wh.size(), cudaMemcpyHostToDevice));
 
         // sampled reference columns, dequantized once
         const int ns = 16;
@@ -157,26 +171,57 @@ int main(int argc, char** argv) {
         }
 
         auto mul = [&](int M) {
-            if (path == CU_FEW)
+            const int gm = M / NG;
+            if (G && (path == CU_GEMV || (path == CU_AUTO && gm <= 8))) {
+                cu_gemv_grouped(W::id, dW, ldw, Wh.size(), dng, dslot, doff, nullptr, G, act, dC, N, K);
+            } else if (G) {
+                cu_mma_tiles(W::id, K, dng, doff, G, dtiles);
+                cu_mma_grouped(W::id, dW, ldw, Wh.size(), dtiles, dslot, doff, nullptr, G, M, act, dC, N, K);
+            } else if (path == CU_FEW)
                 cu_gemm_few(W::id, CuMats{ { dW }, { dC }, { N } }, ldw, act, M, K);
             else
                 cu_gemm(W::id, dW, ldw, act, dC, M, N, K, path);
         };
-        for (int M : Ms) {
+        for (int Mg : Ms) {
+            const int M = Mg * NG;
+            vector<int> off(NG + 1), slot(NG);
+            for (int g = 0; g < NG; g++) {
+                off[g + 1] = off[g] + Mg;
+                slot[g] = g;
+            }
+            CK(cudaMemcpy(doff, off.data(), off.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dslot, slot.data(), slot.size() * 4, cudaMemcpyHostToDevice));
             cu_quant(W::id, dA, M, K, act, path);
             mul(M);
             CK(cudaDeviceSynchronize());
             vector<int8_t> q((size_t)M * K);
             vector<float> s((size_t)M * K / 32), C((size_t)M * N);
+            vector<uint8_t> sc((size_t)M * K / 8);
+            CK(cudaMemcpy(sc.data(), act.m, sc.size(), cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(q.data(), act.q, q.size(), cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(s.data(), act.s, s.size() * 4, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(C.data(), dC, C.size() * 4, cudaMemcpyDeviceToHost));
-            double emax = 0, rmax = 0;
+            auto a = [&](size_t m, int k) {   // the activation as quantized
+                if (path == CU_FP4) {   // byte j of a 16's 8: elements j and 8 + j
+                    double v = 0;
+                    for (size_t c = m * cu_fp4_parts; c < (m + 1) * cu_fp4_parts; c++) {
+                        const uint8_t b = (uint8_t)q[c * (K / 2) + k / 16 * 8 + k % 8];
+                        v += (double)kValuesFP4[k % 16 < 8 ? b & 15 : b >> 4] * ue4m3_half(sc[c * (K / 16) + k / 16]) * s[c];
+                    }
+                    return v;
+                }
+                return (double)q[m * K + (path == CU_FEW ? few_pos(k) : k)] * s[(m * K + k) / 32];
+            };
+            double emax = 0, rmax = 0, ea = 0, sa = 0;
+            for (int k = 0; k < K; k++) {
+                ea += (A[k] - a(0, k)) * (A[k] - a(0, k));
+                sa += (double)A[k] * A[k];
+            }
             for (int i = 0; i < ns; i++)
                 for (int m : { 0, M / 2, M - 1, (int)(r.next() % M) }) {
                     double ref = 0;
                     for (int k = 0; k < K; k++)
-                        ref += (double)wf[i][k] * q[(size_t)m * K + (path == CU_FEW ? few_pos(k) : k)] * s[((size_t)m * K + k) / 32];
+                        ref += wf[i][k] * a(m, k);
                     rmax = std::max(rmax, fabs(ref));
                     emax = std::max(emax, fabs(ref - C[(size_t)m * N + cols[i]]));
                 }
@@ -200,8 +245,8 @@ int main(int argc, char** argv) {
 
             const bool ok = err <= 1e-4;
             fails += !ok;
-            printf("%-8s %5d %10.1f %9.2f %9.1f %9.1e%s\n", kTypes[W::id].name, M, dt * 1e6, 2.0 * M * N * K / dt * 1e-12,
-                   Wh.size() / dt * 1e-9, err, ok ? "" : " FAIL");
+            printf("%-8s %5d %10.1f %9.2f %9.1f %9.1e %9.1e%s\n", kTypes[W::id].name, Mg, dt * 1e6, 2.0 * M * N * K / dt * 1e-12,
+                   (double)Wh.size() * NG / dt * 1e-9, err, sqrt(ea / sa), ok ? "" : " FAIL");
             fflush(stdout);
         }
 

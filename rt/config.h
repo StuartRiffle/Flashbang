@@ -72,7 +72,8 @@ struct Config {
             "the last GPU)");
         add("split", "0", "restart", "Hardware", "list", "",
             "the first layer of each GPU after GPU0, e.g. 24 for two GPUs, 12,24,36 for four (0: in proportion to a startup GEMV "
-            "benchmark, the last GPU's share less the output head; DSF at the layers where a stage may start)");
+            "benchmark, the last GPU's share less the output head, a layer without experts as 0.6 of one; DSF at the layers where a "
+            "stage may start)");
         add("vram_limit_mib", "", "drain", "Hardware", "list", "",
             "VRAM arena budget per GPU, MiB (0 or empty: available VRAM); experts shrink to fit, graphs and driver allocations use extra "
             "headroom");
@@ -115,13 +116,24 @@ struct Config {
         add("stage0_waves", "0", "live", "Scheduling", "int", "",
             "waves allowed in the first GPU's layers at once (0: the waves in use / the GPUs); more fill the gaps of one wave's CPU legs, "
             "fewer keep the waves pipelined over the GPUs");
-        add("prefill_budget", "256", "live", "Scheduling", "int", "", "prompt tokens per step beside decoding sequences (256: no cap)");
+        add("prefill_budget", "256", "live", "Scheduling", "int", "",
+            "prompt tokens per step beside decoding sequences (256: no cap, but for GLM's longer steps, step_tokens)");
+        add("step_tokens", "0", "restart", "Scheduling", "int", "",
+            "GLM: tokens a step at most, 256 to 1024 (0: 1024 where the GPUs hold the whole model, else 256): a longer prompt chunk reads "
+            "each expert's weights for more rows; above 256 a step also holds 128 rows with logits (drafts), not 64. Bigger workspaces");
+        add("fp4_parts", "2", "restart", "Scheduling", "int", "",
+            "NVFP4 experts on RTX 50 and RTX PRO Blackwell GPUs (an engine built with sm_120a code): their prompt steps multiply on the "
+            "FP4 tensor cores, the activations as the sum of this many 4-bit parts (1: as NVIDIA's engines, faster in long steps; 2: "
+            "about as exact as the 8-bit ones; 0: off, 8-bit activations)");
         add("prefill_workers", "0", "live", "Scheduling", "int", "",
             "while some stream decodes, only the last this many CPU workers take prompt work (0: all; decoding work always goes "
             "first); fewer: faster decoding beside a long prompt, a slower prompt. A prompt alone uses every worker");
         add("prefill_kernels", "2", "live", "Scheduling", "int", "",
             "while some stream decodes, at most this many of the prompts' kernels in flight on a GPU (0: no limit): a decoding "
             "step's kernel waits behind that many of them; more: a faster prompt, decoding slower beside it");
+        add("drafts_first", "0", "live", "Scheduling", "int", "",
+            "with dflash: the last GPU starts no other wave's layers between a step's head and its draft pass, so that the drafts, "
+            "which the wave's next step needs, never wait behind them (0: auto, GLM; 1: every model; -1: off)");
         add("prefill_overlap", "3", "live", "Scheduling", "int", "",
             "a prompt's chunks in flight at once, each on an idle wave no sequence calls home, chained per layer to the one before, "
             "so GPU work overlaps the CPU experts (1: one at a time)");
@@ -256,7 +268,7 @@ struct Config {
         // what describes the model rather than the machine or the clients: its GPUs and memory, formats, drafts and images
         // (the Model page; the rest is the Settings page's)
         for (const char* k : { "gpus", "head_gpu", "split", "vram_limit_mib", "reserve_mib", "expert_mib", "slots", "context", "yarn_factor",
-                               "yarn_original", "kv_pages", "state_format", "residual_format", "kv_format", "waves", "stage0_waves", "graphs",
+                               "yarn_original", "kv_pages", "state_format", "residual_format", "kv_format", "waves", "stage0_waves", "step_tokens", "graphs",
                                "mtp", "dflash", "mtp_streams", "mtp_depth", "mtp_chain_streams", "mtp_min_p", "copy_drafts", "mtp_expert_mib",
                                "mtp_q8", "mtp_head_q4", "vision", "vision_max_tokens", "vision_gpu", "expert_policy", "expert_preload_all",
                                "expert_dram_mib", "ngram_dram_mib", "preload" })

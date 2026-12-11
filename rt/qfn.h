@@ -374,8 +374,9 @@ struct Seg {
 // of BS rows after each drafting segment's last kept token: 5 layers over the ring and the block, the lm head's best TOPK
 // candidates of each position, the selector's walk through them
 template <class S> struct Dflash {
-    static constexpr int D = S::D, TB = S::TB, BS = dfl::BS, NT = dfl::NT, NDM = dfl::NDM;
-    static constexpr size_t T2 = TMAX + 2, RB = S::RB;
+    static constexpr int D = S::D, TB = S::TB, BS = dfl::BS, NT = dfl::NT, NDM = S::NDM, LMAX = S::MSR;
+    static constexpr size_t RB = S::RB;
+    static size_t t2() { return (size_t)(LMAX == MS ? MT : step_tokens) + 2; }   // rows of its model's steps
 
     struct Layer {
         Wt attn_norm, qkv, q_norm, k_norm, o, attn_base, attn_dyn;   // attention (q | k | v rows) and its convolution
@@ -470,13 +471,13 @@ template <class S> struct Dflash {
 
     // its workspace; dv(floats, label) returns a device buffer
     template <class F> void buffers(F dv, bool last) {
-        taps = dv(T2 * NT * D, "DFlash2: taps");
+        taps = dv(t2() * NT * D, "DFlash2: taps");
         if (!last)
             return;
 
-        c = dv(T2 * D, "DFlash2: context");
-        cn = dv(T2 * D, "DFlash2: context");
-        ckv = dv(dfl::NL * T2 * 2 * S::KVW, "DFlash2: context");
+        c = dv(t2() * D, "DFlash2: context");
+        cn = dv(t2() * D, "DFlash2: context");
+        ckv = dv(dfl::NL * t2() * 2 * S::KVW, "DFlash2: context");
         x = dv(LMAX * D, "DFlash2: block");
         xn = dv(LMAX * D, "DFlash2: block");
         xc = dv(LMAX * D, "DFlash2: block");
@@ -503,9 +504,9 @@ template <class S> struct Dflash {
         hdid = (int*)hp(BS * NDM, "staging: DFlash2");
         hconf = hp(BS * NDM, "staging: DFlash2");
         if (!first)
-            htaps = hp(T2 * NT * D, "staging: DFlash2 taps");
+            htaps = hp(t2() * NT * D, "staging: DFlash2 taps");
     }
-    static size_t pinned_bytes(bool last) { return (T2 * NT * D + (last ? LMAX * D + 2 * BS * NDM : 0)) * 4 + (last ? sizeof(Meta) : 0); }
+    static size_t pinned_bytes(bool last) { return (t2() * NT * D + (last ? LMAX * D + 2 * BS * NDM : 0)) * 4 + (last ? sizeof(Meta) : 0); }
 
     // ---- GPU pieces
 
@@ -521,7 +522,7 @@ template <class S> struct Dflash {
     template <class M> void seed(M& m, int T, cudaStream_t st) {
         m.gemm(fc, taps, c, T, st);
         op_rms(c, D, cn, D, (const float*)hnorm.p, 1, T, D, eps, st);
-        const size_t ls = T2 * 2 * S::KVW;
+        const size_t ls = t2() * 2 * S::KVW;
         DfNorms kn;
         for (int l = 0; l < dfl::NL; l++) {
             Wt w = L[l].qkv;   // its k | v rows
@@ -563,7 +564,7 @@ template <class S> struct Dflash {
         m.gemm(m.out, hs, m.logits, nr, st);
         m.gemm(selh, hs, gs, nr, st);
         op_sample_cand(m.logits, nr, m.out.N, dfl::TOPK, m.chist, m.csel, M::CCAP, m.cval, m.cidx, m.ccnt, st);
-        df_walk(m.cval, m.cidx, m.ccnt, M::CCAP, gs, prev.p, next.p, did, conf, nd, st);
+        df_walk(m.cval, m.cidx, m.ccnt, M::CCAP, gs, prev.p, next.p, did, conf, NDM, nd, st);
     }
 
     // its graphs of T rows: the context (key), and the pass over T / BS blocks (key + 1)
@@ -713,8 +714,9 @@ template <class S> struct Dflash {
     template <class M> static void draft_jobs(Step* s, M* h, CpuLane* cpu, shared_ptr<vector<Seg>> segs, int key, Job* smp, Job* seed) {
         const vector<Seg>& sg = *segs;
         auto ds = make_shared<vector<int>>();
+        const int nmax = std::min(NDM, step_rows / BS);   // (the logits hold step_rows rows)
         for (int i = 0; i < (int)sg.size(); i++)
-            if (sg[i].sample && sg[i].sq->slot < h->n2 && sg[i].sq->mtp_ok && sg[i].p0 + (int)sg[i].tok.size() + BS < CTX && (int)ds->size() < NDM)
+            if (sg[i].sample && sg[i].sq->slot < h->n2 && sg[i].sq->mtp_ok && sg[i].p0 + (int)sg[i].tok.size() + BS < CTX && (int)ds->size() < nmax)
                 ds->push_back(i);
         if (ds->empty())
             return;
@@ -741,6 +743,7 @@ template <class S> struct Dflash {
         dp->gpu = [h, nd, key](Job&, void* q) { h->run(key + 1, nd * BS, (cudaStream_t)q, [=](cudaStream_t st) { h->df.pass(*h, nd, st); }); };
         edge(dup, dp);
         edge(seed, dp);
+        seed->hold = 1, dp->hold = 2;
         Job* drafts = add_job(s, h->g, K_COPY, -1, 2);
         drafts->what = C_DRAFTS;
         drafts->gpu = [h](Job&, void* q) {
@@ -1708,15 +1711,17 @@ template <class Sh> struct ModelT {
         const int A = T * TOPK, gmax = std::min({ A, (int)xl.ex.size(), NE });
         const auto* slab = xl.slab;
         const bool mma = T >= 32;   // on the tensor cores, each expert's weights read once
-        cu_quant(xl.tg, xf, T, D, act);
+        cu_quant(xl.tg, xf, T, D, act, mma ? CU_GROUPED : CU_AUTO);
         if (mma) {
-            cu_mma_tiles(ng, goff, gmax, tiles);
+            cu_mma_tiles(xl.tg, D, ng, goff, gmax, tiles);
             cu_mma_grouped(xl.tg, slab, xl.ldg, xl.bytes, tiles, gslot, goff, rows, gmax, A, act, gu, 2 * FF, D);
         } else {
             cu_gemv_grouped(xl.tg, slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, 2 * FF, D);
         }
         op_swiglu_rows<Sh>(gu, hh, A, st);
-        cu_quant(xl.td, hh, A, FF, act);
+        cu_quant(xl.td, hh, A, FF, act, mma ? CU_GROUPED : CU_AUTO);
+        if (mma && cu_fp4(xl.td, FF) != cu_fp4(xl.tg, D))
+            cu_mma_tiles(xl.td, FF, ng, goff, gmax, tiles);
         if (mma)
             cu_mma_grouped(xl.td, slab + 2 * FF * xl.ldg, xl.ldd, xl.bytes, tiles, gslot, goff, nullptr, gmax, A, act, yd, D, FF);
         else

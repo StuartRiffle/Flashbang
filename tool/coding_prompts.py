@@ -1,6 +1,7 @@
 # Coding requests for load tests and benchmarks: request i pairs a 4000-character excerpt of one of this repository's
 # files (at a fixed commit, so the prompts stay the same) with a task (edit: an edit, whose answer is the excerpt
-# again, changed); about 1.2K prompt tokens each, long answers. story_prompt: prose, a story each, about 60 tokens.
+# again, changed); about 1.2K prompt tokens each, long answers. long_prompt: about n tokens of the files, whole.
+# story_prompt: prose, a story each, about 60 tokens.
 import subprocess
 from pathlib import Path
 
@@ -40,6 +41,12 @@ def coding_prompt(i, tag="", edit=False):   # tag leads, so different runs share
     tasks = EDITS if edit else TASKS
     task = tasks[i % len(tasks)]
     return f"{head}Here is part of `{path}`:\n\n```\n{excerpt(path)}\n```\n\n{task}"
+
+
+def long_prompt(n, tag=""):   # 3.2 characters a token, about what code takes
+    text = "\n".join(f"// {p}\n" + subprocess.run(["git", "show", f"{REV}:{p}"], cwd=ROOT, capture_output=True, text=True,
+                                                   encoding="utf-8", check=True).stdout for p in FILES)
+    return (f"[{tag}] " if tag else "") + f"Here is part of a program:\n\n```\n{text[:int(3.2 * n)]}\n```\n\nSummarize what it does."
 
 
 WHO = ["a lighthouse keeper", "a clockmaker", "a wandering musician", "a baker", "a librarian", "a sailor", "a gardener", "a cartographer"]

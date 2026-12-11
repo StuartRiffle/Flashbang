@@ -8,15 +8,15 @@ namespace dfl {
 // every drafter's: 5 layers with heads of 128 and the 2-tap dynamic convolutions in groups of 16 channels, a block of 8
 // rows, a window of 2048 positions; the selector's top 16 candidates and its rank of 256; the taps of 5 target layers
 constexpr int HD = 128, NL = 5, BS = 8, WIN = 2048, NT = 5, CG = 16, TOPK = 16, RANK = 256;
-constexpr int RING = WIN + MT;   // context positions a slot keeps per layer: the window and a step's rows
-constexpr int NDM = MS / BS;     // draft blocks a step
 constexpr int SPLIT = 16;        // the attention's key splits over the step's blocks
 
 // a drafter's shape: its width (the target's), q heads over KV heads, SwiGLU, whether a block's rows see only those before,
-// the branches of a tapped row (their mean is the tap)
-template <int D_, int NH_, int NKV_, int FF_, bool CAUSAL_, int TB_ = 1> struct Shape {
+// the branches of a tapped row (their mean is the tap), the tokens and logit rows of its model's steps at most
+template <int D_, int NH_, int NKV_, int FF_, bool CAUSAL_, int TB_ = 1, int MT_ = MT, int MS_ = MS> struct Shape {
     static constexpr int D = D_, NH = NH_, NKV = NKV_, FF = FF_, TB = TB_;
     static constexpr bool CAUSAL = CAUSAL_;
+    static constexpr int RING = WIN + MT_;                          // context positions a slot keeps per layer: the window and a step's rows
+    static constexpr int MSR = MS_, NDM = MS_ / BS;                 // block rows, draft blocks a step
     static constexpr int G = NH / NKV;                              // q heads a KV head
     static constexpr int QKV = (NH + 2 * NKV) * HD;                 // a block row's q | k | v
     static constexpr int KVW = NKV * HD;                            // K (or V) a position
@@ -27,7 +27,7 @@ template <int D_, int NH_, int NKV_, int FF_, bool CAUSAL_, int TB_ = 1> struct 
 using Flash = Shape<2560, 32, 8, 7680, false, 4>;   // incoai's for Qwen3.8 Flash Next
 using A3B = Shape<2048, 16, 2, 6144, true>;         // RadixArk's for Qwen4 35B A3B
 using D27 = Shape<5120, 32, 8, 17408, false>;       // z-lab's for Qwen3.8 27B
-using Glm = Shape<4096, 32, 8, 12288, false, 4>;    // incoai's for GLM 5.3 Flash
+using Glm = Shape<4096, 32, 8, 12288, false, 4, MTX, MSX>;   // incoai's for GLM 5.3 Flash
 }
 
 // x (T rows of TB branches of D), the branches' mean, into the taps' slot k: taps[t][k] (rows of NT D)
@@ -53,7 +53,7 @@ template <class S> void df_attn(const float* qkv, const void* ring, int layer, f
 template <class S> void df_swiglu(const float* gu, float* h, int n, cudaStream_t st);
 // the selector's walk over each block's positions 1 .. BS - 1: the best TOPK of row r = g (BS - 1) + i - 1's candidates
 // (op_sample_cand's cval / cidx / ccnt, ccap a row), scored by logit + sum_r prev[pred][r] gate[r] next[cand][r] (pred:
-// the token before; gate: rows of RANK; the codebooks bf16 rows of RANK); the best is did[i NDM + g], its softmax
-// probability over the TOPK conf[i NDM + g]. did[g]: each block's first token
+// the token before; gate: rows of RANK; the codebooks bf16 rows of RANK); the best is did[i ndm + g], its softmax
+// probability over the TOPK conf[i ndm + g] (ndm: the shape's NDM). did[g]: each block's first token
 void df_walk(const float* cval, const int* cidx, const int* ccnt, int ccap, const float* gate, const void* prev, const void* next, int* did,
-             float* conf, int nd, cudaStream_t st);
+             float* conf, int ndm, int nd, cudaStream_t st);

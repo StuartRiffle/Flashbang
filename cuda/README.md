@@ -16,6 +16,10 @@ cu_gemm_few(w, mats, ldw, act, M, K)          up to 64 rows times up to 4 matric
 cu_gemv_grouped(w, W, ldw, wstride, ng, gslot, off, rows, gmax, act, C, N, K)
                                               MoE: group g multiplies the matrix at W + gslot[g] * wstride with the
                                               activation rows off[g] .. off[g + 1] (through rows[]); ng on the device
+cu_mma_tiles(w, K, ng, off, gmax, tiles)      the same on the tensor cores: the step's tiles, then the multiply, after
+cu_mma_grouped(w, W, ldw, wstride, tiles, gslot, off, rows, gmax, rmax, act, C, N, K)
+                                              cu_quant(.., CU_GROUPED)
+cu_fp4(w, K), cu_fp4_parts                    whether w runs on the FP4 tensor cores (NVFP4 on sm_120), and how
 ```
 
 Kernels launch on the calling thread's default stream. The engine builds `fbcu.cu` with `--default-stream
@@ -55,6 +59,15 @@ it). W must be 16-byte aligned with 16 bytes of readable tail padding.
   pay that per 32, which is what limits them. With too few output tiles to fill the GPU, K is split over blocks
   and `k_ksum` adds the partial sums.
 
+- **FP4** (`k_fp4`, `k_quant_fp4`): NVFP4 on the FP4 tensor cores of sm_120 (RTX 50, RTX PRO Blackwell), where `cu_fp4`
+  says so: K a multiple of 256, N of 128, code for sm_120a (`FB_SM120A`). Both operands stay in 4 bits: the raw GGUF
+  blocks (E2M1 values, a UE4M3 scale per 16) are the 16-row operand of `mma.sync` with block scaling, the activations, in
+  the same format plus a float a row, its 8 columns. One kernel for a matrix (`CU_FP4`) and the grouped experts (`CU_GROUPED`
+  picks it): blocks of 128 W rows by up to 64 columns, 256 elements a step, the next step's copied under the MMAs. 4-bit
+  activations are coarse (10% rms error on Gaussian rows, int8 0.6%), so by default (`cu_fp4_parts` 2) a row goes in as two
+  columns, its E2M1 value and the rounding error of that (0.9%); 1 is what other engines run on NVFP4 checkpoints.
+  The other paths decode NVFP4 to int8.
+
 ## Performance notes
 
 - GEMV is memory-bound for 4-8 bit formats on GPUs at full clocks; on power-capped GPUs the SM clock drops under
@@ -83,16 +96,27 @@ it). W must be 16-byte aligned with 16 bytes of readable tail padding.
   tiles, smaller tiles with two blocks per SM measured slower. For MoE groups of a few dozen rows they are faster:
   Inkling's prompt chunks give an expert 16 rows on average, and its grouped expert GEMM took 848 instead of 1405 us
   a call in 32-row tiles (a 3090 at 280 W, Q4's NVFP4 experts, 2K-token prompt).
+- FP4 pays in prompt steps, not decoding: with a row or two an expert the weights' bandwidth is the limit. us for 288
+  experts' 4096 x 4096 on an RTX 5090 (`fbcu -w nvfp4 -g 288 -n 4096 -k 4096 -m <rows> -p fp4`, `fp4x2`, and `-w q4_K -p mma`;
+  2 s runs, the SM clock at about 1.2 GHz under the power cap):
+
+  | rows an expert | 1 | 7 | 14 | 28 | 57 |
+  |---|---|---|---|---|---|
+  | NVFP4, one part | 1759 | 1847 | 2321 | 2467 | 2854 |
+  | NVFP4, two parts | 1759 | 2382 | 2557 | 2801 | 4014 |
+  | q4_K, int8 | | 2493 | 2682 | 2250 | 4093 |
 
 ## Standalone bench (`fbcu_bench.cpp`)
 
 Build: `build.bat` (CUDA 11.2 + VS 2019 for nvcc, VS 2022 for the C++20 host code) -> `fbcu.exe`; Linux:
-`./build.sh` (CUDA 12). It verifies sampled outputs against an fp64 reference from the scalar decoders and the GPU's
+`./build.sh` (CUDA 12; `ARCH` adds targets, by default sm_120a with its FP4 kernels where the machine has such a GPU and nvcc
+is 12.9 or newer; CUDA 11.2 cannot build those). It verifies sampled outputs against an fp64 reference from the scalar decoders and the GPU's
 own quantized activations, then times each path.
 
 ```
 fbcu                          all formats, M = 1, 8, 512, N = K = 4096
 fbcu -d 1 -m 1 -n 262144      weight streaming on device 1 (keep W larger than L2 for DRAM numbers)
 fbcu -w q4_K,q6_K -m 4096     tensor-core GEMM
-fbcu -p gemv -m 16            force a path: mma, mma32, gemv (8 rows per pass), few (up to 64 rows, K % 512 == 0)
+fbcu -p gemv -m 16            force a path: mma, mma32, gemv (8 rows per pass), few (up to 64 rows, K % 512 == 0), fp4, fp4x2
+fbcu -g 288 -m 14             grouped, as MoE experts: 288 matrices by 14 rows each
 ```

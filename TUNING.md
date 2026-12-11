@@ -127,7 +127,9 @@ python tool\load.py --n 16                                        the same throu
   | `hybrid`, `expert_upload_rows 4` | 23.2, 6.6 s | 106.2, 3.2 s | 15.2, 12.1 s | 60.4, 7.9 s |
 
   A machine with a slow CPU and a fast bus may differ: measure prefill and decode separately.
-- **Layer split**: by default proportional to a startup GEMV benchmark (the slower stage sets the pace under load).
+- **Layer split**: by default proportional to a startup GEMV benchmark (the slower stage sets the pace under load), with
+  GLM's three dense layers, which have no experts, as 0.6 of a layer each (their GPU time at 64 streams in four waves on
+  four RTX PRO 6000s).
   `split` overrides it; `trace.py steps` shows each GPU's busy time per step. The automatic split moves layers only
   where the model would not fit otherwise (RUNTIME.md 6.1). It is a per-model setting (RUNTIME.md 10): the best split
   follows the model's layers and, for QFN, its expert cache. Sweep it at 1 and 16 streams, and pin it per model for

@@ -14,8 +14,9 @@ struct CuAct {
     float* m;
 };
 
-// CU_MMA32: the MMA in tiles of 32 rows; CU_FEW: cu_gemm_few's activations (cu_quant)
-enum CuPath { CU_AUTO, CU_MMA, CU_GEMV, CU_MMA32, CU_FEW };
+// CU_MMA32: the MMA in tiles of 32 rows; CU_FEW: cu_gemm_few's activations (cu_quant); CU_FP4: cu_fp4's, with the activations
+// from cu_quant with the same path; CU_GROUPED: cu_mma_grouped's activations (cu_quant)
+enum CuPath { CU_AUTO, CU_MMA, CU_GEMV, CU_MMA32, CU_FEW, CU_FP4, CU_GROUPED };
 
 // up to 4 matrices of one type, K and row size that multiply the same activations: N[i] x K at W[i] into C[i] (N 0: none)
 struct CuMats {
@@ -39,8 +40,15 @@ void cu_gemm_few(int w, const CuMats& ms, size_t ldw, CuAct a, int M, int K);
 // ldw bytes) with the activation rows of positions off[g] .. off[g + 1] (rows[p], or p if rows is null) into C[p][N]
 void cu_gemv_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
                      int gmax, CuAct a, float* C, int N, int K);
-// the same on the tensor cores (k_mma, for prompt-sized steps; N % 128 == 0): groups of up to 16 rows in a tile of 16, larger ones
-// in tiles of 32; rmax bounds the groups' rows together. tiles: cu_mma_tiles' (2 + gmax + rmax / 8 ints)
-void cu_mma_tiles(const int* ng, const int* off, int gmax, int* tiles);
+// the same on the tensor cores (for prompt-sized steps; N % 128 == 0), with cu_quant's CU_GROUPED activations: k_mma with groups
+// of up to 16 rows in a tile of 16, larger ones in tiles of 32, or k_fp4 (cu_fp4). rmax bounds the groups' rows together.
+// tiles: cu_mma_tiles' (2 + gmax + rmax / 8 ints), the same where cu_fp4 is
+void cu_mma_tiles(int w, int K, const int* ng, const int* off, int gmax, int* tiles);
 void cu_mma_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* tiles, const int* gslot, const int* off,
                     const int* rows, int gmax, int rmax, CuAct a, float* C, int N, int K);
+// whether weights of type w, K wide, run on this device's FP4 tensor cores: NVFP4, K % 256 == 0 (and N % 128 == 0), an sm_120
+// in builds with sm_120a code. The activations are in 4 bits too (E2M1, a UE4M3 scale per 16 and a float per row), as
+// cu_fp4_parts of them: 1, or 2 whose sum is about as exact as int8 (q [M][parts][K / 2], m [M][parts][K / 16] bytes,
+// s [M][parts]); 0: off, NVFP4 as the other types
+extern int cu_fp4_parts;
+bool cu_fp4(int w, int K);

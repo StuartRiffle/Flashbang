@@ -441,6 +441,8 @@ struct GpuLane : Lane {
     int row0 = 0;   // the compute stream's telemetry row (h2d, d2h follow)
     atomic<int> prompt_cap{ 0 };   // prompt work's compute jobs in flight at most (0: any; prefill_kernels while some stream decodes)
     int prompt_runs = 0;           // prompt work's compute jobs launched and not finished
+    atomic<bool> drafts_first{ false };   // a step's draft pass goes before later steps' layers, which wait while it samples
+    Step* held = nullptr;                 // the step they wait for
     atomic<bool> ready{ false };
     function<void(GpuLane&)> init;   // runs on the lane thread at startup
 
@@ -592,16 +594,19 @@ struct GpuLane : Lane {
                 // the oldest step first (FIFO within a step): waves that start together then drift apart into a
                 // pipeline over the stages instead of moving through them as a convoy. Prompt work (steps with prompt
                 // tokens, as in the CPU pool) keeps at most prompt_cap compute jobs in flight, so a decoding step's
-                // next kernel waits behind that many of a prompt's kernels rather than its queued layers
+                // next kernel waits behind that many of a prompt's kernels rather than its queued layers. While a step
+                // samples for its draft pass (held), later steps' layers wait: launched, they would all run before it
                 Job* j = nullptr;
                 {
                     lock_guard l(mu);
                     const int cap = prompt_cap.load(std::memory_order_relaxed);
                     const bool hold = cap > 0 && prompt_runs >= cap;
                     auto it = q.end();
-                    for (auto i = q.begin(); i != q.end(); ++i)
-                        if (!(hold && prompt(*i) && (*i)->stream == 0) && (it == q.end() || (*i)->st->id < (*it)->st->id))
+                    for (auto i = q.begin(); i != q.end(); ++i) {
+                        const bool wait = (*i)->stream == 0 && ((hold && prompt(*i)) || (held && (*i)->st->id > held->id));
+                        if (!wait && (it == q.end() || (*i)->st->id < (*it)->st->id))
                             it = i;
+                    }
                     if (it != q.end()) {
                         j = *it;
                         q.erase(it);
@@ -655,6 +660,8 @@ struct GpuLane : Lane {
         // streams is the same within noise as with events only where the host or another stream needs one)
         j->ev[1] = take();
         prompt_runs += prompt(j) && k == 0;
+        if (j->hold)
+            held = j->hold == 1 && drafts_first ? j->st : nullptr;
         j->t_start = now_ns();   // its submission; finish infers the start
         j->gpu(*j, st);
         CK(cudaEventRecord((cudaEvent_t)j->ev[1], st));
