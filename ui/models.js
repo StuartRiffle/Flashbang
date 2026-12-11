@@ -1,7 +1,8 @@
 // Model page: a row per model with a cell per package (quant: its size, whether it fits this machine, installed,
-// loaded or downloading), a package's variants (abliterated: a patch over it) in cells of their own color under it,
-// and the selected package's details and actions beside them (download with progress, cancel, resume, load / unload /
-// delete), from the front end's /catalog. The loaded model's settings above them: settings.js
+// loaded or downloading; a loaded variant lights its package too), a package's variants (Unlock, abliterated: a patch
+// over it, its size + the patch's) in cells of their own color under it, and the selected package's details and actions
+// beside them (download with progress, cancel, resume, load / unload / delete; a click on a cell pulses the one it asks
+// for next), from the front end's /catalog. The loaded model's settings above them: settings.js
 import { st } from "./state.js";
 
 const ABOUT = {   // a model's tagline and its description
@@ -33,13 +34,16 @@ const running = (p) => p.job?.state === "downloading" || p.job?.state === "verif
 const failed = (p) => p.job && !["downloading", "verifying", "done", "cancelled"].includes(p.job.state);
 const again = (p) => p.partial || p.job?.state === "cancelled";   // a download to resume
 const shown = (p) => p.published || p.installed || again(p) || !!p.job;
+const LABEL = { abliterated: "Unlock" };   // a variant's word in its cell
 const VARIANT = {   // what a variant is, after its catalog entry's about
   abliterated: "Abliterated: the direction in its activations that makes it refuse is projected out of the weights that write it, so it answers what the stock model declines, while its other behavior stays close to the stock model's (small KL divergence). It has no built-in guardrails.",
 };
+const PULSE = 2700;   // ms the next action pulses after a click on a cell (three beats)
 const fitText = (p) => (p.fits ? (p.moe ? "fits in RAM + VRAM" : "fits in VRAM") : p.moe ? "larger than RAM + VRAM: slower" : "too large for VRAM");
 
 export function modelsView(host) {
   let data = null, busy = false, message = "", sel = null, picked = false, drawn = "", held = false;
+  let pulse = null;   // [the package last clicked, when]
 
   // a redraw replaces the buttons: not between a press and its release, which would lose the click
   host.addEventListener("pointerdown", () => (held = true));
@@ -86,17 +90,17 @@ export function modelsView(host) {
   }
 
   // the cell's second line: loaded, a download's progress, installed, or what is left to do
-  function state(p) {
+  function state(p, lit) {
     const s = el("div", undefined, "mdl-cs"), engine = st.sys?.engine;
-    if (p.loaded && engine?.status === "error") {
+    if (lit && engine?.status === "error") {
       s.classList.add("err");
       s.textContent = "stopped";
-    } else if (p.loaded) {
+    } else if (lit) {
       s.classList.add("live");
       s.textContent = engine?.status === "loading" ? "loading…" : "loaded";
-    } else if (running(p)) {
-      const f = p.job.total ? p.job.done / p.job.total : 0;
-      s.append(bar(p.job, true), el("span", p.job.state === "verifying" ? "check" : `${Math.floor(100 * f)}%`));
+    } else if (running(p) || waits(p)) {   // a variant without a download of its own: its package's
+      const job = running(p) ? p.job : waits(p).job, f = job.total ? job.done / job.total : 0;
+      s.append(bar(job, true), el("span", job.state === "verifying" ? "check" : `${Math.floor(100 * f)}%`));
     } else if (p.installed) {
       s.classList.add("on");
       s.textContent = "installed";
@@ -110,18 +114,24 @@ export function modelsView(host) {
     return s;
   }
 
+  // a variant's package while it downloads for it
+  function waits(p) {
+    const b = p.variant && !p.base_installed && data.packages.find((x) => x.key === p.base);
+    return b && running(b) ? b : null;
+  }
+
   function cell(p) {
-    const on = p.key === sel;
-    const c = el("button", undefined, "mdl-cell" + (p.variant ? " var" : "") + (p.installed ? " have" : "") + (p.loaded ? " live" : "") + (on ? " sel" : ""));
+    const on = p.key === sel, lit = p.loaded || data.packages.some((x) => x.loaded && x.base === p.key);   // a loaded variant's package too
+    const c = el("button", undefined, "mdl-cell" + (p.variant ? " var" : "") + (p.installed ? " have" : "") + (lit ? " live" : "") + (on ? " sel" : ""));
     c.id = `mdl-${p.key}`;
     c.setAttribute("aria-pressed", String(on));
     c.title = `${p.name}${p.fits == null ? "" : ": " + fitText(p)}${p.recommended ? " · recommended" : ""}`;
     const top = el("div", undefined, "mdl-ct");
-    top.append(el("b", p.variant || p.quant));
+    top.append(el("b", p.variant ? LABEL[p.variant] || p.variant : p.quant));
     if (p.recommended) top.append(el("span", "★", "mdl-star"));
-    top.append(el("span", p.size ? gb(p.size) : "—", "mdl-sz" + (p.fits == null ? "" : p.fits ? " ok" : " no")));   // its color: the fit
-    c.append(top, state(p));
-    c.onclick = () => { sel = p.key; picked = true; draw(); };
+    top.append(el("span", p.size ? (p.variant ? "+" : "") + gb(p.size) : "—", "mdl-sz" + (p.fits == null ? "" : p.fits ? " ok" : " no")));   // its color: the fit
+    c.append(top, state(p, lit));
+    c.onclick = () => { sel = p.key; picked = true; pulse = [p.key, performance.now()]; draw(); };
     return c;
   }
 
@@ -154,7 +164,7 @@ export function modelsView(host) {
     const legend = el("div", undefined, "mdl-legend");
     for (const [mark, text] of [[el("span", "GB", "mdl-sz ok"), "runs at full speed here"], [el("span", "GB", "mdl-sz no"), "slower here, or too large"],
       [el("span", "★", "mdl-star"), "recommended"], [el("span", undefined, "mdl-swatch have"), "installed"], [el("span", undefined, "mdl-swatch"), "on the Hub"],
-      ...(data.packages.some((p) => p.variant && shown(p)) ? [[el("span", undefined, "mdl-swatch var"), "abliterated variant: a patch over the package"]] : [])]) {
+      ...(data.packages.some((p) => p.variant && shown(p)) ? [[el("span", undefined, "mdl-swatch var"), "Unlock: the abliterated variant, + a patch over the package"]] : [])]) {
       const s = el("span");
       s.append(mark, text);
       legend.append(s);
@@ -208,6 +218,11 @@ export function modelsView(host) {
       else if (need && data.free < need) notes.push(el("div", `It needs ${gb(need)} free; the models folder has ${gb(data.free)}.`, "warn"));
     }
     card.append(...notes);
+    const go = acts.firstChild, since = pulse?.[0] === p.key ? performance.now() - pulse[1] : PULSE;   // what the click asks for next
+    if (go && !p.loaded && !running(p) && since < PULSE) {
+      go.classList.add("pulse");
+      go.style.animationDelay = `${-since}ms`;   // a redraw carries on where it was
+    }
     if (acts.childElementCount) card.append(acts);
     return card;
   }
@@ -221,7 +236,7 @@ export function modelsView(host) {
     // until one is picked: the loaded package, a download, the recommended one, an installed one
     if (!picked || !visible.some((p) => p.key === sel))
       sel = (visible.find((p) => p.loaded) || visible.find(running) || visible.find((p) => p.recommended) || visible.find((p) => p.installed) || visible[0])?.key;
-    const key = JSON.stringify([data, sel, message, st.sys?.engine?.status, st.sys?.engine?.error]);
+    const key = JSON.stringify([data, sel, pulse, message, st.sys?.engine?.status, st.sys?.engine?.error]);
     if (held || key === drawn) return;
     drawn = key;
     const groups = new Map(), quants = [...new Set(data.packages.map((p) => p.quant))].filter((q) => visible.some((p) => p.quant === q));

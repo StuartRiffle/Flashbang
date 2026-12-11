@@ -811,8 +811,8 @@ tokens.
   it runs at full speed here (an MoE's weights apart from n-gram tables in RAM plus VRAM with 16 GiB to spare, a
   dense model's in VRAM with 4 GiB) and the QFN package to recommend (the largest published one that does, else the
   smallest). A patch package's entry (`base`, `variant`, `about`) is a package of its own, `<model>-<quant>-<variant>`,
-  installed when both files are; it loads its base with `--patch`, downloading it downloads the base first, and
-  deleting it deletes only the patch. A download runs on threads of its own: 32 HTTP range requests of 32 MiB at once (the Hub's CDN gives a
+  installed when both files are; it loads its base with `--patch`, downloading it downloads the base too (its cell
+  shows the base's progress while only that is left), and deleting it deletes only the patch. A download runs on threads of its own: 32 HTTP range requests of 32 MiB at once (the Hub's CDN gives a
   connection 2 - 3 MB/s), in file order, to the CDN address the Hub redirects to (asked for again every half hour,
   since the Hub allows 3000 redirects in 5 minutes), written into a preallocated `.part` file as they arrive. A
   connection silent for 30 s is dropped and its chunk asked for again (20 tries; a chunk that runs out stops the
@@ -881,9 +881,11 @@ tokens.
   pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;
   "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars; redrawn once a
   second, and when a memory report arrives), Model (the loaded model's settings, section 10; a row per model with a
-  cell per package: size colored by fit, installed, loaded or a download's progress, a package's variants in violet
-  under it; the selected package's details and
-  actions: download, cancel, resume, load, unload, reload, delete; updates), Tensors (tensor viewer), Chat (below),
+  cell per package: size colored by fit, installed, loaded (lit, a loaded variant's package too) or a download's
+  progress, a package's variants in violet under it (Unlock: the abliterated one, its size the patch's, + over the
+  package); the selected package's details and
+  actions: download, cancel, resume, load, unload, reload, delete, the one a click on a cell asks for next pulsing;
+  updates), Tensors (tensor viewer), Chat (below),
   Settings (the machine's and the server's, section 10). While settings wait for a restart, or the engine stopped, the
   header has Restart engine on every page. During startup the
   conductor keeps the telemetry going while a helper thread runs the long phases (`expert_preload_all`'s reads, a

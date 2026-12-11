@@ -206,6 +206,90 @@
       "sha256": "f04e3674d74ee04823148a36fcce7d7c5d2c7997f4295f1bffbc410b89f651ee",
       "core": 186953608568,
       "source": "ggml-org/GLM-5.3-Flash-GGUF GLM-5.3-Flash-Q4_K"
+    },
+    {
+      "key": "qfn-q2-abliterated",
+      "file": "Qwen-3.8-Flash-Next-Q2-Abliterated.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang/resolve/89dcfd6a8a491be9b78cfc8813661fd966594ffa/Qwen-3.8-Flash-Next-Q2-Abliterated.flashbang.zip",
+      "size": 12211582481,
+      "sha256": "3b9f36f47e9ca7532f15c575b2b9ca20821e24e2842a25f385d86ebf3d692c4e",
+      "core": 40514681280,
+      "source": "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF Qwen3.8-Flash-Next-GSQ-RCO-abliterated-Q2_0",
+      "base": "qfn-q2",
+      "variant": "abliterated",
+      "about": "orcarouter's abliteration of Qwen3.8 Flash Next (orcarouter/Qwen3.8-Flash-Next-Uncensored): the refusal direction projected out of the 144 matrices that write to the residual stream (every layer's attention or GDN output, shared expert and routed experts' down projections), as SC117 transplanted it into ISTA-DASLab's GSQ-RCO quants"
+    },
+    {
+      "key": "qfn-q3-abliterated",
+      "file": "Qwen-3.8-Flash-Next-Q3-Abliterated.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang/resolve/3231d924751a0ab7de18dbb5cd1808397a01cec5/Qwen-3.8-Flash-Next-Q3-Abliterated.flashbang.zip",
+      "size": 21412837269,
+      "sha256": "48b63101fb4937b39a372827ceb59f9ae5f03c70777783c129a24a68e5b6c165",
+      "core": 57556749760,
+      "source": "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S",
+      "base": "qfn-q3",
+      "variant": "abliterated",
+      "about": "orcarouter's abliteration of Qwen3.8 Flash Next (orcarouter/Qwen3.8-Flash-Next-Uncensored): the refusal direction projected out of the 144 matrices that write to the residual stream (every layer's attention or GDN output, shared expert and routed experts' down projections), as SC117 transplanted it into ISTA-DASLab's GSQ-RCO quants"
+    },
+    {
+      "key": "qfn-q4-abliterated",
+      "file": "Qwen-3.8-Flash-Next-Q4-Abliterated.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Qwen3.8-Flash-Next-Flashbang/resolve/e64c9a817127d07fddc3246993496ca81181e27c/Qwen-3.8-Flash-Next-Q4-Abliterated.flashbang.zip",
+      "size": 32396671608,
+      "sha256": "f1e063e593b8caa100033eda2a1bda84f6b79019f852e90d7d0169cb67a13a78",
+      "core": 85027817920,
+      "source": "NeosQ/Qwen3.8-Flash-Next-Uncensored-UD-Q4_K_XL Qwen3.8-Flash-Next-Uncensored-UD-Q4_K_XL",
+      "base": "qfn-q4",
+      "variant": "abliterated",
+      "about": "orcarouter's abliteration of Qwen3.8 Flash Next (orcarouter/Qwen3.8-Flash-Next-Uncensored): the refusal direction projected out of the 144 matrices that write to the residual stream (every layer's attention or GDN output, shared expert and routed experts' down projections), as NeosQ quantized it to the types of Unsloth's UD-Q4_K_XL"
+    },
+    {
+      "key": "35b-q2-abliterated",
+      "file": "Qwen-4-35B-A3B-Q2-Abliterated.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Qwen4-35B-A3B-Flashbang/resolve/a8cbcf6602a8bf3d82a60d61ca90addf98121837/Qwen-4-35B-A3B-Q2-Abliterated.flashbang.zip",
+      "size": 3469897937,
+      "sha256": "5164c48fac9a6fce22e640296512928c8de63bf71b32b8dc3dd3d56edc3e2986",
+      "core": 15385827776,
+      "source": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF Qwen4-35B-A3B-abliterated-UD-Q2_K_XL, Qwen4-35B-A3B-abliterated-UD-IQ2_XS",
+      "base": "35b-q2",
+      "variant": "abliterated",
+      "about": "SC117's abliteration of Qwen4 35B A3B (SC117/Qwen4-35B-A3B-abliterated-UD-GGUF): a rank-2 edit of the 78 matrices that write to the residual stream in layers 8 - 33 (attention or GDN output, shared expert and routed experts' down projections), requantized with Unsloth's imatrix to the types of Unsloth's quants"
+    },
+    {
+      "key": "35b-q3-abliterated",
+      "file": "Qwen-4-35B-A3B-Q3-Abliterated.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Qwen4-35B-A3B-Flashbang/resolve/0d5501feaffde0ad6a87bd1b3b352152d4e21956/Qwen-4-35B-A3B-Q3-Abliterated.flashbang.zip",
+      "size": 4187254495,
+      "sha256": "0b77bfe55f97249344c153628b0c79d28309430585defbe6bf0d57b72e865170",
+      "core": 20252539328,
+      "source": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF Qwen4-35B-A3B-abliterated-UD-Q3_K_XL",
+      "base": "35b-q3",
+      "variant": "abliterated",
+      "about": "SC117's abliteration of Qwen4 35B A3B (SC117/Qwen4-35B-A3B-abliterated-UD-GGUF): a rank-2 edit of the 78 matrices that write to the residual stream in layers 8 - 33 (attention or GDN output, shared expert and routed experts' down projections), requantized with Unsloth's imatrix to the types of Unsloth's quants"
+    },
+    {
+      "key": "35b-q4-abliterated",
+      "file": "Qwen-4-35B-A3B-Q4-Abliterated.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Qwen4-35B-A3B-Flashbang/resolve/98f06893221485e9db2bcd7515076b79a5702cd4/Qwen-4-35B-A3B-Q4-Abliterated.flashbang.zip",
+      "size": 5701398275,
+      "sha256": "495933d7be0d7e1debdb0d0e58b61615d48f164cc6632ef696e1f34ef6fb6be6",
+      "core": 25610901952,
+      "source": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF Qwen4-35B-A3B-abliterated-UD-Q4_K_XL",
+      "base": "35b-q4",
+      "variant": "abliterated",
+      "about": "SC117's abliteration of Qwen4 35B A3B (SC117/Qwen4-35B-A3B-abliterated-UD-GGUF): a rank-2 edit of the 78 matrices that write to the residual stream in layers 8 - 33 (attention or GDN output, shared expert and routed experts' down projections), requantized with Unsloth's imatrix to the types of Unsloth's quants"
+    },
+    {
+      "key": "35b-q6-abliterated",
+      "file": "Qwen-4-35B-A3B-Q6-Abliterated.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Qwen4-35B-A3B-Flashbang/resolve/77a064ffdb8d6b9c09b63ad5e7eaa6117bb5e307/Qwen-4-35B-A3B-Q6-Abliterated.flashbang.zip",
+      "size": 5986610971,
+      "sha256": "b892313a253e62e057c51341e41d10145600f8887a43ba391d99ec3f0b73d0d0",
+      "core": 31342795200,
+      "source": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF Qwen4-35B-A3B-abliterated-UD-Q6_K_XL",
+      "base": "35b-q6",
+      "variant": "abliterated",
+      "about": "SC117's abliteration of Qwen4 35B A3B (SC117/Qwen4-35B-A3B-abliterated-UD-GGUF): a rank-2 edit of the 78 matrices that write to the residual stream in layers 8 - 33 (attention or GDN output, shared expert and routed experts' down projections), requantized with Unsloth's imatrix to the types of Unsloth's quants"
     }
   ]
 }
