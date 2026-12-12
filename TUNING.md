@@ -302,6 +302,16 @@ python tool\load.py --n 16                                        the same throu
   took 72.4 / 79.7 / 74.5 s against 68.9 / 75.4 / 71.3. `mtp_min_p` 0.1 and 0.35 were 3% slower than 0.2 on two GPUs, within noise.
   san-digital's fine-tune of it (for blocks of 16) kept as many of 7 drafts on code (3.62 against 3.58) and thinking (1.94, 1.96),
   fewer on stories (1.02, 1.20).
+  Its chain slots (`mtp_chain_streams`) cost resident experts at every load and pay only while at most that many
+  streams run. The Q3 on the 3090 alone (300 W, KV in e4m3, no vision, a 16K context and a slot a stream; the method of
+  `misc/qwen-3.8-flash-next-q3-3090-strata.md`), tok/s for all streams start to finish, prose / code, with 4 chain slots
+  against 1: 2 streams 85.3 / 50.9 against 82.1 / 45.2, 4 streams 113.0 / 55.5 against 111.3 / 54.4, 8 streams 140.2 /
+  54.1 against 146.4 / 57.4 (5574 experts resident against 6123), 16 streams 139.6 / 45.2 against 147.6 / 49.8 (4043
+  against 4586; without drafts 185.3 / 57.8). With 2, which chain both of 2 streams as 4 do, 2 streams ran 83.1 / 47.8
+  and 4 chain slots 83.9 / 47.8 in the same session; 8 streams 138.9 / 51.4 and 16 streams 138.8 / 45.7 (5952 and 4415
+  experts), within the runs' spread of 4 and 1 (the same 8 streams with 4 ran 134.2 and 140.2 in two sessions). The
+  third and fourth chain slots gained within noise at 4 streams and took about 370 resident experts (760 MiB), so the auto
+  value with DFlash2 is 2.
 - **Copied drafts** (`copy_drafts`, Flash Next and the 35B, with MTP): one stream, `bench --streams 1 --gen 512
   --preload wait --promote 0` (greedy, thinking off) over 6 prompts of about 1.3K tokens (`tool/coding_prompts.py`: a
   source excerpt and a task, either the complete updated code, edits, or new code beside it), each prompt with

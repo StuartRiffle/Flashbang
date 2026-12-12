@@ -1227,7 +1227,7 @@ int main(int argc, char** argv) {
     if (qfn::mtp_min_p <= 0)
         qfn::mtp_min_p = has_df ? 0.2f : 0.5f;
     auto set_chain = [&] {
-        qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? has_df ? 16 : 8 : (has_df || depth > 1) && qfn::mtp_depth > 1 ? 4 : 1;
+        qfn::mtp_chain = cfg.i("mtp_chain_streams") > 0 ? cfg.i("mtp_chain_streams") : dense ? has_df ? 16 : 8 : qfn::mtp_depth <= 1 ? 1 : has_df ? 2 : depth > 1 ? 4 : 1;
     };
     set_chain();
     qfn::sample_cands = cfg.b("sample_candidates");
@@ -1518,13 +1518,13 @@ int main(int argc, char** argv) {
         for (int d = 0; d < ndev; d++)
             all += usable(d);
         const int tenth = (int)(all / 10 / (int64_t)(A::token_bytes(kvt) * KP + A::page_extra()));
-        int c = 32768, ns = auto_slots();
+        int c = 32768, ns = cfg.i("slots") > 0 ? cfg.i("slots") : auto_slots();   // (pages for the slots there will be)
         for (int x : kContexts)
             if (x <= longest && x / KP <= tenth) {
                 c = x;
                 break;
             }
-        for (;; c /= 2, ns = std::max(2, ns / 2)) {
+        for (;; c /= 2, ns = std::max(std::min(ns, 2), ns / 2)) {
             layout(c, ns, std::max(std::min(tenth, 32 * ns), 12 * ns));
             bool ok = true;
             for (int d = 0; d < ndev; d++)

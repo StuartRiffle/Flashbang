@@ -25,6 +25,14 @@ settings, packages or the engine protocol.
 - `tool/check_context.cu`'s RoPE check compares with the exact angle, less what a float angle may be off by however
   its compiler rounds it (up to 0.06 radians at a million positions), instead of with the host's float formula, which
   only an 11.2 build matched within its tolerance there.
+- `mtp_chain_streams` 0 (auto) is 2 with DFlash2 (Flash Next's default) instead of 4: the third and fourth chain slots
+  paid only at 3 or 4 streams, within noise, and took about 370 resident experts (760 MiB) at every load (TUNING.md
+  2.1).
+
+### Fixed
+
+- With some experts on the CPU, automatic `kv_pages` counted the automatic slots (about 29 on a 24 GB GPU) even where
+  `slots` was set, so one slot with a 32K context took 910 pages instead of 256: 1.6 GiB of VRAM the experts now get.
 
 ## [0.11.0] - 2026-12-11
 
