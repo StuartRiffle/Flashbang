@@ -126,8 +126,8 @@ after sampling, for each sampled segment (P: the position after its last kept to
 ```
 
 A draft's chance to stand comes from its softmax probability over the 16 as Inkling's (`Dflash::Calib`, section 2.4),
-and the conductor verifies drafts as DSF's (section 5): up to `mtp_depth` (auto 7) in a chain slot, one in another
-drafting slot. Taps of layers on earlier stages cross to the last one beside the residual. `FB_DFLASH_DUMP` writes the
+and the conductor verifies drafts as DSF's (section 5): up to `mtp_depth` (auto 7) in a chain slot (auto 2 of them,
+`mtp_chain_streams`), one in another drafting slot. Taps of layers on earlier stages cross to the last one beside the residual. `FB_DFLASH_DUMP` writes the
 rows and drafts for `tool/dflash_ref.py`, a numpy reference of the drafter that checks the engine's drafts against its own
 and measures acceptance offline.
 
@@ -591,7 +591,8 @@ whole model fits (`size_state` in `rt/main.cpp`), always with 1 GiB to spare on 
   fits, or says how much is missing and exits.
 - **Some experts stay on the CPU**: every page costs resident experts, so the longest context whose pages take a tenth
   of the VRAM, 32K at least; slots in about 1/8 of the smallest GPU (at most 32); pages in that tenth, up to 32 a slot,
-  12 a slot at least. A GPU without room for that halves the context and the slots, down to 4K tokens.
+  12 a slot at least, counting the slots `slots` sets where it does. A GPU without room for that halves the context and
+  the slots, down to 4K tokens.
 
 An automatic split that leaves a GPU short of what its layers need moves stage boundaries while that makes the model
 fit. A reconfiguration (6.4) sizes slots and pages again, for the context of the start.

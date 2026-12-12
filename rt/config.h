@@ -175,7 +175,7 @@ struct Config {
             "verify more than a stream's first draft (chained MTP drafts with mtp_depth above 1, DFlash2's, copied ones) only "
             "while at most this many streams run, and with QFN only in the first this many slots, which keep a state buffer per "
             "draft (the other drafting slots two); otherwise a step verifies a stream's first draft alone (the extra rows pay at "
-            "light load; 0: auto: QFN 4 with mtp_depth set above 1 or dflash, else 1; a dense model 8, with dflash 16)");
+            "light load; 0: auto: QFN 2 with dflash, 4 with mtp_depth set above 1, else 1; a dense model 8, with dflash 16)");
         add("mtp_min_p", "0", "restart", "Model and server", "str", "",
             "the draft head's probability a chained MTP draft needs to run (mtp_depth above 1); DSF, Inkling and dflash: the "
             "chance that a draft and every one before it stand, for it to run (DeepSeek's by DSpark's confidence head, Inkling's "
