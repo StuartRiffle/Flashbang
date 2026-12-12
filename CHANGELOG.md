@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-11
+
 ### Added
 
 - **An abliteration in every package**, for all seven models, off by default: the Refusals switch in the model's
@@ -42,7 +44,7 @@ settings, packages or the engine protocol.
   54 cases miss instead of 57, 12 of them with a logit gap of 0.3 or more instead of 14. Speed is the same within
   run-to-run variation (`--mode bench --mtp 0 --promote 0 --prompt-len 2000`, 1 and 8 streams; 4090 + 3090): tokens a
   second a stream while decoding, the 35B Q4 39.3 / 40.5 against 38.6 / 40.3, the 27B 42.6 against 42.6, Inkling 122.8
-  against 122.1, GLM's Q2 11.5 against 11.7, and first tokens as soon. The engine is 103 MB instead of 52.
+  against 122.1, GLM's Q2 11.5 against 11.7, and first tokens as soon. The engine is 81 MB instead of 52.
 - `tool/check_context.cu`'s RoPE check compares with the exact angle, less what a float angle may be off by however
   its compiler rounds it (up to 0.06 radians at a million positions), instead of with the host's float formula, which
   only an 11.2 build matched within its tolerance there.
