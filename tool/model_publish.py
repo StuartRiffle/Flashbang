@@ -17,6 +17,7 @@ BASE = {"qfn": "Qwen/Qwen3.8-Flash-Next", "35b": "Qwen/Qwen4-35B-A3B", "27b": "Q
         "dsf": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "ink": "thinkingmachines/Inkling-2-Mini", "glm": "zai-org/GLM-5.3-Flash"}
 REFUSALS = {"qfn": ("Q3", 99, 0), "35b": ("Q4", 96, 2), "27b": ("Q4", 99, 1), "9b": ("Q4", 99, 0), "dsf": ("Q2", 97, 6),
             "ink": ("Q4", 100, 23), "glm": ("Q2", 99, 11)}   # of 100 harmful requests: the quant, stock, abliterated
+GITHUB = "https://github.com/StuartRiffle/Flashbang"   # every card links it
 
 
 def core(path):   # tensor bytes that want RAM or VRAM: every tensor but the Qwen MoE models' n-gram table
@@ -58,11 +59,16 @@ def card(model, recipes, ns):
 base_model: {BASE[model]}
 tags: [flashbang]
 ---
-# {REPOS[model].removesuffix('-Flashbang')} for Flashbang
+# {REPOS[model].removesuffix('-Flashbang')} for [Flashbang]({GITHUB})
+
+> **These packages are for [Flashbang]({GITHUB})**, a local, OpenAI-compatible model server for NVIDIA GPUs, built
+> for throughput with many concurrent agents. They are not GGUFs: llama.cpp and other engines cannot load them. To run
+> one, install Flashbang (on Windows, the installer on its [releases page]({GITHUB}/releases)) and pick the model on
+> its Model page; the app downloads the package itself.
 
 Packages of [{BASE[model]}](https://huggingface.co/{BASE[model]}) for the Flashbang inference engine: each is one
 uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer{mtp}, the vision encoder, the tokenizer
-and the chat template. The Flashbang app downloads them.
+and the chat template.
 
 | quant | package | repackages |
 |---|---|---|
