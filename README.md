@@ -40,8 +40,8 @@ The following models are supported. Weights are on Hugging Face, with a range of
 - **Qwen 3.8 27B** and **Qwen 3.5 9B** are dense models that run on GPU only.
 - **Inkling 2 Mini**, a 26B looping mixture-of-experts model, also runs on GPU only.
 
-Qwen 3.8 Flash Next and Qwen 4 35B A3B also come abliterated (refusals removed), from community abliterations: a
-separate, smaller download of the tensors that change, applied over the package as it loads.
+Every package also holds a community abliteration of its model (most refusals removed): a switch in the model's settings, off
+by default, that takes effect at once.
 
 ## Performance
 

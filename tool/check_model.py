@@ -1,4 +1,4 @@
-import argparse, ctypes, hashlib, json, struct, subprocess, sys, tempfile, zipfile
+import argparse, ctypes, json, struct, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 from model_zip import entry
 
@@ -33,15 +33,7 @@ def fixture(path, large=False, compression=zipfile.ZIP_STORED, size=2048, commen
                 for k in range(3):
                     with entry(z, f"text/p.{k}", 2048) as out:
                         out.write(pb[k * 2048:(k + 1) * 2048])
-            z.writestr("sha256sums.json", json.dumps({"text/a": hashlib.sha256(bytes(range(256)) * 32).hexdigest()}))
             z.comment = comment
-
-
-def patch(path, base, name="a"):   # a patch of tensor <name>, made over a tensor whose entry's SHA-256 is base
-    with zipfile.ZipFile(path, "w") as z:
-        z.writestr("patch.manifest.txt", f"root .\nbase {name} {base}\nt {name} fp32 2048 patch/a\n")
-        with entry(z, "patch/a", 8192) as out:
-            out.write(bytes(255 - i % 256 for i in range(8192)))
 
 
 def main():
@@ -63,10 +55,6 @@ def main():
         fixture(root / "duplicate.zip", comment=b"")
         with zipfile.ZipFile(root / "duplicate.zip", "a") as z:
             z.writestr("text/a", bytes(8192))
-        a = hashlib.sha256(bytes(range(256)) * 32).hexdigest()
-        patch(root / "patch.zip", a)
-        patch(root / "patch-other-build.zip", hashlib.sha256(b"another build").hexdigest())
-        patch(root / "patch-no-tensor.zip", a, name="b")
         subprocess.run([str(args.exe.resolve()), str(root)], check=True)
 
 

@@ -28,13 +28,6 @@ pub struct Entry {
     pub sha256: String,
     pub core: u64,      // the weights that want RAM or VRAM for full speed (QFN's: without its n-gram table)
     pub source: String, // the GGUF it repackages
-    // a patch package: the key of the package it goes over and what it makes of it (abliterated), its tensors' origin
-    #[serde(default)]
-    pub base: Option<String>,
-    #[serde(default)]
-    pub variant: Option<String>,
-    #[serde(default)]
-    pub about: String,
 }
 
 #[derive(Deserialize)]
@@ -50,11 +43,6 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
 
 pub fn entry(key: &str) -> Option<&'static Entry> {
     CATALOG.packages.iter().find(|e| e.key == key)
-}
-
-// the patches: variants of the packages (engine::packages)
-pub fn variants() -> impl Iterator<Item = &'static Entry> {
-    CATALOG.packages.iter().filter(|e| e.base.is_some())
 }
 
 // RAM and VRAM in bytes, read once
@@ -95,7 +83,7 @@ pub fn fits(e: &Entry) -> bool {
 
 // The QFN package to start with: the largest published quant that fits, else the smallest
 pub fn recommend() -> Option<&'static Entry> {
-    let qfn: Vec<_> = CATALOG.packages.iter().filter(|e| e.key.starts_with("qfn-") && !e.url.is_empty() && e.base.is_none()).collect();
+    let qfn: Vec<_> = CATALOG.packages.iter().filter(|e| e.key.starts_with("qfn-") && !e.url.is_empty()).collect();
     qfn.iter().rev().find(|e| fits(e)).or(qfn.first()).copied()
 }
 
@@ -184,15 +172,6 @@ impl Downloads {
             bail!("{key} is not published yet");
         }
         let dir = crate::paths::models();
-        // a patch: its package too, unless that is here (or on its way)
-        if let Some(base) = e.base.as_deref()
-            && !engine::package(base).is_some_and(|p| p.installed())
-        {
-            self.start(base)?;
-            if dir.join(&e.file).is_file() {
-                return Ok(());
-            }
-        }
         if dir.join(&e.file).is_file() {
             bail!("{} is already installed", e.file);
         }
@@ -442,12 +421,10 @@ pub fn status(downloads: &Downloads, loaded: Option<&str>) -> Value {
         .map(|p| {
             let e = entry(&p.key);
             let job = downloads.job(&p.key);
-            let installed = p.installed();
-            let file = p.patch.as_ref().unwrap_or(&p.path).file_name().unwrap().to_string_lossy().into_owned();   // a variant's: its patch
-            let partial = std::fs::metadata(dir.join(format!("{file}.part"))).is_ok();
+            let installed = p.path.is_file();
+            let partial = std::fs::metadata(dir.join(format!("{}.part", p.path.file_name().unwrap().to_string_lossy()))).is_ok();
             json!({"key":p.key, "model":p.model.id, "model_name":p.model.name, "quant":p.quant, "name":p.name(),
-                "variant":p.variant, "base":e.and_then(|e| e.base.clone()), "base_installed":p.path.is_file(), "about":e.map(|e| e.about.clone()),
-                "file":file, "installed":installed, "loaded":loaded == Some(p.key.as_str()),
+                "file":p.path.file_name().map(|f| f.to_string_lossy().into_owned()), "installed":installed, "loaded":loaded == Some(p.key.as_str()),
                 "size":e.map(|e| e.size), "core":e.map(|e| e.core), "source":e.map(|e| e.source.clone()),
                 "published":e.is_some_and(|e| !e.url.is_empty()), "fits":e.map(fits), "moe":moe(&p.key), "recommended":rec.as_deref() == Some(p.key.as_str()),
                 "partial":partial && job.is_none(),
@@ -461,16 +438,15 @@ pub fn status(downloads: &Downloads, loaded: Option<&str>) -> Value {
         "ram":ram, "vram":vram, "recommended":rec, "packages":list})
 }
 
-// a package out of the models folder (and its partial download); a variant's patch, not its package
+// a package out of the models folder (and its partial download)
 pub fn delete(key: &str) -> anyhow::Result<PathBuf> {
     let p = engine::package(key).filter(|p| p.key == key).with_context(|| format!("unknown package {key}"))?;
-    let path = p.patch.unwrap_or(p.path);
-    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let name = p.path.file_name().unwrap().to_string_lossy().into_owned();
     for f in [format!("{name}.part"), format!("{name}.part.json")] {
-        let _ = std::fs::remove_file(path.with_file_name(f));
+        let _ = std::fs::remove_file(p.path.with_file_name(f));
     }
-    if path.is_file() {
-        std::fs::remove_file(&path)?;
+    if p.path.is_file() {
+        std::fs::remove_file(&p.path)?;
     }
-    Ok(path)
+    Ok(p.path)
 }

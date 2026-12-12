@@ -346,7 +346,7 @@ of whole rows named `<entry>.0+<entry>.1+..` on its line, since Hub scanners fla
 rewrites an older package so), `mtp.manifest.txt` (Flash
 Next; DSF's DSpark drafter with its tensors under `mtp.`; the dense models' and the 35B's MTP layer is the text's nextn
 layer; GLM's MTP layer is there but not run), `dflash.manifest.txt` (Flash Next's, the 35B's, the 27B's and GLM's DFlash2
-drafters, converted from incoai's, RadixArk's and z-lab's pinned safetensors by `tool/dflash_pack.py`), `vision.manifest.txt`, `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
+drafters, converted from incoai's, RadixArk's and z-lab's pinned safetensors by `tool/dflash_pack.py`), `vision.manifest.txt`, `abliterated.manifest.txt` (2.7), `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
 config (a recipe may bring its own assets), the base model's `LICENSE`, provenance. Each model's quants share its
 vision encoder and MTP layer; Flash Next's and the 35B's Q2 - Q4 each share their n-gram table (the GGUFs' second
 shard; the 35B's Q6 has its own, Q8_0). A GGUF's first shard also loads directly (`--model
@@ -356,17 +356,47 @@ the bytes that want RAM or VRAM) and onto the Hugging Face Hub, a public reposit
 Loose `*.manifest.txt` trees (`tool/export_gguf.py`, `tool/manifest.py`) load too; their parts are
 `<manifest>-mtp.manifest.txt` and `<manifest>-vision.manifest.txt` (`fbr::model_part`).
 
-A **patch package** (`<package stem>-<Variant>.flashbang.zip`, `tool/patch_zip.py`, a recipe in the sources'
-`patches`) makes a variant of one package, an abliterated one so far: replacement tensors for some of its tensors,
-taken by byte ranges from a published GGUF of the variant at a pinned revision (llama.cpp's quantization is a function
-of the tensor, its type and the imatrix, so a variant quantized like the package differs from it only in the tensors
-it changed). A tensor the variant's GGUFs hold in none of the package's types comes in the fewest bits per weight of
-those at least as many as the package's (the engine sizes each layer's experts by their own type). `--patch` loads it
-over the package (`Model::patch`): `patch.manifest.txt` holds its tensors' manifest lines and, per tensor, `base <name>
-<sha256>`, the SHA-256 of the package entries it replaces, which must match the package's `sha256sums.json` (a patch
-made for another build of the package is refused); its tensors are then read from the patch in place of the
-package's. The KV snapshots' fingerprint includes the patch. `tool/model_publish.py` publishes patches in their
-model's repository beside the packages.
+### 2.7 Abliteration
+
+Every package also holds a community abliteration of its model, off by default (`abliterated`). An abliteration takes
+directions out of matrices that write to the residual stream: W' = W - sum_j s_j r_j r_j^T W, with unit directions r_j
+of strength s_j. The engine does that to the matrix's output instead of the matrix: with b_j = sqrt(s_j) r_j, y -=
+sum_j b_j (b_j . y). It is the same edit whatever the matrix's type, without a second quantization, and on the CPU's and
+GPUs' experts alike: an MoE layer's sum of routed and shared experts takes one projection where a LoRA of them has a
+product per expert. Most are a step of the kernel that adds the output to the residual (`op_add_edit`, `op_gr_write`,
+`op_moe_combine`), the others a kernel of their own (`op_edit`: GLM, DSF, INK). On an RTX 5090 an edit of two directions
+adds 3 us to a layer's write of up to 64 tokens (`tool/check_fusion.cu`), so 0.2 ms to a step of the 35B.
+
+`abliterated.manifest.txt` names the b_j, f32 tensors `[k][D]` (k up to 4) that the engine always loads with their
+layers' dense weights (`TensorCache::edit`); tensors that are the same bytes share an entry, so a package grows by 1.3 MB
+at most:
+
+| tensor | edits | models |
+|---|---|---|
+| `blk.<l>.attn.edit` | the attention's or GDN's output | all |
+| `blk.<l>.ffn.edit` | the FFN's output: a dense FFN's, or the routed and shared experts' sum | QFN, 35B, 27B, 9B |
+| `blk.<l>.shexp.edit` | the shared expert's alone, or a dense layer's FFN's | GLM, DSF |
+| `blk.<l>.engram.edit` | the Engram value | DSF |
+| `embd.edit` | the token embedding, as the CPU reads its rows | 27B |
+
+Switching `abliterated` takes effect between steps, with nothing in flight: the CUDA graphs are recorded again (0.2 -
+1 s) and the running streams go on from where they are. The snapshots of tokens run with it on have keys of their own
+(`Seq::keyed`), as do those of a stream it was switched under, which nothing else resumes from.
+
+`tool/abliteration.py` reads the directions out of what each abliteration's author published, at pinned revisions
+(`abliterations` in `tool/model_sources.json`), and `tool/model_zip.py` packs them; `--update-abliteration` puts them
+into an existing package in place, its other tensors staying where they are. Refusals are of 100 harmful requests (the
+first of mlabonne/harmful_behaviors's test split, thinking off), stock and abliterated, at the Q4 (QFN: Q3; DSF, GLM: Q2):
+
+| model | abliteration | from | edits | refusals |
+|---|---|---|---|---|
+| QFN | orcarouter's | its shared experts' change, in Q8_0 GGUFs | one direction, s = 1, every layer's mixer and FFN | 99, 0 |
+| 35B | SC117's | their rank-2 LoRA over the bf16 weights | two a layer, s = 1.75 and 1.5, layers 8 - 33's mixer and FFN | 96, 2 |
+| 27B | orcarouter's | its matrices beside the stock ones, in bf16 | one direction, s = 1, every layer's and the MTP layer's mixer and FFN, the token embedding | 99, 1 |
+| 9B | wangzhang's | its matrices beside the stock ones | one for each matrix, s = 0.9 - 1.4, layers 2 - 31's mixer and 8 - 31's FFN | 99, 0 |
+| DSF | AtomicChat's | their rank-1 LoRA | one direction, s = 2, every layer's attention and shared expert, the Engram values | 97, 6 |
+| GLM | huihui-ai's | its matrices beside the stock ones, in UD-IQ4_XS GGUFs | one direction, s = 2.4, layers 15 - 36's attention and shared expert | 99, 11 |
+| INK | OpenUncensored's | their rank-2 LoRA | two directions, s = 4 and (the looped layers) 2.5, layers 4 - 23's attention | 100, 23 |
 
 ## 3. Jobs and steps
 
@@ -711,7 +741,7 @@ tokens.
 
 - `rt/ops.cu`: norms, float-weight GEMV / tensor-core GEMM (GR, router, n-gram), GR read/inject/write, causal conv,
   GDN delta rule (per segment, the state in registers), RoPE, KV append, paged attention, QSA indexer, routing (fused
-  top-k + plan at <= 4 tokens), SwiGLU, expert gather/combine, n-gram gate and conv, argmax, the vision encoder's f16
+  top-k + plan at <= 4 tokens), SwiGLU, expert gather/combine, the abliteration's edits (2.7), n-gram gate and conv, argmax, the vision encoder's f16
   tensor-core GEMM and flash attention.
   Attention (`op_attn`, QFN and the dense models, every step size) works in tiles of up to 128 rows: up to 32 consecutive
   queries of a segment times the q heads that share a KV head (the 35B 16 x 8, Flash Next 10 x 12, the 27B 21 x 6), so a
@@ -811,9 +841,7 @@ tokens.
   package of it. The catalog (built in; a `catalog.json` in the data folder replaces it) lists every package, whether
   it runs at full speed here (an MoE's weights apart from n-gram tables in RAM plus VRAM with 16 GiB to spare, a
   dense model's in VRAM with 4 GiB) and the QFN package to recommend (the largest published one that does, else the
-  smallest). A patch package's entry (`base`, `variant`, `about`) is a package of its own, `<model>-<quant>-<variant>`,
-  installed when both files are; it loads its base with `--patch`, downloading it downloads the base too (its cell
-  shows the base's progress while only that is left), and deleting it deletes only the patch. A download runs on threads of its own: 32 HTTP range requests of 32 MiB at once (the Hub's CDN gives a
+  smallest). A download runs on threads of its own: 32 HTTP range requests of 32 MiB at once (the Hub's CDN gives a
   connection 2 - 3 MB/s), in file order, to the CDN address the Hub redirects to (asked for again every half hour,
   since the Hub allows 3000 redirects in 5 minutes), written into a preallocated `.part` file as they arrive. A
   connection silent for 30 s is dropped and its chunk asked for again (20 tries; a chunk that runs out stops the
@@ -882,9 +910,7 @@ tokens.
   pinned category, the span), KV page table (the first 1024 pages, widened while higher ones are in use or kept;
   "full width" hides it and the load strip), streams (token bands or 80x25 consoles), Memory page (bars; redrawn once a
   second, and when a memory report arrives), Model (the loaded model's settings, section 10; a row per model with a
-  cell per package: size colored by fit, installed, loaded (lit, a loaded variant's package too) or a download's
-  progress, a package's variants in violet under it (Unlock: the abliterated one, its size the patch's, + over the
-  package); the selected package's details and
+  cell per package: size colored by fit, installed, loaded (lit) or a download's progress; the selected package's details and
   actions: download, cancel, resume, load, unload, reload, delete, the one a click on a cell asks for next pulsing;
   updates), Tensors (tensor viewer), Chat (below),
   Settings (the machine's and the server's, section 10). While settings wait for a restart, or the engine stopped, the
@@ -922,8 +948,8 @@ restarts the engine; one changed back no longer waits for it). Every setting's h
 `rt/config.h`.
 
 The UI (`ui/settings.js`) has the per-model settings on the Model page, above the models while one is loaded, loading
-or stopped: a switch and a VRAM budget per GPU, the layer split, context, KV cache, streams, formats, drafts, images
-and the RAM caches, with scheduling, drafting and long context folded below. The Settings page has the rest: server,
+or stopped: a switch and a VRAM budget per GPU, the layer split, context, KV cache, streams, formats, drafts, images,
+the abliteration and the RAM caches, with scheduling, drafting and long context folded below. The Settings page has the rest: server,
 folders, CPU, prompt cache, serving, and the command line that starts the app with the values shown (every setting, or
 those changed; `/server` gives the executable). A setting at its default shows as Auto, with what it came to (choosing
 Auto writes the default, which the file keeps commented out), and restart settings are marked. `expert_policy` and its

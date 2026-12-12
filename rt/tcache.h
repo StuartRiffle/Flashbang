@@ -7,6 +7,7 @@
 #include "lanes.h"
 #include "mem.h"
 #include "model.h"
+#include "ops.h"
 #include <algorithm>
 #include <array>
 
@@ -96,6 +97,12 @@ struct TensorCache {
             if (e.name == name)
                 return &e;
         return nullptr;
+    }
+
+    // the abliteration's edit of a sublayer's output (attn, ffn, shexp or engram of layer l), or none
+    Edit edit(int l, const char* what) const {
+        const TEntry* e = find("blk." + to_string(l) + "." + what + ".edit");
+        return e ? Edit{ (const float*)e->ptr, (int)model.get(e->name).ne[1] } : Edit{};
     }
 
     // reads into a bounded pinned ring, uploads each chunk; a slot's next read waits for its previous upload

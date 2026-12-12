@@ -55,6 +55,7 @@ struct Model {
         Wt iq, iproj;                           // index sources: the indexer's q and head weights
         Wt router, bias, bias_vl;               // routing, its selection bias (text, image tokens)
         Wt sh_gate, sh_up, sh_down;             // shared expert
+        Edit mix_edit, sh_edit, eng_edit;       // the abliteration's edits: of the attention's, the shared expert's, the Engram value's output
         Wt ekv, egate;                          // Engram layers: key | value projection, the gate's weights per copy
     };
 
@@ -447,6 +448,9 @@ struct Model {
             lw.kv_norm = w(b + "attn_kv_a_norm.weight");
             lw.o_a = w(b + "attn_output_a.weight");
             lw.o_b = w(b + "attn_output_b.weight");
+            lw.mix_edit = tc.edit(l, "attn");
+            lw.sh_edit = tc.edit(l, "shexp");
+            lw.eng_edit = tc.edit(l, "engram");
             lw.sinks = w(b + "attn_sinks.weight");
             if (kvsrc[l] == l) {
                 lw.ckv = w(b + "attn_compressor_kv.weight");
@@ -731,6 +735,7 @@ struct Model {
         }
         dsf_group_cat(oa, oa2, T, OR, st);
         gemm(lw.o_b, oa2, y, T, st);
+        op_edit(y, D, lw.mix_edit, T, D, st);
     }
 
     // layer l's FFN up to the experts: its coefficients, its input (the attention's pre), routing, the shared expert
@@ -746,6 +751,7 @@ struct Model {
         gemm(lw.sh_up, xf, hu, T, st, &lw.sh_gate);
         dsf_swiglu(hg, hu, (size_t)T * FF, clamp, st);
         gemm(lw.sh_down, hg, ys, T, st);
+        op_edit(ys, D, lw.sh_edit, T, D, st);
     }
 
     void moe(int l, int T, cudaStream_t st) {
@@ -919,6 +925,7 @@ struct Model {
     void engram(int l, int T, cudaStream_t st) {
         Layer& lw = L[l];
         gemm(lw.ekv, e[eng[l]], ekvb, T, st);
+        op_edit(ekvb + NB * D, (NB + 1) * D, lw.eng_edit, T, D, st);
         dsf_engram(R, ekvb, (const float*)lw.egate.p, eps, T, md, st);
     }
 

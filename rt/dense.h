@@ -63,6 +63,8 @@ struct Model {
 
         // FFN
         Wt ffn_gate, ffn_up, ffn_down;   // SwiGLU
+
+        Edit mix_edit, ffn_edit;   // the abliteration's edits of the mixer's and of the FFN's output
     };
 
     // the nextn (MTP) layer: an input projection, then an attention layer with its FFN, and the head's norm
@@ -73,6 +75,7 @@ struct Model {
         Wt q, k, v, o;
         Wt q_norm, k_norm;
         Wt ffn_gate, ffn_up, ffn_down;
+        Edit mix_edit, ffn_edit;
         Wt head_norm;   // ahead of the lm head (shared_head_norm)
     };
 
@@ -90,6 +93,7 @@ struct Model {
 
     // weights
     vector<Layer> L = vector<Layer>(NL);
+    vector<float> embd_edit;   // the abliteration's edit of the token embedding: [k][D], as Edit's (empty: none)
     Wt out_norm, out;   // the head: RMSNorm, lm head
 
     // ---- device workspace (this wave's), rows of up to TMAX + 2 tokens
@@ -230,7 +234,7 @@ struct Model {
         if (has_mtp && depth > 1) {   // the chain's draft embeddings: the subset's rows of token_embd in bf16, in pinned host memory (a
             // draft reads one row of 10 KB; 1.04 GiB for the 27B)
             einv = (int*)dv(NV, "MTP chain embeddings");
-            if (einv) {   // not state_bytes' sizing
+            if (einv) {   // not state_bytes' sizing (the stock rows, abliterated or not: they only feed drafts)
                 const fbr::Tensor& te = tc.model.get("token_embd.weight");
                 vector<int> inv(NV, -1);
                 vector<float> row(D);
@@ -386,6 +390,8 @@ struct Model {
             lw.ffn_gate = w(b + "ffn_gate.weight");
             lw.ffn_up = w(b + "ffn_up.weight");
             lw.ffn_down = w(b + "ffn_down.weight");
+            lw.mix_edit = tc.edit(l, "attn");
+            lw.ffn_edit = tc.edit(l, "ffn");
             if (attn(l)) {
                 lw.q = w(b + "attn_q.weight");
                 lw.k = w(b + "attn_k.weight");
@@ -404,6 +410,11 @@ struct Model {
                 lw.ssm_norm = w(b + "ssm_norm.weight");
                 lw.ssm_out = w(b + "ssm_out.weight");
             }
+        }
+
+        if (const fbr::Tensor* t = tc.model.find("embd.edit")) {
+            embd_edit.resize(t->size / 4);
+            t->read(0, t->size, embd_edit.data());
         }
 
         if (l1 == NL) {
@@ -430,6 +441,8 @@ struct Model {
             mtp.ffn_gate = w(b + "ffn_gate.weight");
             mtp.ffn_up = w(b + "ffn_up.weight");
             mtp.ffn_down = w(b + "ffn_down.weight");
+            mtp.mix_edit = tc.edit(NL, "attn");
+            mtp.ffn_edit = tc.edit(NL, "ffn");
         }
 
         if (qfn::dflash)
@@ -644,13 +657,13 @@ struct Model {
             gemm(lw.ssm_out, yb, y, T, st);
         }
 
-        op_add(X, y, (size_t)T * D, st);
+        op_add_edit(X, y, lw.mix_edit, T, D, st);
 
         op_rms(X, D, H, D, (const float*)lw.ffn_norm.p, 1, T, D, eps, st);
         gemm({ { &lw.ffn_gate, fg }, { &lw.ffn_up, fu } }, H, T, st);
         op_swiglu(fg, fu, (size_t)T * FF, st);
         gemm(lw.ffn_down, fg, y, T, st);
-        op_add(X, y, (size_t)T * D, st);
+        op_add_edit(X, y, lw.ffn_edit, T, D, st);
     }
 
     // the lm head over the step's logit rows (md->lrow)
@@ -721,14 +734,14 @@ struct Model {
             return false;   // a prompt-only step just fills the MTP cache
         op_attn(q, Km, Vm, sKm, kvt, AH, AKV, qg, att, T, MS, CTX, m, nullptr, st, att_tmp);
         gemm(mtp.o, att, y, T, st);
-        op_add(xm, y, (size_t)T * D, st);
+        op_add_edit(xm, y, mtp.mix_edit, T, D, st);
 
         // FFN
         op_rms(xm, D, H, D, (const float*)mtp.ffn_norm.p, 1, T, D, eps, st);
         gemm({ { &mtp.ffn_gate, fg }, { &mtp.ffn_up, fu } }, H, T, st);
         op_swiglu(fg, fu, (size_t)T * FF, st);
         gemm(mtp.ffn_down, fg, y, T, st);
-        op_add(xm, y, (size_t)T * D, st);
+        op_add_edit(xm, y, mtp.ffn_edit, T, D, st);
 
         // the draft rows through the head (or the draft head's subset of it)
         op_gather_rows(xm, D, nf, Xg, m, st);
@@ -746,14 +759,28 @@ struct Model {
 
     // ---- CPU pieces
 
+    // token id's embedding, as the abliteration's edit leaves it while it is on
+    void embed_row(int id, float* x) const {
+        const fbr::Tensor& t = tc.model.get("token_embd.weight");
+        qfn::deq(t.type, t.row(id), D, x);
+
+        float d[4] = {};
+        const int k = abliterated ? (int)embd_edit.size() / D : 0;
+        for (int j = 0; j < k; j++)
+            for (int i = 0; i < D; i++)
+                d[j] += embd_edit[j * D + i] * x[i];
+        for (int j = 0; j < k; j++)
+            for (int i = 0; i < D; i++)
+                x[i] -= d[j] * embd_edit[j * D + i];
+    }
+
     // the step's token rows t0 .. t1 - 1 into hX (an image's embedding in place of its pad token)
     void embed(const int* tok, const float* const* img, int t0, int t1) {
-        const fbr::Tensor& t = tc.model.get("token_embd.weight");
         for (int i = t0; i < t1; i++) {
             if (img[i])
                 memcpy(hX + (size_t)i * D, img[i], (size_t)D * 4);
             else
-                qfn::deq(t.type, t.row(tok[i]), D, hX + (size_t)i * D);
+                embed_row(tok[i], hX + (size_t)i * D);
         }
     }
 };
@@ -1023,7 +1050,6 @@ struct Pipe {
         const int Tm0 = T;
         Job* mtp_in = add_job(s, stages[0]->cpu, K_MTP, -1);
         mtp_in->cpu = [h, segs](Job&, int) {
-            const fbr::Tensor& te = h->tc.model.get("token_embd.weight");
             Meta& Mm = *h->hmm;
             meta_init(Mm);
             for (int lv = 1; lv < h->depth; lv++)
@@ -1035,7 +1061,7 @@ struct Pipe {
                 Mm.slot[n] = g.sq->slot;
                 Mm.tseg[n] = i;
                 g.sq->rope(g.p0 + k, Mm.rp[n]);
-                qfn::deq(te.type, te.row(next), D, h->hme + (size_t)n * D);
+                h->embed_row(next, h->hme + (size_t)n * D);
                 n++;
             };
 

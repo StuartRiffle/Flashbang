@@ -53,6 +53,7 @@ struct Model {
     struct Layer {
         Wt attn_norm, q_norm, k_norm, v_norm;   // window layers: attn_norm; global ones: the three inputs' norms
         Wt wq, wk, wv, wo, wgate, wrel, wsink, kproj, vproj;
+        Edit mix_edit;   // the abliteration's edit of wo's output
         Wt qclip, relclip, relb, kconv, vconv, oconv, fconv;
         Wt res_q, ffn_res_q, ffn_norm, router, bias;
         Wt msg_q, down[4], gain[4], forget[4];   // loop layers: the message queries, the q, k, v and FFN gates
@@ -390,6 +391,7 @@ struct Model {
             lw.wk = w(b + "attn_k.weight");
             lw.wv = w(b + "attn_v.weight");
             lw.wo = w(b + "attn_output.weight");
+            lw.mix_edit = tc.edit(l, "attn");
             lw.wgate = w(b + "attn_gate.weight");
             lw.wrel = w(b + "attn_rel.weight");
             lw.wsink = w(b + "attn_sink_proj.weight");
@@ -730,6 +732,7 @@ struct Model {
         const bool oq =
             ink_attn(q, r, sink, fp(lw.relb), kv_of(vv), glob, gate, o, T, md, cu_act(lw.wo.type) == 32 << 8 ? act : CuAct{}, st);
         gemm(lw.wo, o, ao, T, st, nullptr, oq);   // (oq: o quantized by the attention)
+        op_edit(ao, D, lw.mix_edit, T, D, st);
         const bool push = l % BLK == 0;   // a block's first layer: its input joins the blocks, the stream restarts
         ink_ores(ao, ring_at(vv, CO_), sR, fp(lw.oconv), s1, cur, push ? blk + nb * S : nullptr, T, md, st);
 

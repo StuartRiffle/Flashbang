@@ -383,59 +383,6 @@ struct Model {
         return true;
     }
 
-    // a patch package's tensors in place of the loaded package's (an abliterated variant, tool/patch_zip.py): each
-    // replaces one of its tensors, whose entries' SHA-256 (its sha256sums.json) must be those the patch was made over
-    bool patch(const string& path, bool direct) {
-        vector<uint8_t> b;
-        if (!zip || !zip->read("sha256sums.json", b)) {
-            fprintf(stderr, "%s: a patch goes over a model package\n", path.c_str());
-            return false;
-        }
-
-        const string sums(b.begin(), b.end());
-        auto& pz = archives[path];
-        pz = make_shared<Zip>();
-        if (!pz->load(path, direct) || !pz->read("patch.manifest.txt", b)) {
-            fprintf(stderr, "cannot read the patch %s\n", path.c_str());
-            return false;
-        }
-
-        std::istringstream in(string(b.begin(), b.end()));
-        unordered_map<string, string> over;   // tensor -> the SHA-256 of the entries it replaces
-        vector<string> names;
-        for (string line; std::getline(in, line);) {
-            std::istringstream s(line);
-            string kind, key;
-            s >> kind >> key;
-            if (kind == "base")
-                s >> over[key];
-            else if (kind == "t")
-                names.push_back(key);
-        }
-
-        for (const string& n : names) {
-            const Tensor* x = find(n);
-            string have;   // its entries' SHA-256, as sha256sums.json has them
-            std::istringstream entries(x ? x->path.substr(x->path.find('#') + 1) : "");
-            for (string e; std::getline(entries, e, '+');) {
-                const size_t at = sums.find("\"" + e + "\": \"");
-                have += (have.empty() ? "" : "+") + (at == string::npos ? "?" : sums.substr(at + e.size() + 5, 64));
-            }
-            if (!x || !over.count(n) || over[n] != have) {
-                fprintf(stderr, "%s: %s %s\n", path.c_str(), n.c_str(), x ? "is made for another build of the model" : "is not a tensor of the model");
-                return false;
-            }
-        }
-
-        const auto z = zip;
-        const string r = root;
-        const bool ok = load(path + "#patch.manifest.txt", false, direct);
-        zip = z, root = r;
-        if (!ok)
-            fprintf(stderr, "%s: its manifest does not match its entries\n", path.c_str());
-        return ok;
-    }
-
     bool asset(const string& name, vector<uint8_t>& out) const {
         if (zip)
             return zip->read(name, out);

@@ -109,9 +109,17 @@ template <class S> void op_gr_mix(const float* G, const float* Rh, float* x, int
 template <class S> void op_gr_down(const float* R, const float* w, const void* W, const void* Wi, float eps, float* Rh, int8_t* aq,
                                    float* as, float* a, float* s, int T, cudaStream_t st);
 template <class S> void op_gr_up(const void* W, const float* a, const float* Rh, float* x, int T, cudaStream_t st);
-// s = 2 sigmoid(s / NB); R[t][c][i] += s[t][c] * y[t][i]
+// the abliteration's edit of a matrix W that writes to the residual stream (RUNTIME.md 2.7), while abliterated is on:
+// directions b_j, scaled so that (I - sum_j b_j b_j^T) W is the edited matrix
+inline bool abliterated = false;
+struct Edit {
+    const float* b = nullptr;   // [k][D] (null: none)
+    int k = 0;
+    bool on() const { return b && abliterated; }
+};
+// s = 2 sigmoid(s / NB); R[t][c][i] += s[t][c] * y[t][i], y as the edit leaves it
 template <class S> void op_gr_inject(float* s, int T, cudaStream_t st);
-template <class S> void op_gr_write(float* R, const float* s, const float* y, int T, cudaStream_t st);
+template <class S> void op_gr_write(float* R, const float* s, const float* y, int T, cudaStream_t st, const Edit& e = {});
 // causal depthwise conv (kernel 4) over each segment's tokens of C channels, then SiLU; the slot's tail (at
 // tail + slot * tstride) holds the 3 previous inputs, oldest first
 void op_conv_silu(float* x, float* tail, size_t tstride, const float* w, int T, int C, const Meta* m, cudaStream_t st);
@@ -162,6 +170,10 @@ void op_idx_append(const float* k, float* Ic, const float* kn, float eps, float 
 void op_idx_select(const float* q, const float* Ic, int* sel, int T, int nseg, int ctx, const Meta* m, cudaStream_t st, float* scores);
 // x += y (n floats): a residual
 void op_add(float* x, const float* y, size_t n, cudaStream_t st);
+// y[t] -= sum_j b_j (b_j . y[t]), rows of D floats ld apart: the matrix's output as the edited one's (nothing without an edit)
+void op_edit(float* y, int ld, const Edit& e, int T, int D, cudaStream_t st);
+// the same on the way into the residual, y left as it is: x[t] += edited y[t], T rows of D floats (op_add without an edit)
+void op_add_edit(float* x, const float* y, const Edit& e, int T, int D, cudaStream_t st);
 // x = y (n floats) as a kernel: a copy inside a graphed function (rt/graphs.h replays kernels only, a cudaMemcpyAsync
 // there would run once, while recording, and never again)
 void op_copy(float* x, const float* y, size_t n, cudaStream_t st);
@@ -193,9 +205,10 @@ void op_embed_rows(const uint16_t* table, const int* inv, const int* ids, int ro
 void op_swiglu(float* g, const float* u, size_t n, cudaStream_t st);
 // y[t] = yr[t] (the CPU's experts, mapped host memory in format yrt (0 f32, 1 f16, 2 bf16), read only if *nmiss)
 // + yg[t] (if yg) + sigmoid(gs[t]) * ys[t]
-// With R and inject weights s, write the sum directly into the residual; y is unused.
+// With R and inject weights s, write the sum directly into the residual, as the edit leaves it; y is unused.
 template <class S> void op_moe_combine(float* y, const void* yr, int yrt, const int* nmiss, const float* yg, const float* ys,
-                                       const float* gs, int T, cudaStream_t st, float* R = nullptr, const float* s = nullptr);
+                                       const float* gs, int T, cudaStream_t st, float* R = nullptr, const float* s = nullptr,
+                                       const Edit& e = {});
 // MoE on the GPU: top TOPK of NE router logits with softmax weights; plan the resident experts (slot[e] >= 0) as
 // groups for cu_gemv_grouped, each's rows in token order (pos[t * TOPK + k]: the assignment's row, -1 if not resident;
 // nmiss: how many are -1);

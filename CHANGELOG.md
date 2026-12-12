@@ -6,6 +6,27 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- **An abliteration in every package**, for all seven models, off by default: the Refusals switch in the model's
+  settings (`abliterated`) takes the refusal directions out of what the layers write, live, without a reload and with
+  the running streams going on. The packages carry the directions (0.02 - 1.3 MB) instead of edited tensors (3.5 - 32
+  GB), one edit of each layer's output whatever the quant, after the community's abliterations: orcarouter's of Flash
+  Next and the 27B, SC117's of the 35B, wangzhang's of the 9B, AtomicChat's of DeepSeek, OpenUncensored's of Inkling,
+  huihui-ai's of GLM (RUNTIME.md 2.7; `tool/abliteration.py`). Refusals of 100 harmful requests, thinking off: Flash
+  Next Q3 99 -> 0, the 35B Q4 96 -> 2, the 27B Q4 99 -> 1, the 9B Q4 99 -> 0, DeepSeek Q2 97 -> 6, GLM Q2 99 -> 11,
+  Inkling Q4 100 -> 23. On harmless prompts the outputs stay near the stock model's (mean KL divergence 0.01 - 0.04, the
+  35B's 0.19). GSM8K, 500 problems: the 9B 88.4% against 87.6% stock, the 27B 84.4% against 87.2%, the 35B 92.6% against
+  95.8% (0.11.0's patch 93.2%). With it on, decoding on two RTX 5090s (`--mode bench --mtp 0 --dflash 0 --copy-drafts 0
+  --promote 0`, 1 and 16 streams) is 3 - 4% slower with the 27B (74.5 -> 71.6 tok/s at one stream), the 9B and Inkling
+  (1% at 16 streams), and the same within run-to-run variation with the 35B and Flash Next. With it off the engine
+  computes as before, as fast. Packages downloaded before need a new download to have it; the setting says so.
+
+### Removed
+
+- The abliterated variants (Unlock) of Flash Next and the 35B, their patch packages and `patch`: the setting replaces
+  them. `*-Abliterated.flashbang.zip` files in the models folder can be deleted.
+
 ### Changed
 
 - The Windows engine is built with CUDA 12.9 and Visual Studio 2022 alone, instead of CUDA 11.2 with VS 2019's

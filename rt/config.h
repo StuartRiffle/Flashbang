@@ -147,9 +147,9 @@ struct Config {
         add("model", "Qwen-3.8-Flash-Next-Q3.flashbang.zip", "restart", "Model and server", "str", "",
             "the .flashbang.zip model package (one of model/models.h; a file name alone is looked for in FLASHBANG_MODEL_PATH, "
             "else .cache/flashbang/models in the home folder); a loose manifest.txt also works");
-        add("patch", "", "restart", "Model and server", "str", "",
-            "a patch package over the model package (the Model page's abliterated variants; found as model is): its tensors are read "
-            "in place of the model's, each over the very tensor it was made for (empty: none)");
+        add("abliterated", "0", "live", "Model and server", "bool", "",
+            "take the refusal directions in the package (a community abliteration's) out of what the model's layers write, as it runs: it "
+            "then answers most of what the stock model declines, with no built-in guardrails; replies on the way go on with the change");
         add("mtp", "1", "restart", "Model and server", "bool", "",
             "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth) or its DSpark drafter (a block of "
             "up to 5 a step for DeepSeek, 7 for Inkling), verified in the next step");
@@ -274,7 +274,7 @@ struct Config {
                                "yarn_original", "kv_pages", "state_format", "residual_format", "kv_format", "waves", "stage0_waves", "step_tokens", "graphs",
                                "mtp", "dflash", "mtp_streams", "mtp_depth", "mtp_chain_streams", "mtp_min_p", "copy_drafts", "mtp_expert_mib",
                                "mtp_q8", "mtp_head_q4", "vision", "vision_max_tokens", "vision_gpu", "expert_policy", "expert_preload_all",
-                               "expert_dram_mib", "ngram_dram_mib", "preload" })
+                               "expert_dram_mib", "ngram_dram_mib", "preload", "abliterated" })
             find(k)->per_model = true;
     }
 

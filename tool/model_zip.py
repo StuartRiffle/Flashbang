@@ -2,7 +2,7 @@ import argparse, hashlib, json, math, os, shutil, struct, subprocess, sys, tempf
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from export_gguf import digest_range, inspect_file
-import histograms
+import abliteration, histograms
 
 HERE = Path(__file__).resolve().parent
 SOURCES = json.loads((HERE / "model_sources.json").read_text())
@@ -156,6 +156,21 @@ def add_group(z, paths, group, hashes, prefix="", borrowed=(), hp={}):
     return template
 
 
+def add_abliteration(z, model, hashes, folder):   # the model's edits (tool/abliteration.py), the ones that are the same bytes once
+    lines, files = ["root ."], {}
+    for n, b in abliteration.edits(model, folder).items():
+        if len(b) > 4:
+            raise ValueError(f"{n}: {len(b)} directions, the engine takes 4 (rt/ops.cu EDIT_K)")
+        sha = hashlib.sha256(b.tobytes()).hexdigest()
+        if sha not in files:
+            files[sha] = f"abliterated/{n}.fp32"
+            hashes[files[sha]] = sha
+            with entry(z, files[sha], b.nbytes) as out:
+                out.write(b.tobytes())
+        lines.append(f"t {n} fp32 {b.shape[1]} {b.shape[0]} {files[sha]}")
+    z.writestr("abliterated.manifest.txt", "\n".join(lines) + "\n")
+
+
 def verify(path, required):   # the layout; the tensors' SHA-256 are of the very bytes written (digest_range)
     with zipfile.ZipFile(path) as z, path.open("rb") as raw:
         if len(z.namelist()) != len(set(z.namelist())) or any(i.compress_type != zipfile.ZIP_STORED for i in z.infolist()):
@@ -180,15 +195,18 @@ def provenance(recipe):
         p["qfn_mtp"] = SOURCES["qfn_mtp"]
     if "dflash" in recipe:
         p["dflash"] = SOURCES[recipe["dflash"]["source"]]
+    if recipe["model"] in SOURCES["abliterations"]:
+        p["abliteration"] = SOURCES["abliterations"][recipe["model"]]
     return json.dumps(p, indent=2) + "\n"
 
 
 def update_group(key, args, group):
-    # an existing package's MTP or drafter group swapped for its recipe's in place (or added before its assets): the
-    # entries before it stay where they are, the ones after it (vision, assets, histograms) move up behind the new group
+    # an existing package's MTP, drafter or abliteration group swapped for its recipe's in place (or added before its
+    # assets): the entries before it stay where they are, the ones after it (vision, assets, histograms) move up behind it
     recipe = SOURCES["models"][key]
     out = args.out / (recipe["name"] + ".flashbang.zip")
-    gguf = find_local(recipe[group], args.gguf_dir) or group_gguf(args.out / ".downloads" / key / recipe[group]["name"], recipe[group], group)
+    if group != "abliterated":
+        gguf = find_local(recipe[group], args.gguf_dir) or group_gguf(args.out / ".downloads" / key / recipe[group]["name"], recipe[group], group)
     with zipfile.ZipFile(out) as z:
         infos = z.infolist()
         hashes = {k: v for k, v in json.loads(z.read("sha256sums.json")).items() if not k.startswith(group + "/")}
@@ -206,7 +224,10 @@ def update_group(key, args, group):
             f.truncate()
             with zipfile.ZipFile(f, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
                 z.filelist, z.NameToInfo = keep, {i.filename: i for i in keep}
-                add_group(z, [gguf], group, hashes, recipe[group].get("prefix", ""))
+                if group == "abliterated":
+                    add_abliteration(z, recipe["model"], hashes, args.out / ".downloads/abliteration")
+                else:
+                    add_group(z, [gguf], group, hashes, recipe[group].get("prefix", ""))
                 for name, b in tail:
                     if name in hashes:   # a tensor: aligned as packed
                         with entry(z, name, len(b)) as o:
@@ -348,6 +369,8 @@ def build(key, args):
                     if not template:
                         raise ValueError("GGUF has no chat template")
                     z.writestr("chat_template.jinja", template)
+            if recipe["model"] in SOURCES["abliterations"]:
+                add_abliteration(z, recipe["model"], hashes, args.out / ".downloads/abliteration")
             for name, path in assets.items():
                 if name != "chat_template.jinja" or not recipe.get("gguf_template"):
                     z.writestr(name, path if isinstance(path, bytes) else path.read_bytes())
@@ -367,7 +390,7 @@ def build(key, args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build one stored ZIP per model, including MTP, DFlash2, vision and frontend assets.")
+    ap = argparse.ArgumentParser(description="Build one stored ZIP per model, including MTP, DFlash2, vision, an abliteration's edits and frontend assets.")
     models = sorted({r["model"] for r in SOURCES["models"].values()})
     ap.add_argument("model", choices=[*SOURCES["models"], *models, "all"], help="a recipe (<model>-<quant>, e.g. 35b-q4), a model (its quants) or all")
     ap.add_argument("--out", type=Path, default=MODELS, help=f"where the packages go (default {MODELS})")
@@ -375,14 +398,15 @@ def main():
     ap.add_argument("--keep-gguf", action="store_true", help="keep downloaded GGUFs and MTP intermediates after successful verification")
     ap.add_argument("--update-mtp", action="store_true", help="swap an existing package's MTP group for the recipe's, in place")
     ap.add_argument("--update-dflash", action="store_true", help="add or swap an existing package's DFlash2 drafter group, in place")
+    ap.add_argument("--update-abliteration", action="store_true", help="add or swap an existing package's abliteration, in place")
     ap.add_argument("--split-parts", action="store_true", help=f"rewrite an existing package's tensors over {PART >> 30} GiB as parts")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     for key in [k for k, r in SOURCES["models"].items() if args.model in (k, r["model"], "all")]:
         if args.split_parts:
             split_parts(key, args)
-        elif args.update_mtp or args.update_dflash:
-            update_group(key, args, "mtp" if args.update_mtp else "dflash")
+        elif args.update_mtp or args.update_dflash or args.update_abliteration:
+            update_group(key, args, "mtp" if args.update_mtp else "dflash" if args.update_dflash else "abliterated")
         else:
             build(key, args)
 

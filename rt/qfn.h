@@ -209,6 +209,7 @@ struct Seq {
     vector<int> pages;                  // its KV pages, in order (rt/ops.h: KP tokens each)
     bool admitted = false;              // it has had a slot (the front end knows it)
     shared_ptr<vector<uint8_t>> blob;   // parked: its state, in host memory until it gets a slot again
+    uint32_t mix = 0;                   // its tokens ran: 0 stock, 1 abliterated, else (switched on the way) a value of its own
     bool mtp_ok = true;                 // the MTP layer saw every position so far (its KV cache is whole; DFlash2: its ring): may draft
     shared_ptr<kvs::Task> kv;           // a snapshot copy of this sequence's state in flight (rt/kvstore.h): it waits
     CopyIndex cidx;                     // its context, for copied drafts (rt/copy.h)
@@ -224,9 +225,12 @@ struct Seq {
         bool sent = false;   // its encoding submitted (not for an image a snapshot restores)
     };
 
-    // tokens as snapshot keys see them: an image's pads become values of its pixels' hash (never a vocabulary id)
+    // tokens as snapshot keys see them: an image's pads become values of its pixels' hash (never a vocabulary id), and the
+    // first token one of mix's, unless every token ran as the stock model
     vector<int> keyed(const vector<int>& t) const {
         vector<int> k = t;
+        if (mix && !k.empty())
+            k[0] = (int)(0x80000000u | (k[0] * 0x9e3779b9u + mix));
         for (auto& im : imgs)
             for (int i = im.p0; i < std::min(im.p0 + im.nx * im.ny, (int)k.size()); i++) {
                 uint64_t z = im.hash + (uint64_t)(i - im.p0 + 1) * 0x9e3779b97f4a7c15ull;   // splitmix64
@@ -811,6 +815,7 @@ template <class Sh> struct ModelT {
         // FFN: the router and the shared expert
         Wt router;
         Wt sh_gate, sh_up, sh_down;   // shared expert SwiGLU
+        Edit mix_edit, ffn_edit;      // the abliteration's edits of the mixer's output and of the FFN's sum
         Wt sh_gate_inp;               // shared expert output gate
 
         // n-gram (Engram) branch, layer ple_layer only
@@ -1106,6 +1111,8 @@ template <class Sh> struct ModelT {
             lw.sh_gate = w(b + "ffn_gate_shexp.weight");
             lw.sh_up = w(b + "ffn_up_shexp.weight");
             lw.sh_down = w(b + "ffn_down_shexp.weight");
+            lw.mix_edit = tc.edit(l, "attn");
+            lw.ffn_edit = tc.edit(l, "ffn");
             lw.sh_gate_inp = w(b + "ffn_gate_inp_shexp.weight");
             if (l == ple_layer) {
                 lw.ple_key = w(b + "ple_key.weight");
@@ -1683,7 +1690,7 @@ template <class Sh> struct ModelT {
             gemm(lw.ssm_out, yb, y, T, st);
         }
 
-        op_gr_write<Sh>(R, s1, y, T, st);
+        op_gr_write<Sh>(R, s1, y, T, st, lw.mix_edit);
     }
 
     // layer l's FFN up to the experts: GR read, routing (top-k, the resident experts' plan), the shared expert
@@ -1731,7 +1738,7 @@ template <class Sh> struct ModelT {
 
     // the layer's FFN sum into the residual (launched after the layer's CPU leg, which is empty unless routing missed)
     void combine(int l, int T, cudaStream_t st) {
-        op_moe_combine<Sh>(y, hyr, 0, nmiss, !xc->L[l].ex.empty() ? yg : nullptr, ys, gs, T, st, R, s2);
+        op_moe_combine<Sh>(y, hyr, 0, nmiss, !xc->L[l].ex.empty() ? yg : nullptr, ys, gs, T, st, R, s2, L[l].ffn_edit);
     }
 
     // the n-gram branch of layer l (ple_layer), ahead of its mixer: gated per branch, then a short conv

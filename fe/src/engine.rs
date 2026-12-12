@@ -27,25 +27,17 @@ pub const QUANTS: [&str; 5] = ["Q2", "Q3", "Q4", "Q6", "Q8"];
 
 static MODELS: OnceLock<Vec<Model>> = OnceLock::new();
 
-// A package of a model in the models folder, by its key <model>-<quant> (qfn-q3); or a variant of one (an abliterated
-// one): the catalog's patch over it, by the patch's key (qfn-q3-abliterated)
+// A package of a model in the models folder, by its key <model>-<quant> (qfn-q3)
 pub struct Package {
     pub key: String,
     pub model: &'static Model,
     pub quant: &'static str,
     pub path: PathBuf,
-    pub patch: Option<PathBuf>,      // a variant's patch package (the engine's --patch)
-    pub variant: Option<&'static str>,
 }
 
 impl Package {
     pub fn name(&self) -> String {
-        format!("{} {}{}", self.model.name, self.quant, self.variant.map(|v| format!(" {v}")).unwrap_or_default())
-    }
-
-    // its files are in the models folder: the package, and a variant's patch
-    pub fn installed(&self) -> bool {
-        self.path.is_file() && self.patch.as_ref().is_none_or(|p| p.is_file())
+        format!("{} {}", self.model.name, self.quant)
     }
 }
 
@@ -55,32 +47,15 @@ fn package_of(model: &'static Model, quant: &'static str) -> Package {
         model,
         quant,
         path: crate::paths::models().join(format!("{}-{quant}.flashbang.zip", model.stem)),
-        patch: None,
-        variant: None,
     }
 }
 
-// Every package of every model, installed or not, then the variants of them in the catalog
+// Every package of every model, installed or not
 pub fn packages() -> Vec<Package> {
-    let mut all: Vec<_> = models()
+    models()
         .iter()
         .flat_map(|m| QUANTS.iter().map(move |q| package_of(m, q)))
-        .collect();
-    let variants: Vec<_> = crate::catalog::variants()
-        .filter_map(|e| {
-            let base = all.iter().find(|p| e.base.as_deref() == Some(p.key.as_str()))?;
-            Some(Package {
-                key: e.key.clone(),
-                model: base.model,
-                quant: base.quant,
-                path: base.path.clone(),
-                patch: Some(crate::paths::models().join(&e.file)),
-                variant: e.variant.as_deref(),
-            })
-        })
-        .collect();
-    all.extend(variants);
-    all
+        .collect()
 }
 
 // The package a key names: <model>-<quant>, or a model id for an installed package of it (Q3, Q4, Q2, Q6, then Q8)
@@ -91,8 +66,8 @@ pub fn package(key: &str) -> Option<Package> {
     }
     ["Q3", "Q4", "Q2", "Q6", "Q8"]
         .iter()
-        .filter_map(|q| all.iter().position(|p| p.model.id == key && p.quant == *q && p.patch.is_none()))
-        .find(|&i| all[i].installed())
+        .filter_map(|q| all.iter().position(|p| p.model.id == key && p.quant == *q))
+        .find(|&i| all[i].path.is_file())
         .and_then(|i| all.into_iter().nth(i))
 }
 
@@ -291,7 +266,7 @@ impl Engine {
             .unwrap_or_default();
         let list = packages()
             .iter()
-            .map(|p| json!({"id":p.key, "model":p.model.id, "quant":p.quant, "name":p.name(), "available":p.installed()}))
+            .map(|p| json!({"id":p.key, "model":p.model.id, "quant":p.quant, "name":p.name(), "available":p.path.is_file()}))
             .collect::<Vec<_>>();
         // stopped with an error: the settings it last ran with that differ now (what Undo puts back)
         let undo = if status == "error" { self.undo() } else { BTreeMap::new() };
@@ -315,20 +290,20 @@ impl Engine {
         if self.closed {
             return Ok(());
         }
-        let (package, patch, model) = match model.as_deref() {
+        let (package, model) = match model.as_deref() {
             Some(key) => {
                 let p = package(key).ok_or_else(|| {
                     ApiError::bad(format!("Unknown model or no installed package of it: {key}"), "model")
                 })?;
-                if let Some(missing) = [Some(&p.path), p.patch.as_ref()].into_iter().flatten().find(|f| !f.is_file()) {
+                if !p.path.is_file() {
                     return Err(ApiError::bad(
-                        format!("Model package missing: {}", missing.display()),
+                        format!("Model package missing: {}", p.path.display()),
                         "model",
                     ));
                 }
-                (Some(p.path), p.patch, Some(p.key))
+                (Some(p.path), Some(p.key))
             }
-            None => (None, None, None),
+            None => (None, None),
         };
         if self.model == model && self.child.is_some() && !restart {
             return Ok(());
@@ -401,9 +376,6 @@ impl Engine {
                 "--ipc".into(),
                 memory.name.clone(),
             ]);
-            if let Some(patch) = &patch {
-                command.extend(["--patch".into(), patch.to_string_lossy().into_owned()]);
-            }
             let path = crate::paths::log("engine.log");
             let mut log = OpenOptions::new().create(true).append(true).open(path)?;
             writeln!(log, "\nStarting {command:?}")?;
@@ -418,9 +390,7 @@ impl Engine {
                 self.log_at = at;
                 self.up = false;
                 self.pending.clear();
-                let name = patch   // what replies name the model: the package's name, or its variant's
-                    .as_ref()
-                    .unwrap_or(&package)
+                let name = package
                     .file_name()
                     .unwrap()
                     .to_string_lossy()

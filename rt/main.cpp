@@ -991,7 +991,6 @@ int main(int argc, char** argv) {
 
     // ---- memory and formats
     string manifest = model_path(cfg.s("model")), stats = cfg.s("stats");
-    const string patch = cfg.s("patch").empty() ? "" : model_path(cfg.s("patch"));
     const bool direct = cfg.b("direct_io");
     size_t ram_avail = 0, ram_total = 0;
     host_memory(ram_avail, ram_total);
@@ -1056,11 +1055,6 @@ int main(int argc, char** argv) {
     if (!tc.model.load(manifest, false, direct)) {
         fprintf(stderr, "cannot open %s\n", manifest.c_str());
         return 1;
-    }
-    if (!patch.empty()) {   // an abliterated variant: its tensors in place of the package's
-        if (!tc.model.patch(patch, direct))
-            return 1;
-        printf("patch: %s\n", patch.c_str());
     }
 
     if (mode == "histograms") {   // every tensor's distribution (a big one's sampled), a JSON line each (tool/histograms.py)
@@ -1152,6 +1146,11 @@ int main(int argc, char** argv) {
 
     if (dense && cfg.i("waves") <= 0)
         waves = ndev;   // one per GPU: bigger batches per weight read (no CPU experts to hide)
+
+    // the abliteration's edits of what the layers write (a few MB, each with its layer), applied while abliterated is on
+    const bool has_edits = mode != "kbench" && tc.model.load(fbr::model_part(manifest, "abliterated"), false, direct);
+    abliterated = has_edits && cfg.b("abliterated");
+    printf("abliteration: %s\n", !has_edits ? "none in the package" : abliterated ? "on" : "off");
 
     // the MTP draft layer: its tensors join the model's (on the last GPU, beside the head)
     bool has_mtp = false;
@@ -2207,7 +2206,7 @@ int main(int argc, char** argv) {
                              ",\"kv_page_tokens\":" + to_string(KP) + ",\"ctx\":" + to_string(qfn::CTX) + ",\"native_ctx\":" + to_string(native) +
                              ",\"kv_token_bytes\":" + to_string(kvtb) + ",\"kv_format\":\"" + kv_name(kvt) +
                              "\",\"state_bytes\":" + to_string(st) + ",\"gpus\":" + to_string(ndev) + ",\"bounds\":[" + bounds + "]" +
-                             ",\"vision\":" + to_string(vis_bytes ? venc.max_tok : 0) +
+                             ",\"vision\":" + to_string(vis_bytes ? venc.max_tok : 0) + ",\"abliteration\":" + to_string(has_edits) +
                              ",\"mtp_streams\":" + to_string(has_mtp || has_df ? mtp_streams() : 0) + ",\"mtp_auto\":" + to_string(auto_depth) + ",\"dflash\":" + to_string(!dfm.empty()) +
                              ",\"model\":\"" +
                              std::filesystem::absolute(manifest).generic_string() + "\"";
@@ -2499,8 +2498,8 @@ int main(int argc, char** argv) {
         }
     };
 
-    auto kv_fp = [&] {   // what a snapshot must match: the model (and its patch), the state and KV formats, the MTP layer, the layout
-        const string s = manifest + (patch.empty() ? "" : "+" + patch) + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : A::dsf ? "dsf+tails4" : A::glm ? "glm+kda+pools+ring3k" : "ink+rings16") + "|" + kv_name(kvt) + "|" + cfg.s("state_format") +
+    auto kv_fp = [&] {   // what a snapshot must match: the model, the state and KV formats, the MTP layer, the layout
+        const string s = manifest + "|" + (dense ? "dense" : A::qfn ? "qfn+indexer+rope" : A::dsf ? "dsf+tails4" : A::glm ? "glm+kda+pools+ring3k" : "ink+rings16") + "|" + kv_name(kvt) + "|" + cfg.s("state_format") +
                          "|" + (has_mtp ? "mtp-prefill" : "") + (has_df ? "|dflash2-ring" : "") + "|yarn:" + to_string(yarn_factor) + ":" + to_string(yarn_original) +
                          "|pages";
         uint64_t h = 1469598103934665603ull;
@@ -3469,6 +3468,7 @@ int main(int argc, char** argv) {
     uint64_t t_save = now_ns(), t_sweep = t_save;   // the last stats save and KV sweep
     uint64_t t_graph_mem = t_save;
     bool reconf_pending = false;   // a drain-class setting changed: likewise, then rebuild the memory
+    bool edits_pending = false;    // abliterated changed: likewise, then switch the edits
     auto apply = [&](const string& js) {
         bool changed = false;
         for (auto& [k, v] : parse_flat_json(js)) {
@@ -3493,6 +3493,7 @@ int main(int argc, char** argv) {
                 prefill_kernels = cfg.i("prefill_kernels");
                 lanes();
                 kv_sizes();
+                edits_pending = has_edits && cfg.b("abliterated") != abliterated;
                 if (kv.on && (p->key == "kv_disk_days" || p->key == "kv_disk_gib"))
                     kv.sweep_later();
             } else if (p->cls == "drain" && !dense) {   // (a dense model has no live memory rebuild yet)
@@ -3665,6 +3666,24 @@ int main(int argc, char** argv) {
         publish(true);
         for (auto& q : act)   // the UI's page table starts over with the hello
             pages_note(q.get());
+    };
+
+    // abliterated switched, with nothing in flight: the graphs are recorded again, and the running sequences go on from
+    // where they are, what they leave in the snapshots theirs alone
+    auto switch_edits = [&] {
+        const uint64_t t0 = now_ns();
+        for (auto& m : stages)
+            m->clear_graphs();
+        for (auto& m : dstages)
+            m->clear_graphs();
+        for (auto& gm : graph_memory)
+            gm.reset();
+        abliterated = !abliterated;
+        prepare_graphs();
+        const auto ran = [&](auto& q) { q->mix = q->toks.empty() ? abliterated : (uint32_t)(now_ns() ^ q->id) | 2; };
+        std::for_each(act.begin(), act.end(), ran);
+        std::for_each(waitq.begin(), waitq.end(), ran);
+        printf("abliteration %s in %.2f s, %zu sequences running\n", abliterated ? "on" : "off", (now_ns() - t0) / 1e9, act.size());
     };
 
 #ifndef _WIN32
@@ -3869,6 +3888,7 @@ int main(int argc, char** argv) {
                 }
 
                 auto q = make_unique<qfn::Seq>();
+                q->mix = abliterated;
                 q->nv = A::NV;
                 q->id = r.id;
                 q->client = r.client;
@@ -4057,8 +4077,13 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (!any && edits_pending && !reconf_pending && !kv.inflight) {
+            switch_edits();
+            edits_pending = false;
+        }
+
         // expert promotions alongside the steps: a plan when the last one is done and every step in flight began after it
-        if (!dense && !xc.upload && cfg.b("promote") && !pstep && !reconf_pending) {
+        if (!dense && !xc.upload && cfg.b("promote") && !pstep && !reconf_pending && !edits_pending) {
             bool clear = true;
             for (auto& f : fl)
                 clear &= !f.s || f.s->id > promo_fence;
@@ -4084,7 +4109,7 @@ int main(int argc, char** argv) {
                 idle.push_back(w);
         std::sort(idle.begin(), idle.end(), [&](int a, int b) { return t_idle[a] < t_idle[b]; });
         for (int w : idle) {
-            if (reconf_pending || in_stage0() >= stage0_most())
+            if (reconf_pending || edits_pending || in_stage0() >= stage0_most())
                 break;
 
             for (qfn::Seq* q : seqs()) {   // cancelled, or the context is full
@@ -4179,7 +4204,7 @@ int main(int argc, char** argv) {
         // a prompt's next chunk on a still idle wave while its last one runs: the two chain per layer (rt/qfn.h Chain), so
         // one step's GPU work overlaps the other's CPU experts, and the GPUs pipeline one prompt
         for (int w : idle) {
-            if (reconf_pending || in_stage0() >= stage0_most())
+            if (reconf_pending || edits_pending || in_stage0() >= stage0_most())
                 break;
             if (fl[w].s || std::any_of(act.begin(), act.end(), [&](auto& q) { return q->wave == w; }))
                 continue;   // busy, or a home: its sequences would wait for the chunk

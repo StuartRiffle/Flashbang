@@ -754,7 +754,7 @@ unsafe fn menu(window: HWND, state: &TrayWindow) -> Result<()> {
 // the installed packages that have loaded here, for the menus' Load items
 fn known() -> Vec<crate::engine::Package> {
     let keys = crate::engine::loaded_before();
-    crate::engine::packages().into_iter().filter(|p| p.installed() && keys.contains(&p.key)).collect()
+    crate::engine::packages().into_iter().filter(|p| p.path.is_file() && keys.contains(&p.key)).collect()
 }
 
 // the Model button's menu, above it: load a package that has loaded here, the Model page, cancel the download; with

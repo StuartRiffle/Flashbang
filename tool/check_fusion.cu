@@ -80,6 +80,44 @@ template <class F> float time_graph(cudaStream_t st, F f) {
     return best;
 }
 
+// the abliteration's edits against the host's, for widths and numbers of directions
+void edits() {
+    const cudaStream_t st = cudaStreamPerThread;
+    abliterated = true;
+    for (int D : { 2048, 3000, 5120, 8192 })
+        for (int k = 1; k <= 4; k++) {
+            const int T = 3, ld = D + 64;
+            auto y = alloc<float>(T * ld), b = alloc<float>(k * D);
+            fill(y, T * ld);
+            fill(b, k * D);
+            const auto y0 = read(y, T * ld), hb = read(b, k * D);
+            op_edit(y, ld, { b, k }, T, D, st);
+            CK(cudaStreamSynchronize(st));
+            const auto y1 = read(y, T * ld);
+
+            for (int t = 0; t < T; t++) {
+                vector<double> want(y0.begin() + t * ld, y0.begin() + (t + 1) * ld);
+                double most = 0;
+                for (int j = 0; j < k; j++) {
+                    double d = 0;
+                    for (int i = 0; i < D; i++)
+                        d += (double)hb[j * D + i] * y0[t * ld + i];
+                    for (int i = 0; i < D; i++)
+                        want[i] -= d * hb[j * D + i];
+                    most = std::max(most, std::abs(d));
+                }
+
+                for (int i = 0; i < ld; i++)
+                    if (std::abs(y1[t * ld + i] - want[i]) > 1e-4 * (1 + most)) {
+                        fprintf(stderr, "edit D %d k %d: row %d element %d is %g, not %g\n", D, k, t, i, y1[t * ld + i], want[i]);
+                        exit(1);
+                    }
+            }
+        }
+    abliterated = false;
+    printf("edits match the host's\n");
+}
+
 // op_gr_down and op_gr_up against the ops they replace, at the 35B's shape
 void gr_reads(int device) {
     using S = qfn::A3B;
@@ -232,6 +270,9 @@ int main() {
             equal(raw, gate, T * 4);
             float mix_a = time_graph(st, mix_old), mix_b = time_graph(st, mix_new);
             fill(raw, T * 4);
+            auto dirs = alloc<float>(2 * D);
+            fill(dirs, 2 * D);
+            const Edit edit{ dirs, 2 };
             for (int format : { 0, 1, 2 })
                 for (int cpu : { 0, 1 })
                     for (int gpu : { 0, 1 }) {
@@ -251,16 +292,32 @@ int main() {
                         op_moe_combine<S>(nullptr, host, format, miss, gpu ? yg : nullptr, ys, shared, T, st, result, gate);
                         CK(cudaStreamSynchronize(st));
                         equal(residual, result, T * DR);
+
+                        abliterated = true;
+                        op_moe_combine<S>(y, host, format, miss, gpu ? yg : nullptr, ys, shared, T, st);
+                        op_gr_write<S>(residual, gate, y, T, st, edit);
+                        op_edit(y, D, edit, T, D, st);
+                        op_gr_write<S>(result, gate, y, T, st);
+                        CK(cudaStreamSynchronize(st));
+                        equal(residual, result, T * DR);
+                        op_gr_write<S>(residual, gate, y, T, st);
+                        op_moe_combine<S>(nullptr, host, format, miss, gpu ? yg : nullptr, ys, shared, T, st, result, gate, edit);
+                        CK(cudaStreamSynchronize(st));
+                        equal(residual, result, T * DR);
+                        abliterated = false;
                     }
             auto combine_old = [&] {
                 op_moe_combine<S>(y, yr, 0, miss, yg, ys, shared, T, st);
                 op_gr_write<S>(residual, gate, y, T, st);
             };
 
-            auto combine_new = [&] { op_moe_combine<S>(nullptr, yr, 0, miss, yg, ys, shared, T, st, result, gate); };
+            auto combine_new = [&] { op_moe_combine<S>(nullptr, yr, 0, miss, yg, ys, shared, T, st, result, gate, edit); };
             float combine_a = time_graph(st, combine_old), combine_b = time_graph(st, combine_new);
-            printf("GPU%d T=%3d exact; route %.2f -> %.2f us; mix/inject %.2f -> %.2f us; combine/write %.2f -> %.2f us\n", device, T,
-                   route_a, route_b, mix_a, mix_b, combine_a, combine_b);
+            abliterated = true;
+            float combine_e = time_graph(st, combine_new);
+            abliterated = false;
+            printf("GPU%d T=%3d exact; route %.2f -> %.2f us; mix/inject %.2f -> %.2f us; combine/write %.2f -> %.2f us, %.2f abliterated\n",
+                   device, T, route_a, route_b, mix_a, mix_b, combine_a, combine_b, combine_e);
             fflush(stdout);
             for (void* p : allocations)
                 CK(cudaFree(p));
@@ -268,6 +325,7 @@ int main() {
         }
 
         gr_reads(device);
+        edits();
         CK(cudaStreamDestroy(st));
     }
 }

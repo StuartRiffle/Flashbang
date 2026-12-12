@@ -76,27 +76,10 @@ int main(int argc, char** argv) {
             const auto& mp = mapped.get("p");
             CHECK(!mp.data && mp.row(17)[5] == uint8_t((17 * 256 + 5) % 251) && mp.row(8)[0] == uint8_t(2048 % 251));
         }
-    {   // a patch: its tensor read in place of the package's, only over the tensor it was made for
-        fbr::Model m;
-        CHECK(m.load(dir + "/small.zip"));
-        CHECK(m.patch(dir + "/patch.zip", false));
-        const auto& a = m.get("a");
-        uint8_t b[300];
-        CHECK(a.size == 8192 && a.read(4000, sizeof b, b));
-        for (size_t j = 0; j < sizeof b; j++)
-            CHECK(b[j] == uint8_t(255 - (4000 + j) % 256));
-        CHECK(m.get("p").size == 6144);
-        vector<uint8_t> asset;
-        CHECK(m.asset("draft_vocab.bin", asset));
-        for (const char* name : { "patch-other-build.zip", "patch-no-tensor.zip" }) {
-            fbr::Model n;
-            CHECK(n.load(dir + "/small.zip") && !n.patch(dir + "/" + name, false));
-        }
-    }
     for (const char* name : { "compressed.zip", "truncated.zip", "missing.zip", "bad-size.zip", "missing-part.zip", "bad-offset.zip", "duplicate.zip" }) {
         fbr::Model m;
         CHECK(!m.load(dir + "/" + name));
     }
 
-    printf("ZIP: buffered, direct, concurrent, batched, mapped, ZIP64 offsets, tensors in parts, MTP, patches and malformed archives passed\n");
+    printf("ZIP: buffered, direct, concurrent, batched, mapped, ZIP64 offsets, tensors in parts, MTP and malformed archives passed\n");
 }

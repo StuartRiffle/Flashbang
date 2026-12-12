@@ -529,6 +529,55 @@ bool op_gemvb(const void* W1, int N1, float* Y1, const void* W2, int N2, float* 
     return true;
 }
 
+// ---- the abliteration's edits
+
+constexpr int EDIT_K = 4, EDIT_D = 8192;   // directions and their width at most
+constexpr int EDIT_BLOCK = 1024;             // threads a row
+
+// one row y of D floats less sum_j b_j (b_j . y), by a block of EDIT_BLOCK threads: in(i) an element of y, out(i, v) the
+// edited one
+template <int DMAX, class In, class Out>
+__device__ __forceinline__ void edit_row(const float* b, int k, int D, In in, Out out) {
+    constexpr int N = (DMAX + EDIT_BLOCK - 1) / EDIT_BLOCK;
+    __shared__ float part[EDIT_K][32];
+    const int i0 = threadIdx.x, lane = i0 & 31, warp = i0 >> 5;
+    const auto sum = [](float x) {
+        for (int o = 16; o; o >>= 1)
+            x += __shfl_xor_sync(~0u, x, o);
+        return x;
+    };
+
+    float v[N], d[EDIT_K] = {};
+    for (int n = 0; n < N; n++)
+        v[n] = i0 + n * EDIT_BLOCK < D ? in(i0 + n * EDIT_BLOCK) : 0.f;
+    for (int n = 0; n < N; n++)
+        for (int j = 0; j < EDIT_K; j++)
+            if (const int i = i0 + n * EDIT_BLOCK; i < D && j < k)
+                d[j] += b[j * D + i] * v[n];
+
+    for (int j = 0; j < k; j++) {
+        d[j] = sum(d[j]);
+        if (!lane)
+            part[j][warp] = d[j];
+    }
+    __syncthreads();
+
+    if (!warp)
+        for (int j = 0; j < k; j++) {
+            d[j] = sum(part[j][lane]);
+            if (!lane)
+                part[j][0] = d[j];
+        }
+    __syncthreads();
+
+    for (int n = 0; n < N; n++)
+        if (const int i = i0 + n * EDIT_BLOCK; i < D) {
+            for (int j = 0; j < k; j++)
+                v[n] -= part[j][0] * b[j * D + i];
+            out(i, v[n]);
+        }
+}
+
 // ---- GR (hyper-connection) read / write
 
 __global__ void k_silu_scale(float* x, size_t n, float s) {
@@ -760,8 +809,21 @@ template <class S> __global__ void k_gr_write(float* R, const float* s, const fl
     R[i] += s[t * NB + c] * y[t * D + d];
 }
 
-template <class S> void op_gr_write(float* R, const float* s, const float* y, int T, cudaStream_t st) {
-    cu_launch(k_gr_write<S>, blocks((size_t)T * S::DR, 256), 256, 0, st, R, s, y, T);
+template <class S> __global__ void k_gr_write_edit(float* R, const float* s, const float* y, const float* b, int k) {
+    constexpr int D = S::D, NB = S::NB, DR = S::DR;
+    const size_t t = blockIdx.x;
+    const auto write = [&](int d, float v) {
+        for (int c = 0; c < NB; c++)
+            R[t * DR + c * D + d] += s[t * NB + c] * v;
+    };
+    edit_row<D>(b, k, D, [&](int d) { return y[t * D + d]; }, write);
+}
+
+template <class S> void op_gr_write(float* R, const float* s, const float* y, int T, cudaStream_t st, const Edit& e) {
+    if (e.on())
+        cu_launch(k_gr_write_edit<S>, T, EDIT_BLOCK, 0, st, R, s, y, e.b, e.k);
+    else
+        cu_launch(k_gr_write<S>, blocks((size_t)T * S::DR, 256), 256, 0, st, R, s, y, T);
 }
 
 // ---- per segment: the recurrent state
@@ -1711,6 +1773,24 @@ void op_add(float* x, const float* y, size_t n, cudaStream_t st) {
     cu_launch(k_add, blocks(n, 256), 256, 0, st, x, y, n);
 }
 
+template <bool ADD> __global__ void k_edit(float* x, const float* y, int ld, const float* b, int k, int D) {
+    x += (size_t)blockIdx.x * ld;
+    y += (size_t)blockIdx.x * ld;
+    edit_row<EDIT_D>(b, k, D, [&](int i) { return y[i]; }, [&](int i, float v) { x[i] = ADD ? x[i] + v : v; });
+}
+
+void op_edit(float* y, int ld, const Edit& e, int T, int D, cudaStream_t st) {
+    if (e.on())
+        cu_launch(k_edit<false>, T, EDIT_BLOCK, 0, st, y, y, ld, e.b, e.k, D);
+}
+
+void op_add_edit(float* x, const float* y, const Edit& e, int T, int D, cudaStream_t st) {
+    if (e.on())
+        cu_launch(k_edit<true>, T, EDIT_BLOCK, 0, st, x, y, D, e.b, e.k, D);
+    else
+        op_add(x, y, (size_t)T * D, st);
+}
+
 __global__ void k_copy(float* x, const float* y, size_t n) {
     size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i < n)
@@ -2106,13 +2186,9 @@ void op_swiglu(float* g, const float* u, size_t n, cudaStream_t st) {
     cu_launch(k_swiglu, blocks(n, 256), 256, 0, st, g, u, n);
 }
 
-template <class S, int YT, bool RESIDUAL> __global__ void k_moe_combine(float* y, const void* yr, const int* nmiss, const float* yg,
-                                                                        const float* ys, const float* gs, int T, float* R, const float* s) {
-    constexpr int D = S::D;
-    size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
-    if (i >= (size_t)T * D)
-        return;
-
+// element i of the rows' sum of CPU, GPU and shared experts
+template <int D, int YT>
+__device__ __forceinline__ float moe_sum(size_t i, const void* yr, const int* nmiss, const float* yg, const float* ys, const float* gs) {
     float r = 0.f;
     if (*nmiss) {
         if (YT == 0) {
@@ -2123,7 +2199,17 @@ template <class S, int YT, bool RESIDUAL> __global__ void k_moe_combine(float* y
         }
     }
 
-    const float v = r + (yg ? yg[i] : 0.f) + sigm(gs[i / D]) * ys[i];
+    return r + (yg ? yg[i] : 0.f) + sigm(gs[i / D]) * ys[i];
+}
+
+template <class S, int YT, bool RESIDUAL> __global__ void k_moe_combine(float* y, const void* yr, const int* nmiss, const float* yg,
+                                                                        const float* ys, const float* gs, int T, float* R, const float* s) {
+    constexpr int D = S::D;
+    size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (i >= (size_t)T * D)
+        return;
+
+    const float v = moe_sum<D, YT>(i, yr, nmiss, yg, ys, gs);
     if constexpr (RESIDUAL) {
         constexpr int NB = S::NB, DR = S::DR;
         const size_t t = i / D, d = i % D;
@@ -2133,24 +2219,36 @@ template <class S, int YT, bool RESIDUAL> __global__ void k_moe_combine(float* y
         y[i] = v;
 }
 
-template <class S, bool RESIDUAL> static void moe_combine(float* y, const void* yr, int yrt, const int* nmiss, const float* yg,
-                                                          const float* ys, const float* gs, int T, cudaStream_t st, float* R,
-                                                          const float* s) {
+template <class S, int YT> __global__ void k_moe_combine_edit(const void* yr, const int* nmiss, const float* yg, const float* ys,
+                                                             const float* gs, float* R, const float* s, const float* b, int k) {
+    constexpr int D = S::D, NB = S::NB, DR = S::DR;
+    const size_t t = blockIdx.x;
+    const auto write = [&](int d, float v) {
+        for (int c = 0; c < NB; c++)
+            R[t * DR + c * D + d] += s[t * NB + c] * v;
+    };
+    edit_row<D>(b, k, D, [&](int d) { return moe_sum<D, YT>(t * D + d, yr, nmiss, yg, ys, gs); }, write);
+}
+
+template <class S, int YT> static void moe_combine(float* y, const void* yr, const int* nmiss, const float* yg, const float* ys,
+                                                   const float* gs, int T, cudaStream_t st, float* R, const float* s, const Edit& e) {
     const unsigned g = blocks((size_t)T * S::D, 256);
-    if (yrt == 1)
-        cu_launch((k_moe_combine<S, 1, RESIDUAL>), g, 256, 0, st, y, yr, nmiss, yg, ys, gs, T, R, s);
-    else if (yrt == 2)
-        cu_launch((k_moe_combine<S, 2, RESIDUAL>), g, 256, 0, st, y, yr, nmiss, yg, ys, gs, T, R, s);
+    if (R && e.on())
+        cu_launch((k_moe_combine_edit<S, YT>), T, EDIT_BLOCK, 0, st, yr, nmiss, yg, ys, gs, R, s, e.b, e.k);
+    else if (R)
+        cu_launch((k_moe_combine<S, YT, true>), g, 256, 0, st, y, yr, nmiss, yg, ys, gs, T, R, s);
     else
-        cu_launch((k_moe_combine<S, 0, RESIDUAL>), g, 256, 0, st, y, yr, nmiss, yg, ys, gs, T, R, s);
+        cu_launch((k_moe_combine<S, YT, false>), g, 256, 0, st, y, yr, nmiss, yg, ys, gs, T, R, s);
 }
 
 template <class S> void op_moe_combine(float* y, const void* yr, int yrt, const int* nmiss, const float* yg, const float* ys,
-                                       const float* gs, int T, cudaStream_t st, float* R, const float* s) {
-    if (R)
-        moe_combine<S, true>(y, yr, yrt, nmiss, yg, ys, gs, T, st, R, s);
+                                       const float* gs, int T, cudaStream_t st, float* R, const float* s, const Edit& e) {
+    if (yrt == 1)
+        moe_combine<S, 1>(y, yr, nmiss, yg, ys, gs, T, st, R, s, e);
+    else if (yrt == 2)
+        moe_combine<S, 2>(y, yr, nmiss, yg, ys, gs, T, st, R, s, e);
     else
-        moe_combine<S, false>(y, yr, yrt, nmiss, yg, ys, gs, T, st, R, s);
+        moe_combine<S, 0>(y, yr, nmiss, yg, ys, gs, T, st, R, s, e);
 }
 
 // one warp per token: top MK of NE (ties to the lower index), softmax over them
@@ -2485,10 +2583,10 @@ template <class S> void op_ple_conv(float* R, const float* vt, const float* u, f
                                 cudaStream_t);                                                                                             \
     template void op_gr_up<S>(const void*, const float*, const float*, float*, int, cudaStream_t);                                         \
     template void op_gr_inject<S>(float*, int, cudaStream_t);                                                                              \
-    template void op_gr_write<S>(float*, const float*, const float*, int, cudaStream_t);                                                   \
+    template void op_gr_write<S>(float*, const float*, const float*, int, cudaStream_t, const Edit&);                                      \
     template void op_add_streams<S>(float*, const float*, int, cudaStream_t);                                                              \
     template void op_moe_combine<S>(float*, const void*, int, const int*, const float*, const float*, const float*, int, cudaStream_t,     \
-                                    float*, const float*);                                                                                 \
+                                    float*, const float*, const Edit&);                                                                    \
     template void op_topk<S>(const float*, int, int*, float*, cudaStream_t);                                                               \
     template void op_moe_plan<S>(const int*, const int*, int, int*, int*, int*, int*, int*, int*, cudaStream_t);                           \
     template void op_route<S>(const float*, int, int*, float*, const int*, int*, int*, int*, int*, int*, int*, cudaStream_t);              \

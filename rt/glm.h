@@ -44,6 +44,7 @@ struct Model {
         Wt fa, fb, ga, gb, beta, A, dtb, onorm; // KDA: the decay's and the output gate's low-rank pairs, beta, the decay's
                                                 // A and bias, the output norm
         Wt wo;                                  // the mixer's output
+        Edit mix_edit, sh_edit;                 // the abliteration's edits of it and of the shared expert's (a dense layer's FFN's)
         Wt q_a, q_norm, q_b, kv, kv_norm, kb, vb;   // attention: low-rank q, the latent, the absorbed k and v halves
         Wt ik, ik_norm, ik_bias, ig, ape, iq, iproj;   // the indexer: keys, their norm, pool gates and positions, q, head weights
         Wt gate, up, down;                      // dense layers' FFN
@@ -307,6 +308,8 @@ struct Model {
             lw.hc_base[1] = w(b + "hc_ffn_base.weight");
             lw.hc_scale[1] = w(b + "hc_ffn_scale.weight");
             lw.wo = w(b + "attn_output.weight");
+            lw.mix_edit = tc.edit(l, "attn");
+            lw.sh_edit = tc.edit(l, "shexp");
             if (is_attn(l)) {
                 lw.q_a = w(b + "attn_q_a.weight");
                 lw.q_norm = w(b + "attn_q_a_norm.weight");
@@ -519,6 +522,7 @@ struct Model {
         gemm(lw.gb, kr, kg, T, st);
         op_rms_gate(ky, KD, ky, KD, fp(lw.onorm), T * KH, KD, eps, kg, st);
         gemm(lw.wo, ky, y, T, st);
+        op_edit(y, D, lw.mix_edit, T, D, st);
     }
 
     void* pages(int l) const { return (uint8_t*)kvp + (size_t)(attn_before(l) - attn_before(l0)) * npage * GLM_PAGE * kv_bytes(kvt); }
@@ -551,6 +555,7 @@ struct Model {
         glm_attn(qa, pg, sel, kvt, o, part, T, md, st);
         headmm(lw.vb, o, ov, AQ, AD, T, st);
         gemm(lw.wo, ov, y, T, st);
+        op_edit(y, D, lw.mix_edit, T, D, st);
     }
 
     // layer l's FFN up to the experts: its coefficients, its input, routing and the shared expert (a dense layer: its FFN)
@@ -563,6 +568,7 @@ struct Model {
             gemm(lw.up, xf, hu, T, st, &lw.gate);
             glm_swiglu(hg, hu, (size_t)T * DFF, clamp, st);
             gemm(lw.down, hg, ys, T, st);
+            op_edit(ys, D, lw.sh_edit, T, D, st);
             return;
         }
 
@@ -572,6 +578,7 @@ struct Model {
         gemm(lw.sh_up, xf, hu, T, st, &lw.sh_gate);
         glm_swiglu(hg, hu, (size_t)T * FF, clamp, st);
         gemm(lw.sh_down, hg, ys, T, st);
+        op_edit(ys, D, lw.sh_edit, T, D, st);
     }
 
     void moe(int l, int T, cudaStream_t st) {

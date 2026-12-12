@@ -31,7 +31,8 @@ Read README.md for the map, then the RUNTIME.md sections your change touches; TU
 
 1. `python -I tool/gguf_peek.py <hf resolve url>`: metadata and tensor types from the GGUF header, no download.
 2. Pin its GGUFs (revision, sha256) in `tool/model_sources.json`, a recipe per quant (`<id>-q2` / `-q3` / `-q4`,
-   with the base model's license), and build the packages with `tool/model_zip.py`.
+   with the base model's license), a trusted abliteration under `abliterations` if there is one (its reader in
+   `tool/abliteration.py`), and build the packages with `tool/model_zip.py`.
 3. Add `model/<name>.h` and its entry in `model/models.h`. A new shape of the dense architecture needs nothing else;
    of QFN's, a shape struct (as `qfn::A3B`), its `QFN_OPS` line in `rt/ops.cu` and its `QfnArchT` branch at the end
    of `main()`; a new architecture needs its own `rt/<arch>.h` and a branch where `Arch` is dispatched.

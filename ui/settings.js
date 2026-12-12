@@ -17,7 +17,7 @@ const el = (tag, cls, text) => {
   return e;
 };
 
-const WITH = new Set(["model", "patch", "ipc", "kv_dir", "vram_limit_mib", "worker_affinity", "expert_preload_all", "reasoning_budget_percent",
+const WITH = new Set(["model", "ipc", "kv_dir", "vram_limit_mib", "worker_affinity", "expert_preload_all", "reasoning_budget_percent",
   "reasoning_budget_levels"]);   // the front end's, or set with another one's control
 const ICON = {   // 16 x 16 strokes, like the navigation's
   gpu: '<rect x="2" y="4" width="12" height="8" rx="1"/><rect x="5" y="6.5" width="3" height="3"/><path d="M4 12v2M7 12v2M10 12v2M14 6h1M14 10h1"/>',
@@ -41,7 +41,7 @@ const $ = (id) => document.getElementById(id);
 // at their default too
 export function commandLine({ command, serving }, model, items, all) {
   const q = (s) => (/^[\w.\\/:+-]+$/.test(s) ? s : `"${s}"`);
-  const flags = items.filter((it) => !["model", "patch", "ipc"].includes(it.key) && it.value !== "" && (all || it.value !== it.default));
+  const flags = items.filter((it) => it.key !== "model" && it.key !== "ipc" && it.value !== "" && (all || it.value !== it.default));
   return [...command.map(q), ...(model ? ["--model", model] : []), "--port", serving, ...(flags.length ? ["--"] : []),
     ...flags.flatMap((it) => [`--${it.key.replace(/_/g, "-")}`, q(it.value)])].join(" ");
 }
@@ -470,6 +470,10 @@ export function settings() {
         ["dflash", "DFlash2 drafts", (it) => seg(it, [["auto", "Auto"], ["0", "Off"], ["1", "On"]]), `The package's DFlash2 drafter in place of the MTP layer: up to 7 drafts a step, for ${dense() || glm() ? "1.25 GiB" : cfg.model === "qfn" ? "725 MiB" : "514 MiB"} on the last GPU. ${cfg.model === "qfn" ? "Faster with up to 4 streams. Auto: on." : glm() ? "Faster with one stream, the one it drafts for by default (Draft up to). Auto: on." : "Faster writing code greedily, slower thinking or sampling. Auto: off."}`,
           () => (h().dflash || val("dflash") === "1") && val("mtp") === "1"],
         ["vision", "Images", toggle, "Loads the vision encoder (about 1 GiB of VRAM), so chat requests can carry images."],
+      ]],
+      ["Refusals", "chat", [
+        ["abliterated", "Abliterated", (it) => (ready() && !h().abliteration ? el("span", "set-now", "not in this package: download it again") : toggle(it)),
+          "Takes the direction that makes the model refuse out of what its layers write, with a community abliteration in the package: it answers most of what the stock model declines, and has no built-in guardrails. Its other answers change little. Switches at once, without a reload."],
       ]],
       ["RAM", "experts", [
         ["expert_dram_mib", "Experts in RAM", (it) => {

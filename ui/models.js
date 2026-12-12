@@ -1,8 +1,7 @@
 // Model page: a row per model with a cell per package (quant: its size, whether it fits this machine, installed,
-// loaded or downloading; a loaded variant lights its package too), a package's variants (Unlock, abliterated: a patch
-// over it, its size + the patch's) in cells of their own color under it, and the selected package's details and actions
-// beside them (download with progress, cancel, resume, load / unload / delete; a click on a cell pulses the one it asks
-// for next), from the front end's /catalog. The loaded model's settings above them: settings.js
+// loaded or downloading), and the selected package's details and actions beside them (download with progress, cancel,
+// resume, load / unload / delete; a click on a cell pulses the one it asks for next), from the front end's /catalog. The
+// loaded model's settings above them: settings.js
 import { st } from "./state.js";
 
 const ABOUT = {   // a model's tagline and its description
@@ -34,10 +33,6 @@ const running = (p) => p.job?.state === "downloading" || p.job?.state === "verif
 const failed = (p) => p.job && !["downloading", "verifying", "done", "cancelled"].includes(p.job.state);
 const again = (p) => p.partial || p.job?.state === "cancelled";   // a download to resume
 const shown = (p) => p.published || p.installed || again(p) || !!p.job;
-const LABEL = { abliterated: "Unlock" };   // a variant's word in its cell
-const VARIANT = {   // what a variant is, after its catalog entry's about
-  abliterated: "Abliterated: the direction in its activations that makes it refuse is projected out of the weights that write it, so it answers what the stock model declines, while its other behavior stays close to the stock model's (small KL divergence). It has no built-in guardrails.",
-};
 const PULSE = 2700;   // ms the next action pulses after a click on a cell (three beats)
 const fitText = (p) => (p.fits ? (p.moe ? "fits in RAM + VRAM" : "fits in VRAM") : p.moe ? "larger than RAM + VRAM: slower" : "too large for VRAM");
 
@@ -90,17 +85,17 @@ export function modelsView(host) {
   }
 
   // the cell's second line: loaded, a download's progress, installed, or what is left to do
-  function state(p, lit) {
+  function state(p) {
     const s = el("div", undefined, "mdl-cs"), engine = st.sys?.engine;
-    if (lit && engine?.status === "error") {
+    if (p.loaded && engine?.status === "error") {
       s.classList.add("err");
       s.textContent = "stopped";
-    } else if (lit) {
+    } else if (p.loaded) {
       s.classList.add("live");
       s.textContent = engine?.status === "loading" ? "loading…" : "loaded";
-    } else if (running(p) || waits(p)) {   // a variant without a download of its own: its package's
-      const job = running(p) ? p.job : waits(p).job, f = job.total ? job.done / job.total : 0;
-      s.append(bar(job, true), el("span", job.state === "verifying" ? "check" : `${Math.floor(100 * f)}%`));
+    } else if (running(p)) {
+      const f = p.job.total ? p.job.done / p.job.total : 0;
+      s.append(bar(p.job, true), el("span", p.job.state === "verifying" ? "check" : `${Math.floor(100 * f)}%`));
     } else if (p.installed) {
       s.classList.add("on");
       s.textContent = "installed";
@@ -114,23 +109,17 @@ export function modelsView(host) {
     return s;
   }
 
-  // a variant's package while it downloads for it
-  function waits(p) {
-    const b = p.variant && !p.base_installed && data.packages.find((x) => x.key === p.base);
-    return b && running(b) ? b : null;
-  }
-
   function cell(p) {
-    const on = p.key === sel, lit = p.loaded || data.packages.some((x) => x.loaded && x.base === p.key);   // a loaded variant's package too
-    const c = el("button", undefined, "mdl-cell" + (p.variant ? " var" : "") + (p.installed ? " have" : "") + (lit ? " live" : "") + (on ? " sel" : ""));
+    const on = p.key === sel;
+    const c = el("button", undefined, "mdl-cell" + (p.installed ? " have" : "") + (p.loaded ? " live" : "") + (on ? " sel" : ""));
     c.id = `mdl-${p.key}`;
     c.setAttribute("aria-pressed", String(on));
     c.title = `${p.name}${p.fits == null ? "" : ": " + fitText(p)}${p.recommended ? " · recommended" : ""}`;
     const top = el("div", undefined, "mdl-ct");
-    top.append(el("b", p.variant ? LABEL[p.variant] || p.variant : p.quant));
+    top.append(el("b", p.quant));
     if (p.recommended) top.append(el("span", "★", "mdl-star"));
-    top.append(el("span", p.size ? (p.variant ? "+" : "") + gb(p.size) : "—", "mdl-sz" + (p.fits == null ? "" : p.fits ? " ok" : " no")));   // its color: the fit
-    c.append(top, state(p, lit));
+    top.append(el("span", p.size ? gb(p.size) : "—", "mdl-sz" + (p.fits == null ? "" : p.fits ? " ok" : " no")));   // its color: the fit
+    c.append(top, state(p));
     c.onclick = () => { sel = p.key; picked = true; pulse = [p.key, performance.now()]; draw(); };
     return c;
   }
@@ -153,18 +142,16 @@ export function modelsView(host) {
       const row = el("div", undefined, "mdl-model"), name = el("div", undefined, "mdl-name"), cells = el("div", undefined, "mdl-cells");
       name.append(el("b", packages[0].model_name), el("span", ABOUT[id]?.[0] || ""));
       name.title = ABOUT[id]?.[1] || "";
-      for (const q of quants) {   // the package, then its variants under it
-        const col = el("div", undefined, "mdl-col");
-        for (const p of packages.filter((x) => x.quant === q && shown(x)).sort((a, b) => !!a.variant - !!b.variant)) col.append(cell(p));
-        cells.append(col);
+      for (const q of quants) {
+        const p = packages.find((x) => x.quant === q);
+        cells.append(p && shown(p) ? cell(p) : el("div"));
       }
       row.append(name, cells);
       rows.append(row);
     }
     const legend = el("div", undefined, "mdl-legend");
     for (const [mark, text] of [[el("span", "GB", "mdl-sz ok"), "runs at full speed here"], [el("span", "GB", "mdl-sz no"), "slower here, or too large"],
-      [el("span", "★", "mdl-star"), "recommended"], [el("span", undefined, "mdl-swatch have"), "installed"], [el("span", undefined, "mdl-swatch"), "on the Hub"],
-      ...(data.packages.some((p) => p.variant && shown(p)) ? [[el("span", undefined, "mdl-swatch var"), "Unlock: the abliterated variant, + a patch over the package"]] : [])]) {
+      [el("span", "★", "mdl-star"), "recommended"], [el("span", undefined, "mdl-swatch have"), "installed"], [el("span", undefined, "mdl-swatch"), "on the Hub"]]) {
       const s = el("span");
       s.append(mark, text);
       legend.append(s);
@@ -182,12 +169,10 @@ export function modelsView(host) {
     else if (p.loaded) h.append(el("span", st.sys?.engine?.status === "loading" ? "loading" : "loaded", "mdl-badge live"));
     else if (p.installed) h.append(el("span", "installed", "mdl-badge"));
     if (p.recommended) h.append(el("span", "recommended", "mdl-tag"));
-    const base = p.base && data.packages.find((x) => x.key === p.base);   // a variant's package
     card.append(h, el("div", ABOUT[p.model]?.[1] || "", "mdl-about"));
-    if (p.variant) card.append(el("div", `${VARIANT[p.variant] || ""} It is ${p.about}. Its tensors replace the ${p.quant} package's as the model loads.`, "mdl-about mdl-var"));
     const facts = el("div", undefined, "mdl-facts");
     const fact = (k, v, cls) => facts.append(el("span", k, "k"), el("span", v, "v" + (cls ? " " + cls : "")));
-    fact("size", p.size ? gb(p.size) + (base ? `, over ${base.name}${base.installed ? "" : base.size ? ` (${gb(base.size)}, not installed)` : ""}` : "") : "—");
+    fact("size", p.size ? gb(p.size) : "—");
     if (p.fits != null) fact("this PC", fitText(p), "mdl-fit " + (p.fits ? "ok" : "no"));
     if (p.core) fact("weights", `${gb(p.core)} to hold in ${p.moe ? "RAM + VRAM" : "VRAM"}`);
     if (p.source) fact("source", p.source);
@@ -212,10 +197,8 @@ export function modelsView(host) {
     } else {
       if (failed(p)) notes.push(el("div", `The download stopped: ${p.job.state}`, "mdl-err"));
       acts.append(button(again(p) ? "Resume" : "Download", () => post("/catalog", { action: "download", key: p.key }), p.recommended || again(p)));
-      const need = (p.size || 0) + (base && !base.installed ? base.size || 0 : 0);   // a variant's package comes with it
-      if (base && !base.installed) notes.push(el("div", `Downloading it downloads ${base.name} too.`, "hint"));
       if (again(p)) acts.append(button("Discard", () => post("/catalog", { action: "delete", key: p.key })));
-      else if (need && data.free < need) notes.push(el("div", `It needs ${gb(need)} free; the models folder has ${gb(data.free)}.`, "warn"));
+      else if (p.size && data.free < p.size) notes.push(el("div", `It needs ${gb(p.size)} free; the models folder has ${gb(data.free)}.`, "warn"));
     }
     card.append(...notes);
     const go = acts.firstChild, since = pulse?.[0] === p.key ? performance.now() - pulse[1] : PULSE;   // what the click asks for next
