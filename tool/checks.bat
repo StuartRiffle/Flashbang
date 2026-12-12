@@ -4,23 +4,21 @@ rem is changed; the CUDA checks need a free GPU. Executables go to build\checks.
 rem packages tool\model_zip.py uses (README.md, Models).
 setlocal
 cd /d "%~dp0.."
-if "%CUDA_PATH_V11_2%"=="" set "CUDA_PATH_V11_2=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.2"
-set "CUDA=%CUDA_PATH_V11_2%"
+if "%CUDA_PATH_V12_9%"=="" set "CUDA_PATH_V12_9=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"
+set "CUDA=%CUDA_PATH_V12_9%"
 set OUT=build\checks
 if not exist %OUT% mkdir %OUT%
-if not exist %OUT%\cudart64_110.dll copy "%CUDA%\bin\cudart64_110.dll" %OUT% >nul
+if not exist %OUT%\cudart64_12.dll copy "%CUDA%\bin\cudart64_12.dll" %OUT% >nul
 
-rem CUDA checks: nvcc 11.2 with the VS 2019 host compiler
-setlocal
-call tool\vcvars.bat 2019 || exit /b 1
-set NV="%CUDA%\bin\nvcc" -O3 -std=c++17 -gencode arch=compute_86,code=[sm_86,compute_86]
+call tool\vcvars.bat 2022 || exit /b 1
+
+rem CUDA checks: nvcc 12.9, the engine's GPU targets
+set NV="%CUDA%\bin\nvcc" -O3 -std=c++17 -gencode arch=compute_86,code=[sm_86,compute_86] -DFB_SM120A -gencode arch=compute_120a,code=sm_120a
 %NV% tool\check_context.cu build\ops.obj -o %OUT%\check_context.exe || exit /b 1
 %NV% tool\check_graphs.cu -o %OUT%\check_graphs.exe || exit /b 1
 %NV% tool\check_fusion.cu build\ops.obj build\fbcu_rt.obj -o %OUT%\check_fusion.exe || exit /b 1
-endlocal
 
-rem host checks: VS 2022
-call tool\vcvars.bat 2022 || exit /b 1
+rem host checks
 set CF=/nologo /O2 /std:c++20 /EHsc /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I"%CUDA%\include" /Fo%OUT%\
 set CUDART=/LIBPATH:"%CUDA%\lib\x64" cudart.lib
 set ISA=build\rtisa\scalar.obj build\rtisa\sse42.obj build\rtisa\avx2.obj build\rtisa\avxvnni.obj build\rtisa\avx512.obj build\rtisa\avx512vnni.obj build\rtisa\amx.obj

@@ -6,6 +6,26 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Changed
+
+- The Windows engine is built with CUDA 12.9 and Visual Studio 2022 alone, instead of CUDA 11.2 with VS 2019's
+  compiler, and needs an NVIDIA driver 575 or newer: with an older one it says which CUDA version the driver supports.
+  RTX 50 and RTX PRO Blackwell GPUs run code of their own (sm_120a) instead of RTX 30's compiled at startup, with NVFP4
+  experts on their FP4 tensor cores (`fp4_parts`) as in Linux builds; RTX 30 and 40 run sm_86 code as before (sm_89
+  code of their own computed the same, no faster). The matrix kernels compute as before; of `ops.cu`'s math, CUDA 12's
+  `powf` rounds RoPE frequencies exactly more often (94% of them, 11.2's 53%) and `erff` (GELU) a little less (91%,
+  98%), and the RoPE angles come out closer to exact at 262K positions (0.0013 radians off at most, 0.0069 before), about
+  as close at 1M (0.018, 0.014). So outputs shift at near-ties: the goldens of the 35B (Q2 to Q6), Flash Next, the 27B,
+  Inkling and GLM, in the three modes and long, agree with their references in 6132 tokens instead of 6138, by model
+  and mode a few more or a few fewer (the 35B Q4's long ones 178 of 192 instead of 187, its Q2's 190 instead of 186);
+  54 cases miss instead of 57, 12 of them with a logit gap of 0.3 or more instead of 14. Speed is the same within
+  run-to-run variation (`--mode bench --mtp 0 --promote 0 --prompt-len 2000`, 1 and 8 streams; 4090 + 3090): tokens a
+  second a stream while decoding, the 35B Q4 39.3 / 40.5 against 38.6 / 40.3, the 27B 42.6 against 42.6, Inkling 122.8
+  against 122.1, GLM's Q2 11.5 against 11.7, and first tokens as soon. The engine is 103 MB instead of 52.
+- `tool/check_context.cu`'s RoPE check compares with the exact angle, less what a float angle may be off by however
+  its compiler rounds it (up to 0.06 radians at a million positions), instead of with the host's float formula, which
+  only an 11.2 build matched within its tolerance there.
+
 ## [0.11.0] - 2026-12-11
 
 ### Added

@@ -1014,8 +1014,15 @@ int main(int argc, char** argv) {
     int kvt = KV_F16;   // (kv_format, below, once the model is known)
     int sfmt = cfg.choice("state_format");
 
-    int ndev = 0;
-    CK(cudaGetDeviceCount(&ndev));
+    int ndev = 0, drv = 0;
+    if (const cudaError_t e = cudaGetDeviceCount(&ndev); e != cudaSuccess) {
+        fprintf(stderr, "CUDA %s\n", cudaGetErrorString(e));
+        cudaDriverGetVersion(&drv);
+        if (drv < CUDART_VERSION)   // (a driver for CUDA 12.0 or later may run this one, but did not)
+            fprintf(stderr, "the NVIDIA driver supports CUDA %d.%d, the engine is built with CUDA %d.%d: update the driver (575 or newer)\n",
+                    drv / 1000, drv % 1000 / 10, CUDART_VERSION / 1000, CUDART_VERSION % 1000 / 10);
+        return 1;
+    }
     if (ndev == 0) {
         fprintf(stderr, "no CUDA device\n");
         return 1;
