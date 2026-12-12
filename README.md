@@ -74,7 +74,7 @@ This timeline shows one forward pass of QFN 3.8.
 
 ## Getting started
 
-For Windows:
+For Windows (an NVIDIA RTX 30 series GPU or newer, driver 575 or newer):
 
 1. Download `Flashbang-Setup-<version>.exe` from the [releases page](https://github.com/StuartRiffle/Flashbang/releases)
    and run it.
@@ -103,7 +103,7 @@ For Linux, build and run the server as described below.
 
 The easiest way to build the code is to have a coding agent do it.
 
-On Windows you need CUDA 11.2 with the Visual Studio 2019 compiler, Visual Studio 2022 for the C++ code, and Rust.
+On Windows you need CUDA 12.9, Visual Studio 2022 with the C++ tools, and Rust.
 
 ```
 rt\build.bat          the engine (rt\flashbang.exe)

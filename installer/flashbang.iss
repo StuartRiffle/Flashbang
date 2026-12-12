@@ -31,10 +31,14 @@ RestartApplications=no
 [Tasks]
 Name: "startup"; Description: "Start Flashbang when I sign in"; Flags: unchecked
 
+[InstallDelete]
+; the CUDA 11 runtime that earlier versions installed
+Type: files; Name: "{app}\rt\cudart64_110.dll"
+
 [Files]
 Source: "..\fe\flashbang-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\rt\flashbang.exe"; DestDir: "{app}\rt"; Flags: ignoreversion
-Source: "..\rt\cudart64_110.dll"; DestDir: "{app}\rt"; Flags: ignoreversion
+Source: "..\rt\cudart64_12.dll"; DestDir: "{app}\rt"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 ; QFN's and DSF's expert routing statistics to start from (copied beside the packages when the model first loads)

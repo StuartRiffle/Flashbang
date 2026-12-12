@@ -243,21 +243,26 @@ int main() {
             CK(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
             op_rope(dq, 2 * NH, W, NH, 64, 1e7f, dm, 0);
             CK(cudaMemcpy(y.data(), dq, y.size() * 4, cudaMemcpyDeviceToHost));
+            // against the exact angle, less what a float one may be off by however it rounds: the position times an ulp of the
+            // frequency (powf's error) and half an ulp of the angle (at 1M positions up to 0.06, compilers differing)
             double err = 0;
             for (int row = 0; row < 2 * NH; row++)
                 for (int i = 0; i < 32; i++) {
-                    float th = m.rp[row / NH][i % 3] * powf(1e7f, -2.f * i / 64), mag = 1;
+                    const double pos = m.rp[row / NH][i % 3], f = pow(1e7, -2. * i / 64);
+                    const float ff = (float)f, fth = (float)(pos * f);
+                    const double slack = pos * (nextafterf(ff, 2.f) - ff) + (nextafterf(fth, 2e9f) - fth) / 2;
+                    double th = pos * f, mag = 1;
                     if (factor != 1) {
                         const double lo = floor(64 * log(262144. / (32 * 2 * 3.14159265358979323846)) / (2 * log(1e7)));
                         const double hi = ceil(64 * log(262144. / (2 * 3.14159265358979323846)) / (2 * log(1e7)));
-                        const float ramp = 1.f - std::min(1., std::max(0., (i - lo) / (hi - lo)));
-                        th = th / factor * (1.f - ramp) + th * ramp;
-                        mag = 1.f + .1f * logf(factor);
+                        const double ramp = 1 - std::min(1., std::max(0., (i - lo) / (hi - lo)));
+                        th = th / factor * (1 - ramp) + th * ramp;
+                        mag = 1 + .1 * log(factor);
                     }
 
-                    float a = q[row * W + i], b = q[row * W + i + 32];
-                    err = std::max(err, (double)fabsf(y[row * W + i] - (a * cosf(th) - b * sinf(th)) * mag));
-                    err = std::max(err, (double)fabsf(y[row * W + i + 32] - (b * cosf(th) + a * sinf(th)) * mag));
+                    const double a = q[row * W + i], b = q[row * W + i + 32], off = (fabs(a) + fabs(b)) * mag * slack;
+                    err = std::max(err, fabs(y[row * W + i] - (a * cos(th) - b * sin(th)) * mag) - off);
+                    err = std::max(err, fabs(y[row * W + i + 32] - (b * cos(th) + a * sin(th)) * mag) - off);
                 }
             char label[40];
             snprintf(label, sizeof(label), "RoPE factor %.0f", factor);

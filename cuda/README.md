@@ -108,9 +108,9 @@ it). W must be 16-byte aligned with 16 bytes of readable tail padding.
 
 ## Standalone bench (`fbcu_bench.cpp`)
 
-Build: `build.bat` (CUDA 11.2 + VS 2019 for nvcc, VS 2022 for the C++20 host code) -> `fbcu.exe`; Linux:
+Build: `build.bat` (CUDA 12.9 + VS 2022; sm_86 and sm_120a with the FP4 kernels) -> `fbcu.exe`; Linux:
 `./build.sh` (CUDA 12; `ARCH` adds targets, by default sm_120a with its FP4 kernels where the machine has such a GPU and nvcc
-is 12.9 or newer; CUDA 11.2 cannot build those). It verifies sampled outputs against an fp64 reference from the scalar decoders and the GPU's
+is 12.9 or newer). It verifies sampled outputs against an fp64 reference from the scalar decoders and the GPU's
 own quantized activations, then times each path.
 
 ```
