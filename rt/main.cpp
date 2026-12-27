@@ -1614,9 +1614,18 @@ int main(int argc, char** argv) {
     else if (qfn::mtp_depth > 1)
         printf("MTP chain: up to %d drafts a step, each after the first at a draft-head probability of %.2f or more\n",
                qfn::mtp_depth, qfn::mtp_min_p);
-    // copied drafts (QFN, while it drafts): from the sequence's own context (rt/copy.h)
-    qfn::copy_depth = A::qfn && !dense && (has_mtp || has_df) ? std::clamp(cfg.i("copy_drafts"), 0, qfn::CMAX) : 0;
-    if (qfn::copy_depth)
+    // copied drafts (QFN, while it drafts; M5N, with its MTP layer or without): from the sequence's own context (rt/copy.h).
+    // M5N's at most 3: its decode kernels of a few rows (gemm_multi, the grouped GEMVs) end at steps of 4 tokens
+    qfn::copy_depth = A::m5n                                     ? std::clamp(cfg.i("copy_drafts"), 0, 3)
+                      : A::qfn && !dense && (has_mtp || has_df) ? std::clamp(cfg.i("copy_drafts"), 0, qfn::CMAX)
+                                                                 : 0;
+    // no drafter beside them: Seq::mtp_ok (its MTP rows are complete) does not matter, and the auto mtp_chain_streams stays 1,
+    // as with one MTP draft (a second chain slot's buffers cost resident experts, copies pay only at light load)
+    const bool copy_only = qfn::copy_depth && !has_mtp && !has_df;
+    if (copy_only)
+        printf("copied drafts: up to %d a step, from the sequence's own context where they bring more tokens a second than none\n",
+               qfn::copy_depth);
+    else if (qfn::copy_depth)
         printf("copied drafts: up to %d a step, from the sequence's own context where they bring more tokens a second than the %s\n",
                qfn::copy_depth, has_df ? "DFlash2 drafter's" : "MTP layer's");
     const int nbuf = std::max(qfn::mtp_depth, qfn::copy_depth) + 1;   // a chain slot's recurrent-state buffers
@@ -1675,7 +1684,7 @@ int main(int argc, char** argv) {
     // take the VRAM of its experts); M5N, HY 2 (from 4 streams their drafts' rows cost more than they bring)
     const int mtp_auto_n = dense || info->arch == Arch::INK ? 64 : A::glm ? 1 : A::m5n || A::hy ? 2 : 8;
     auto mtp_streams = [&] { return cfg.i("mtp_streams") > 0 ? cfg.i("mtp_streams") : mtp_auto_n; };
-    auto set_n2 = [&] { n2 = has_mtp || has_df ? A::qfn || A::glm || A::m5n ? std::min(slots, mtp_streams()) : slots : 0; };   // (DSF: no state buffers)
+    auto set_n2 = [&] { n2 = has_mtp || has_df || copy_only ? A::qfn || A::glm || A::m5n ? std::min(slots, mtp_streams()) : slots : 0; };   // (DSF: no state buffers)
 
     // At least one full context, including when sizing the slots and expert cache.
     int auto_pages = 0;   // kv_pages 0: the sizing's choice (size_whole, size_part)
@@ -2688,7 +2697,7 @@ int main(int argc, char** argv) {
                              ",\"kv_token_bytes\":" + to_string(kvtb) + ",\"kv_format\":\"" + kv_name(kvt) +
                              "\",\"state_bytes\":" + to_string(st) + ",\"gpus\":" + to_string(ndev) + ",\"bounds\":[" + bounds + "]" +
                              ",\"vision\":" + to_string(vis_bytes ? venc.max_tok : 0) + ",\"abliteration\":" + to_string(has_edits) +
-                             ",\"mtp_streams\":" + to_string(has_mtp || has_df ? mtp_streams() : 0) + ",\"mtp_auto\":" + to_string(auto_depth) + ",\"dflash\":" + to_string(!dfm.empty()) +
+                             ",\"mtp_streams\":" + to_string(has_mtp || has_df || copy_only ? mtp_streams() : 0) + ",\"mtp_auto\":" + to_string(auto_depth) + ",\"dflash\":" + to_string(!dfm.empty()) +
                              ",\"model\":\"" +
                              std::filesystem::absolute(manifest).generic_string() + "\"";
         string j = hello_json(mode, parts + image_json + (dreamer && g_mind.ready ? ",\"dream\":true" : "") + memory_info + tensor_info);
@@ -3213,7 +3222,7 @@ int main(int argc, char** argv) {
         double s = 1;
         for (int i = 0; i < (int)cd.size(); i++)
             st.push_back((float)(s *= ccal.at(b, i)));
-        const int nm = q->stand.empty() ? 1 + (int)q->more.size() : (int)q->stand.size();
+        const int nm = q->draft < 0 ? 0 : q->stand.empty() ? 1 + (int)q->more.size() : (int)q->stand.size();   // (0: no drafter's)
         const double model = q->stand.empty() ? rate([&](int i) { return std::pow(macc, i + 1); }, nm, nm)
                                               : rate([&](int i) { return (double)q->stand[i]; }, nm, 0);
         if (rate([&](int i) { return (double)st[i]; }, (int)st.size(), 1) <= model)
@@ -3295,7 +3304,7 @@ int main(int argc, char** argv) {
             int nv = q->stand.empty() ? 1 + nmore : verify.count(q) ? verify[q] : 0;
             if (A::qfn || A::glm || A::m5n)   // (DFlash2's: no more than its state buffers hold)
                 nv = std::min(nv, 1 + nmore);
-            const bool draft = sample && q->draft >= 0 && nv > 0 && q->mtp_ok && q->slot < n2 && (int)act.size() <= mtp_streams() &&
+            const bool draft = sample && q->draft >= 0 && nv > 0 && (q->mtp_ok || copy_only) && q->slot < n2 && (int)act.size() <= mtp_streams() &&
                                q->toks.size() + 3 <= (size_t)qfn::CTX && q->toks.size() + 2 <= room;
             if (draft) {
                 vector<int> tk{ q->next, q->draft };
@@ -4856,7 +4865,8 @@ int main(int argc, char** argv) {
 
                 if (!done) {
                     spend();
-                    q->draft = forced || (q->think < 0 && !q->close.empty()) ? -1 : g.mdraft;   // a sample's draft
+                    const bool may = !forced && (q->think >= 0 || q->close.empty());   // a draft may follow it
+                    q->draft = may ? g.mdraft : -1;   // a sample's draft
                     // the chain's further drafts: not with presence or frequency penalties (a row's would need every
                     // sample before it), nor while a reasoning budget may force a token
                     q->more.clear();
@@ -4866,7 +4876,7 @@ int main(int argc, char** argv) {
                     q->cbin = q->fbin = -1;
                     q->own = q->draft;
                     q->found.clear();
-                    if (qfn::copy_depth && q->draft >= 0)
+                    if (qfn::copy_depth && (q->draft >= 0 || (copy_only && may)))
                         copy_drafts(q, nsmp, act.size());
                 }
                 if (done)   // dropped: q is gone
