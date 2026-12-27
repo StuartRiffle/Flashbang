@@ -316,6 +316,9 @@ struct Config {
         add("cpu_domains", "numa", "restart", "Caches", "choice", "numa,l3,one",
             "each layer's CPU experts dealt over CPU domains (expert mod domains), each with its workers and DRAM cache: one per NUMA "
             "node, one per L3 cache (a Ryzen's CCDs), or one");
+        add("cpu_calibrate", "1", "restart", "Caches", "bool", "",
+            "AVX-512 VNNI CPUs: time the Q2_K, Q3_K and MXFP4 expert kernels at the start and pick each one's by row count (0: fixed row "
+            "counts, for bit-identical comparisons: the kernels round differently)");
         add("kv_dram_mib", "-1", "live", "Caches", "int", "",
             "DRAM LRU of stream snapshots (recurrent state and KV pages at the end of a prompt or a stream; a KV page is stored once "
             "for every snapshot that shares it), MiB; a request that starts with a snapshot's tokens resumes there (-1: auto, 1/16 of "

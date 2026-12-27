@@ -4,6 +4,8 @@
 #include "../src/std.h"
 #include "../src/common.h"
 #include "../src/cpu.h"
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -145,6 +147,50 @@ template <class Q>
 void gemm(int wt, const uint8_t* W, size_t ldw, const float* X, int M, int K, float* Y, int N, vector<uint8_t>& scratch, Q quantize) {
     const size_t lda = cpug::quantize(wt, X, M, K, scratch, quantize);
     run(wt, W, ldw, scratch.data(), lda, M, K, Y, N);
+}
+
+// fb::g_direct for this CPU: per format the limit that gains most over the row counts tried (the sum of their log time
+// ratios, a direct kernel handicapped by 5%), each time the fastest of 7 calls on this thread (zeros: it does not depend
+// on the values)
+inline void calibrate() {
+    constexpr int K = 1024, N = 1024;
+    const auto t0 = std::chrono::steady_clock::now();
+    string s;
+    for (int wt : { fb::T_Q2_K, fb::T_Q3_K, fb::T_MXFP4 }) {
+        const int at = act_type(wt, K);
+        const fb::Kernel* k = g_reg.pick(wt, at, 1, K);
+        if (!k || k->isa != fb::ISA_AVX512VNNI)
+            continue;
+
+        const size_t ldw = row_bytes(wt, K), lda = row_bytes(at, K);
+        vector<uint8_t> w(ldw * N + 64), a(lda * 64 + 64);
+        vector<float> y((size_t)64 * N);
+        int& lim = fb::g_direct.n[wt];
+        int best = 0;
+        double gain = 0, top = 0;
+        for (int M : { 1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64 }) {
+            if (wt == fb::T_MXFP4 && M > 5)   // its direct kernel's most
+                break;
+
+            double t[2] = { 1e30, 1e30 };   // packed, direct
+            for (int r = 0; r < 14; r++) {
+                lim = r % 2 ? M : 0;
+                const auto b = std::chrono::steady_clock::now();
+                run(wt, w.data(), ldw, a.data(), lda, M, K, y.data(), N);
+                t[r % 2] = std::min(t[r % 2], std::chrono::duration<double>(std::chrono::steady_clock::now() - b).count());
+            }
+            gain += std::log(.95 * t[0] / t[1]);
+            if (gain > top)
+                top = gain, best = M;
+        }
+
+        lim = best;
+        s += string(s.empty() ? "" : ", ") + fb::kTypes[wt].name + " " + to_string(best);
+    }
+
+    if (!s.empty())
+        printf("cpu: direct kernels up to so many rows: %s (measured in %.0f ms)\n", s.c_str(),
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
 }
 
 }   // namespace cpug

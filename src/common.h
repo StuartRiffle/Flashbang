@@ -139,6 +139,18 @@ int reg_amx(Kernel* out);
 // fp16 -> fp32 table for ISAs without F16C; filled at startup
 inline float g_f16[65536];
 
+// per weight format: the most rows its direct AVX-512 VNNI kernel takes, the packed path more. The defaults are no slower
+// than packed on Zen 4 and Zen 5; the engine measures its own (rt/cpugemm.h, calibrate)
+struct DirectRows {
+    int n[T_COUNT] = {};
+    constexpr DirectRows() {
+        n[T_Q2_K] = 16;
+        n[T_Q3_K] = 8;
+        n[T_MXFP4] = 5;
+    }
+};
+inline DirectRows g_direct;
+
 // constexpr lookup tables
 template <int N> struct U64Table {
     uint64_t v[N];

@@ -564,6 +564,7 @@ export function settings() {
       ["io_workers", "IO workers", workers, "Threads that read the model, expert bundles and n-gram rows. Auto: as many as the CPU workers."],
       ["cpu_domains", "CPU domains", (it) => seg(it, [["numa", "NUMA nodes"], ["l3", "L3 caches"], ["one", "One"]]),
         "Groups the CPU experts and their RAM caches by NUMA node, by L3 cache (a Ryzen's CCDs), or as one."],
+      ["cpu_calibrate", "Time CPU kernels", toggle, "Times the CPU's expert kernels at the start and uses the fastest for each amount of work (AVX-512 VNNI CPUs only)."],
       ["direct_io", "Direct IO", toggle, "Reads the model and snapshot files past the OS file cache, so only Flashbang's own caches hold them in RAM."],
     ]],
     ["Prompt cache", "disk", [

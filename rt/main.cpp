@@ -1072,6 +1072,9 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cfg.b("cpu_calibrate"))
+        cpug::calibrate();
+
     string own;   // the section's settings in force
     for (auto& [k, v] : cfg.per[cfg.model])
         if (cfg.find(k)->src == "model")

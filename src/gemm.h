@@ -1290,16 +1290,12 @@ template <class W> void drive_qk_vnni(const GemmArgs& g) {
 template <class W, class A> void gemm_i8(const GemmArgs& g) {
     const int M = g.m1 - g.m0;
 #if FB_ISA == FB_AVX512VNNI
-    // measured on Zen 4 and Zen 5: direct is faster up to 16 rows in Q2_K and 8 in Q3_K on both; at 32 rows Zen 4 still
-    // gains up to a quarter, Zen 5 loses 20 to 78%
     if constexpr ((W::id == T_Q2_K || W::id == T_Q3_K) && A::id == T_Q8_K)
-        if (M > 0 && M <= (W::id == T_Q2_K ? 16 : 8) && g.K % 256 == 0 && g.nb % 4 == 0 && g.nb <= 256)
+        if (M > 0 && M <= g_direct.n[W::id] && g.K % 256 == 0 && g.nb % 4 == 0 && g.nb <= 256)
             return drive_qk_vnni<W>(g);
 
-    // measured on Zen 4, Zen 5 and Emerald Rapids: direct takes half the packed path's time for 1 or 2 rows, as long for
-    // 5, and up to 3.5 times as long for 64
-    if constexpr (W::id == T_MXFP4 && A::id == T_Q8_0) {
-        if (M > 0 && M <= 5 && g.K % 128 == 0 && g.nb % 8 == 0)
+    if constexpr (W::id == T_MXFP4 && A::id == T_Q8_0) {   // (its buffers hold 5 rows)
+        if (M > 0 && M <= 5 && M <= g_direct.n[W::id] && g.K % 128 == 0 && g.nb % 8 == 0)
             return drive_mxfp4_vnni(g);
     }
 #endif

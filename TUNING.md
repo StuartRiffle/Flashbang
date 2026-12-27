@@ -39,7 +39,7 @@ tool\checks.bat                                    unit checks (C++, CUDA, JS); 
 
   ```
   copy %USERPROFILE%\.cache\flashbang\models\expert-stats.bin stats-a.bin      (a fresh copy for every run: runs update it)
-  --stats stats-a.bin --promote 0 --preload wait --expert-mib 12000,12000 --split <fixed>
+  --stats stats-a.bin --promote 0 --preload wait --cpu-calibrate 0 --expert-mib 12000,12000 --split <fixed>
   --mode test | --incr 1 | --batch 5 | --mode bench --streams 1|4 --gen 64
   ```
 
@@ -611,7 +611,9 @@ range for that op; GPU counters need administrator rights or the driver's "allow
 ### 4.3 CPU kernels
 
 - The CPU experts run fbop's int8 kernels (`src/`) through `rt/cpugemm.h`. `FB_CPU_ISA=avx2|avx512|avx512-vnni`
-  caps the selection for comparisons; `FB_CPU_DISPATCH=rows` uses AVX2 for small calls on VNNI CPUs.
+  caps the selection for comparisons; `FB_CPU_DISPATCH=rows` uses AVX2 for small calls on VNNI CPUs. On AVX-512 VNNI the
+  startup line `cpu: direct kernels up to so many rows` has the row counts measured for this CPU; they can differ between
+  starts and the kernels round differently, so bit-identical comparisons need `--cpu-calibrate 0`.
 - `src\fbop.exe` (`src\build.bat`) verifies and times every kernel per format and ISA; QFN's expert shapes are gate/up
   `-n 640 -k 2560` and down `-n 2560 -k 640` at 1-16 rows. `fbop --profile 2 ...` writes a sampling profile with
   annotated disassembly to `prof\<kernel>.txt`.
