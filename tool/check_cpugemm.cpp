@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
         for (Shape sh : { Shape{ "up_768x4096", 768, 4096 }, Shape{ "down_4096x768", 4096, 768 } }) {
             for (Type wt : { T_MXFP4, T_Q2_K, T_Q3_K, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ3_XXS, T_IQ3_S }) {
                 const Type at = (Type)cpug::act_type(wt, sh.K);
-                for (int M : { 1, 2, 4, 8, 16, 64 }) {
+                for (int M : { 1, 2, 4, 8, 16, 32, 64 }) {
                     Problem p(M, sh.N, sh.K);
                     const auto& W = p.weights(wt);
                     p.acts(at);

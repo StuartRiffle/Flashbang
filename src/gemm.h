@@ -1290,9 +1290,10 @@ template <class W> void drive_qk_vnni(const GemmArgs& g) {
 template <class W, class A> void gemm_i8(const GemmArgs& g) {
     const int M = g.m1 - g.m0;
 #if FB_ISA == FB_AVX512VNNI
-    // measured on Zen 4: direct pays up to at least 64 rows in Q2_K; in Q3_K up to 32, the packed path is as fast from about 40
+    // measured on Zen 4 and Zen 5: direct is faster up to 16 rows in Q2_K and 8 in Q3_K on both; at 32 rows Zen 4 still
+    // gains up to a quarter, Zen 5 loses 20 to 78%
     if constexpr ((W::id == T_Q2_K || W::id == T_Q3_K) && A::id == T_Q8_K)
-        if (M > 0 && M <= (W::id == T_Q2_K ? 64 : 32) && g.K % 256 == 0 && g.nb % 4 == 0 && g.nb <= 256)
+        if (M > 0 && M <= (W::id == T_Q2_K ? 16 : 8) && g.K % 256 == 0 && g.nb % 4 == 0 && g.nb <= 256)
             return drive_qk_vnni<W>(g);
 
     // measured on Zen 4, Zen 5 and Emerald Rapids: direct takes half the packed path's time for 1 or 2 rows, as long for
