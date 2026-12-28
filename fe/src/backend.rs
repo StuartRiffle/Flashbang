@@ -78,6 +78,10 @@ pub struct State {
     browsers: HashMap<u32, Browser>,
     pub recording: Option<Recording>,
     pub missed: u64,
+    pub log: crate::observe::Log,
+    pub free: BTreeMap<u64, u64>, // by GPU: the VRAM free for an engine, as the last one that ran there found it
+    pub pace: BTreeMap<u64, u64>, // by GPU: a layer's time in ns, as the last start on several GPUs measured it
+    pub beat: Option<Instant>, // the engine's last stats: its conductor sends them, so a hung engine sends none
 }
 
 pub struct Recording {
@@ -171,6 +175,11 @@ impl State {
         Backend::broadcast(self, &Record::json(ipc::DRAW, &json!({"id":id, key:value})));
     }
 
+    // text or images on the way
+    pub fn busy(&self) -> bool {
+        !self.requests.is_empty() || !self.canvases.is_empty()
+    }
+
     // the images being made and waiting
     pub fn drawing(&self) -> usize {
         self.canvases.len()
@@ -229,8 +238,8 @@ impl Backend {
             sets: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
         });
+        session.memory.watch(true); // (events for the Log, browsers or not)
         self.lock().session = Some(session.clone());
-        self.watch();
         let backend = self.clone();
         let reader_session = session.clone();
         std::thread::Builder::new()
@@ -300,6 +309,7 @@ impl Backend {
             let _ = canvas.sender.send(Shot::Failed("Backend disconnected during generation".into()));
         }
         state.meta = None;
+        state.beat = None;
         state.frames.retain(|kind, _| *kind == ipc::SYS);
         state.seqs.clear();
         state.waiting.clear();
@@ -398,15 +408,28 @@ impl Backend {
             return;
         }
         if record.kind == ipc::EVENTS {
+            state.log.events(&record.body);
             if let Some(rec) = &mut state.recording {
                 rec.events.push(record.body.clone());
             }
         } else if let Ok(value) = serde_json::from_slice::<Value>(&record.body) {
             match record.kind {
                 ipc::HELLO => {
+                    state.log.hello(&value);
+                    for d in value["memory"]["devices"].as_array().into_iter().flatten() {
+                        if let (Some(gpu), Some(free)) = (d["gpu"].as_u64(), d["available"].as_u64()) {
+                            state.free.insert(gpu, free);
+                        }
+                    }
+                    let gpus = value["memory"]["devices"].as_array().into_iter().flatten().filter_map(|d| d["gpu"].as_u64());
+                    for (gpu, ns) in gpus.zip(value["layer_ns"].as_array().into_iter().flatten().filter_map(|n| n.as_u64())) {
+                        state.pace.insert(gpu, ns);
+                    }
                     state.meta = Some(value);
                 }
+                ipc::STATS => state.log.stats(&value),
                 ipc::STEP => {
+                    state.log.step();
                     if let Some(rec) = &mut state.recording {
                         rec.steps.push(value.clone());
                     }
@@ -442,7 +465,9 @@ impl Backend {
                             state.waiting.remove(&id);
                         }
                         "done" => {
-                            state.seqs.remove(&id);
+                            if let Some(seq) = state.seqs.remove(&id) {
+                                state.log.done(&seq, &value);
+                            }
                         }
                         "park" | "resume" => {
                             if let Some(seq) = state.seqs.get_mut(&id) {
@@ -472,6 +497,9 @@ impl Backend {
         ) {
             state.frames.insert(record.kind, record.clone());
         }
+        if record.kind == ipc::STATS {
+            state.beat = Some(Instant::now());
+        }
         Self::broadcast(&mut state, &record);
     }
 
@@ -489,11 +517,6 @@ impl Backend {
                 true
             }
         });
-        if let Some(session) = &state.session {
-            session
-                .memory
-                .watch(!state.browsers.is_empty() || state.recording.is_some());
-        }
     }
 
     // the settings while no engine runs (Engine::offline), as the engine's own frame
@@ -506,6 +529,7 @@ impl Backend {
 
     pub fn system(&self, value: Value) {
         let mut state = self.lock();
+        state.log.machine(&value);
         let record = Record::json(ipc::SYS, &value);
         state.frames.insert(ipc::SYS, record.clone());
         Self::broadcast(&mut state, &record);
@@ -531,14 +555,6 @@ impl Backend {
         }
     }
 
-    pub fn watch(&self) {
-        let state = self.lock();
-        if let Some(session) = &state.session {
-            session
-                .memory
-                .watch(!state.browsers.is_empty() || state.recording.is_some());
-        }
-    }
     pub fn watched(&self) -> bool {
         !self.lock().browsers.is_empty()
     }
@@ -585,7 +601,6 @@ impl Backend {
             },
         );
         drop(state);
-        self.watch();
         Subscription {
             id,
             replay,
@@ -595,7 +610,6 @@ impl Backend {
     }
     pub fn unsubscribe(&self, id: u32) {
         self.lock().browsers.remove(&id);
-        self.watch();
     }
 
     pub fn submit(

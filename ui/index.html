@@ -321,6 +321,9 @@ button.primary { background: var(--accent); color: #fff; border-color: var(--acc
 .set-stopped .set-undo { color: var(--text-primary); }
 .set-stopped .set-undo button { margin-left: 6px; }
 .set-pending { margin-top: 10px; padding: 7px 12px; border-radius: 7px; color: var(--warning); background: rgba(250, 178, 25, 0.08); border: 1px solid rgba(250, 178, 25, 0.3); }
+.tune { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 7px; color: var(--warning); background: rgba(250, 178, 25, 0.08); border: 1px solid rgba(250, 178, 25, 0.3); }
+.tune[hidden] { display: none; }
+.tune-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .set-now { color: var(--text-muted); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
 .set-warn { color: var(--warning); font-size: 12px; text-align: right; line-height: 1.4; }
 .set-more { margin-bottom: 14px; }
@@ -573,6 +576,9 @@ input[type=range] { width: 100%; padding: 0; border: 0; background: none; accent
 .chat-opts[hidden] { display: none; }
 .chat-opts label { color: var(--text-secondary); }
 .chat-opts .seg { justify-self: start; }
+.chat-tune { display: flex; align-items: center; gap: 10px; }
+.cm-calls { display: grid; gap: 4px; }
+.cm-calls[hidden] { display: none; }
 textarea { background: var(--surface-3); color: var(--text-primary); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font: inherit; line-height: 1.45; resize: vertical; }
 textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
 .chat-log { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 18px 8px; display: flex; flex-direction: column; gap: 14px; }
@@ -709,6 +715,7 @@ textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
     <div class="foot" id="navfoot"></div>
   </nav>
   <main id="main">
+    <div id="trial" class="tune" role="status" hidden></div>
     <section class="page" data-page="dashboard">
       <div class="dash">
         <div class="card dash-tl">

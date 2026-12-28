@@ -64,12 +64,17 @@ pub fn set(key: &str, value: Value) -> std::io::Result<()> {
     } else {
         map.insert(key.into(), value);
     }
-    // the file first, whole or not at all: the settings in force are the ones it has
-    let (file, part) = (data().join("desktop.json"), data().join("desktop.json.part"));
-    std::fs::write(&part, serde_json::to_vec_pretty(&map)?)?;
-    std::fs::rename(part, file)?;
+    // the file first: the settings in force are the ones it has
+    write("desktop.json", &serde_json::to_string_pretty(&map)?)?;
     *s = Some(map);
     Ok(())
+}
+
+// a file of the data folder, whole or not at all
+pub fn write(name: &str, text: &str) -> std::io::Result<()> {
+    let part = data().join(format!("{name}.part"));
+    std::fs::write(&part, text)?;
+    std::fs::rename(part, data().join(name))
 }
 
 pub const PORT: u16 = 11434;

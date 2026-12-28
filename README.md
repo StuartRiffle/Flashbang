@@ -26,6 +26,7 @@ On Windows, the server is an app that runs in the system tray. The dashboard and
 - N-gram SSD streaming and DRAM caching
 - Demand-loading of experts, adaptive cache
 - One-click abliteration for all models
+- Tuning API for AI agents, with trials that undo themselves; the loaded model can tune its own engine
 - Optional tail-skip if you're that kind of person
 - Prototype residual stream visualization
 - Runs models larger than memory
@@ -163,6 +164,7 @@ The engine also builds on Linux with CUDA 12 (`rt/build.sh`), and the front end 
 - [RUNTIME.md](RUNTIME.md) describes how the engine works: the models' forward passes, jobs and scheduling, memory,
   snapshots, kernels and the front end.
 - [TUNING.md](TUNING.md) covers measuring and profiling, and changing kernels safely.
+- [TUNE.md](TUNE.md) is for AI agents that set up or tune an installation; a running Flashbang serves it at `/tune`.
 - [CHANGELOG.md](CHANGELOG.md) lists what changed in each release.
 - [cuda/README.md](cuda/README.md) and [src/README.md](src/README.md) document the two kernel libraries.
 - [AGENTS.md](AGENTS.md) has notes for coding agents working on this repository.

@@ -4,6 +4,22 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
+## [Unreleased]
+
+### Added
+
+- **Trials of settings over the API** (`/tune/trial`, `/tune/keep`, `/tune/revert`, `/tune/history`, `/tune/settings`): an agent
+  can try other settings or another model, and unless it keeps them the engine goes back to what ran before: when it does not
+  start, crashes, hangs, or nobody keeps them in time. `flashbang.yaml` changes only when they are kept. Requests wait while the
+  engine starts again, so the agent can be the loaded model itself. The dashboard shows a trial with Keep and Revert, and Undo
+  for a kept one.
+- **What an agent needs to tune an installation**: a guide at `/tune` (TUNE.md), the machine and what runs (`/tune/status`), what
+  the engine did of late as numbers (`/tune/observe`) or as a timeline in text (`/tune/timeline`), a speed test that waits for its
+  result (`/tune/measure`), and what other settings would take without starting them (`/tune/plan`).
+- **Tuning on the Chat page** (Options): the loaded model gets these as tools and can tune the engine it runs on.
+- **An engine that crashes is started again** by itself: as it was, then with the settings that last worked; after three crashes
+  in ten minutes it stays stopped.
+
 ## [0.18.3] - 2026-12-25
 
 ### Changed

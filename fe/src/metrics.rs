@@ -7,13 +7,23 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
-pub async fn run(backend: Arc<Backend>) {
+// what a process has read so far, bytes
+pub fn bytes_read(pid: u32) -> u64 {
+    let (mut system, pid) = (System::new(), Pid::from_u32(pid));
+    system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    system.process(pid).map(|p| p.disk_usage().total_read_bytes).unwrap_or(0)
+}
+
+pub async fn run(backend: Arc<Backend>, tune: Arc<crate::tune::Tune>) {
     let mut system = System::new();
     let nvml = Nvml::init().ok();
     let mut clock = tokio::time::interval(Duration::from_millis(250));
+    let mut ticks = 0u32;
     loop {
         clock.tick().await;
-        if !backend.watched() {
+        // every 250 ms for a browser, every second while an agent tunes
+        ticks += 1;
+        if !backend.watched() && !(ticks % 4 == 0 && tune.called()) {
             continue;
         }
         let engine = backend.lock().engine.clone();
@@ -47,8 +57,8 @@ pub async fn run(backend: Arc<Backend>) {
         let missed = backend.lock().missed;
         backend.system(json!({"t":crate::unix_nanos() as f64 / 1e9, "cpu":system.global_cpu_usage(), "cores":cores,
             "ram_used":system.total_memory()-system.available_memory(),"ram_total":system.total_memory(),"gpus":gpus,
-            "proc_cpu":process.map(|p| p.cpu_usage() / cores as f32).unwrap_or(0.),"proc_rss":process.map(|p| p.memory()).unwrap_or(0),
+            "proc_cpu":process.map(|p| p.cpu_usage() / cores as f32).unwrap_or(0.),"proc_read":process.map(|p| p.disk_usage().total_read_bytes).unwrap_or(0),"proc_rss":process.map(|p| p.memory()).unwrap_or(0),
             "frontend_rss":system.process(frontend).map(|p| p.memory()).unwrap_or(0),
-            "backend":backend.up().is_ok(),"engine":engine,"stories":backend.stories.lock().unwrap().is_some(),"telemetry_missed":missed}));
+            "backend":backend.up().is_ok(),"engine":engine,"trial":tune.json(),"stories":backend.stories.lock().unwrap().is_some(),"telemetry_missed":missed}));
     }
 }

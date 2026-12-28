@@ -1354,8 +1354,54 @@ tokens.
   changed. The front end remembers the settings in force while a model last ran (a restart setting keeps its old
   value until the restart); when that model stops with an error, they list what differs now and offer to put it back
   and restart (`/restart` with `{"undo":true}`).
+- **Trials** (`fe/src/tune.rs`): other settings, or other packages, tried on the engine and taken back unless someone
+  keeps them; for an agent that tunes the installation, which may be the loaded model itself. A trial's settings go to
+  the engine as arguments after the file's, which it never saves: until they are kept `flashbang.yaml` is as it was,
+  whatever ends the trial. One at a time:
+  - `POST /tune/trial` takes `set` (settings by key), `model` and `image` (a package's key, null for none; left out: as
+    now), `why` (shown on the dashboard), `lease` (seconds, 600; 60 to 3600) and `wait` (seconds to wait for the
+    outcome, 100; past it the trial goes on, and `GET /tune/trial?wait=` waits further). Only the settings of
+    `GET /tune/settings` can be set, those that change what the model writes only with `allow_output_changes`; the
+    engine's `--mode settings` reads the values first. With a trial open, `replace` (its id) puts the new one in its
+    place, with the same way back.
+  - States: `draining` (replies on the way get 60 s, then the trial is `refused`, or with `interrupt` cuts them off),
+    `starting` (the engine starts and must write a short test reply, and draw a small picture with an image model),
+    `open`, then `kept`, `reverted` or `superseded` (someone loaded, unloaded or restarted by hand, which ends a trial).
+    A start fails when the engine exits, makes no progress for 300 s (its phase, its log and the bytes it read stand
+    still), does not answer the test in 180 s, or comes up with less context than the longest chat prompt of the last
+    10 minutes and 4096 tokens (at most the context before; `short_context` allows it, and a `context` set that small is
+    refused at once). An open trial fails when the engine exits, or sends no stats for 120 s. `failure` has the stage,
+    the engine's phase and reason, and the last 30 lines of its log; `next` says what to do now (small models take an
+    open trial for a saved one).
+  - `POST /tune/keep` saves an open trial's settings (the engine's `set` frame, then the file is read back);
+    `/tune/revert` takes it back, or the last kept one: the file gets its old values and the engine starts again. Both
+    take `id` (none: the trial there is) and `wait`. Without either the trial is taken back when its lease ends; a
+    call to `/tune/*` (but the guide and the history) renews that.
+  - Going back tries what ran before, then the settings and packages in `known-good.json` (written when an engine has
+    run for a minute outside a trial, and when a trial is kept), then the model alone with every tunable setting at its
+    default and `vision` off; `restored` names the one that runs. The last two are not saved either (`unsaved`) until
+    `/tune/keep`. If the engine was not running before the trial it is left stopped.
+  - While the engine changes, requests to `/v1/*`, `/props` and `/infill` wait, a streamed one with an SSE comment every
+    10 s, so a client whose tool call started the trial goes on with its next request, on whichever model then runs.
+    Replies on the way when an engine crashes fail.
+  - An engine that had been ready and exits outside a trial is started again: as it was, after a second crash within ten
+    minutes with what `known-good.json` has (else the careful settings), and after a third it stays stopped. Requests wait
+    meanwhile. It shows as a trial with `crash`, in the history too. One that exits while it starts stays stopped.
+  - `GET /tune/history` lists the last 200 trials (`tune-history.jsonl`); one the app's end cut off
+    (`tune-trial.json` was still there) is `interrupted`.
+- **What an agent sees** (`fe/src/tune.rs`, `fe/src/observe.rs`): `GET /tune` is `TUNE.md`, the guide, built into the
+  executable. `/tune/status` has the machine, the packages installed, what the automatic settings came to and the settings
+  not at their defaults. `/tune/observe?seconds=` (5 to 300, 60) sums up the telemetry of the last seconds: speed, the lanes' busy
+  shares by job kind, VRAM by use, misses and residency by layer, the caches, the requests, a history by the second,
+  and `notes`, what stands out. The front end adds telemetry up by the second as it arrives (`Log`), so the engine sends
+  its events whether or not a browser watches; machine metrics are sampled once a second for ten minutes after an
+  agent's call. `/tune/timeline` is a snapshot's overview, a character per 5 ms (`test=true`: of a test query).
+  `POST /tune/measure` runs the speed test and waits for it. `POST /tune/plan` takes a trial's `set`, `model` and
+  `image` and answers with what a start would take, from the engine's `--mode plan`: serve's sizes computed without
+  a GPU, given each one's free VRAM (`--free-mib`, as the last engine found it) and its speed (`--layer-ns`, the
+  hello's `layer_ns`; without them `split_estimated`: by their SMs).
 - **Folders** (`fe/src/paths.rs`): the install folder (the executables; `rt/` beside the front end), the data folder
-  (`flashbang.yaml`, `desktop.json` with the front end's own settings, logs in `local/flashbang/`) and the models
+  (`flashbang.yaml`, `desktop.json` with the front end's own settings, the trials' records, logs in `local/flashbang/`) and the models
   folder. A checkout of the repository is its own install and data folder; an installed app keeps its data in
   `%LOCALAPPDATA%\Flashbang`, which updates and uninstalls leave alone. The models folder is `models_dir`, else
   `FLASHBANG_MODEL_PATH`, else `.cache/flashbang/models` in the home folder (the engine looks there for a `model`
@@ -1464,7 +1510,7 @@ tokens.
   carry the reasoning as `reasoning_text`, and as `encrypted_content` when `include` asks, base64 and not secret,
   read back from a later request's input), `/v1/completions` (with
   `suffix`: fill-in-the-middle), `/infill` (llama.cpp), `/v1/models`, `/health`; control: `/engine`, `/settings`,
-  `/server`, `/restart`, `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI),
+  `/server`, `/restart`, `/tune` and `/tune/*` (above), `/snapshot`, `/heap`, `/tensor`, `/test`, `/speed-test`, `/ws` (telemetry for the UI),
   `/chats` (saved chats, above), `/loras`, `/loras/about` and `/loras/search` (above), `/chat/tokens` (a chat
   request's prompt tokens, its images' included, and the context: the Chat page's meter); any other path is a JSON 404
   naming it. No grammar constraints, logprobs or `n > 1`. `/v1/models` lists the loaded package's name and
@@ -1541,7 +1587,8 @@ tokens.
   Civitai's, the most downloaded first and a search, as a list or with pictures (`ui/loras.js`: descriptions from
   there become a few kinds of DOM nodes, never HTML, with http(s) links only; pictures come straight from its server);
   then the loaded one's settings), Tensors (tensor viewer), Chat (below), Settings (the machine's and the server's,
-  section 10). While settings wait for a restart, or the engine stopped, the header has Restart engine
+  section 10). A trial shows on top of every page (`ui/tune.js`): what it changes and why, with Keep and Revert, then how
+  it ended, with Undo for a kept one; an engine that crashed and was started again shows there too. While settings wait for a restart, or the engine stopped, the header has Restart engine
   on every page; it also has Loop story (`/test` with `{"stories":true}`, or false: stories about cats back to back,
   each in another of the scenes in `fe/src/stories.txt`, run by the front end until it is turned off, whichever pages
   are open), Test query (the next of the 40 in `fe/src/queries.txt`, each with
@@ -1550,8 +1597,8 @@ tokens.
   scene and style drawn by lot). During startup the conductor keeps the telemetry going while a helper thread runs the
   long phases (`expert_preload_all`'s reads, a span per expert on the IO rows; building the stages), so the timeline
   moves. Telemetry arrives batched over `/ws?batch=1`; a browser that connects gets the latest machine metrics, hello,
-  memory report, stats and settings, in that order (the metrics are sampled only while a browser watches, so they can be
-  the oldest).
+  memory report, stats and settings, in that order (the metrics are sampled only while a browser watches or an agent
+  tunes, so they can be the oldest).
 - **Chat page** (`ui/chat.js`, `ui/markdown.js`): a conversation with the loaded model over `/v1/chat/completions`
   (streamed; Stop drops the request, which cancels it), for quick questions and to see that a model works. Each chat
   has its own system prompt, reasoning effort and temperature. Attachments, by the button, pasting or dropping: PNG,
@@ -1567,7 +1614,9 @@ tokens.
   call to `/v1/images/generations` (its prompt with the first trigger word of each LoRA in use that it has none of),
   shows the steps and previews, then the picture, and tells the model for its next message, up to 4 rounds a reply. In
   later requests a picture is its tool call, or a line of text while no image model is loaded. An image model alone
-  draws each message as it is written.
+  draws each message as it is written. With Tuning on in a chat's options the requests carry the tuning API as tools instead
+  (`ui/tune-tools.js`: `tune_status`, `tune_observe`, `tune_trial` ..) and its guide as the system prompt, up to 30 rounds
+  a reply; each call is a line that opens to what was asked and answered.
 - **Tray** (`fe/src/desktop/windows.rs`, Windows): a menu that loads the installed packages that have loaded here
   before (`loaded` in `desktop.json`, kept when one first gets ready), unloads either kind, and opens the dashboard's
   Model page for the others (and an update when there is one), and a status window with the last 10 s of tokens / s,
@@ -1581,7 +1630,8 @@ tokens.
 
 Defaults, then `flashbang.yaml` (data folder; written with every default commented out on the first run), then
 the running model's section of it, then `--<key> <value>`. The UI changes them through `set` frames (with no engine
-running, through the engine executable's `--mode settings`, section 9) and every change is saved to the file; a
+running, through the engine executable's `--mode settings`, section 9) and every change is saved to the file (one to
+the value an argument gave too); a
 setting at its default, the model's own (`model/*.h`) included, stays commented out. Classes:
 **live** (next step), **drain** (rebuilds memory with nothing in flight, see 6.4), **restart** (the front end
 restarts the engine; one changed back no longer waits for it). Every setting's help text is in the table in

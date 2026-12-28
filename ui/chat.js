@@ -4,11 +4,12 @@
 // context, as the front end counts it (/chat/tokens: the template's prompt, images included), plus the reply's tokens
 // while it streams. With an image model loaded the model has a tool, generate_image: the page draws what it calls for
 // (/v1/images/generations), shows it under the message, and lets the model go on. An image model alone draws each message
-// as it is written. With chat history on (Settings, Storage; off by default) every chat is saved as a JSON file with its
+// as it is written. With Tuning on (Options) the model has the tuning tools instead (tune-tools.js). With chat history on (Settings, Storage; off by default) every chat is saved as a JSON file with its
 // attachments and pictures inside (/chats), and the list beside it resumes or deletes them; off, a chat lasts as long as
 // the page.
 import { st, fmtBytes } from "./state.js";
 import { markdown, build } from "./markdown.js";
+import { TUNE_TOOLS, readGuide, runTune, tuneLine, tunePrompt } from "./tune-tools.js";
 
 const el = (tag, cls, text) => {
   const e = document.createElement(tag);
@@ -21,7 +22,7 @@ const IMAGES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp
 const IMAGE_URL = /^data:image\/(png|jpeg|gif|webp|bmp);base64,[A-Za-z0-9+/=]+$/;
 const MAX_IMAGE = 20 << 20, MAX_TEXT = 1 << 20;
 const EFFORTS = [["", "Default"], ["none", "None"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]];
-const ROUNDS = 4;   // of pictures and what the model says to them, a reply
+const ROUNDS = 4, TUNE_ROUNDS = 30;   // of pictures (tuning calls) and what the model says to them, a reply
 const SHAPES = { square: 1, landscape: 3 / 2, portrait: 2 / 3, wide: 16 / 9, tall: 9 / 16 };   // width over height
 const TOOLS = [{ type: "function", function: {
   name: "generate_image",
@@ -140,24 +141,26 @@ function normalize(j) {
     const out = { role: m.role, content: str(m.content), time: num(m.time) };
     if (m.role === "user") out.attachments = (Array.isArray(m.attachments) ? m.attachments : []).map(att).filter(Boolean);
     if (m.role === "assistant" && Array.isArray(m.pictures) && m.pictures.length) out.pictures = m.pictures.map(pic);
+    const calls = (Array.isArray(m.calls) ? m.calls : []).map((c) => ({ id: str(c?.id) || newId(), name: str(c?.name), args: str(c?.args) || "{}", result: str(c?.result) || "stopped" }));
+    if (m.role === "assistant" && calls.length) out.calls = calls;
     for (const k of ["reasoning", "error", "model", "finish"]) if (str(m[k])) out[k] = m[k];
     if (m.usage) out.usage = { prompt: num(m.usage.prompt), completion: num(m.usage.completion), reasoning: num(m.usage.reasoning) };
     if (m.stats) out.stats = { first: num(m.stats.first), seconds: num(m.stats.seconds), thinking: num(m.stats.thinking) };
     return out;
   });
   return { version: 1, id: j.id, title: str(j.title), created: num(j.created) || Date.now(), updated: num(j.updated) || Date.now(), system: str(j.system),
-    reasoning: EFFORTS.some(([v]) => v === j.reasoning) ? j.reasoning : "", temperature: typeof j.temperature === "number" ? j.temperature : null, messages };
+    reasoning: EFFORTS.some(([v]) => v === j.reasoning) ? j.reasoning : "", temperature: typeof j.temperature === "number" ? j.temperature : null, tuning: j.tuning === true, messages };
 }
 
 export function chatView(host) {
   const fresh = (from) => ({ version: 1, id: newId(), title: "", created: Date.now(), updated: Date.now(),
-    system: from?.system ?? "", reasoning: from?.reasoning ?? "", temperature: from?.temperature ?? null, messages: [] });
+    system: from?.system ?? "", reasoning: from?.reasoning ?? "", temperature: from?.temperature ?? null, tuning: false, messages: [] });
   let chat = fresh(), stored = false;   // stored: the chat has a file (an emptied one is saved too)
   let drafts = [], busy = null;          // busy: { controller, m, shot } while a reply streams; shot: { p, done, view } the picture being drawn
   let history = { enabled: false, dir: "", chats: [] };
   let used = null, context = 0, countError = "", counting = 0, generated = 0;
   let note = null, noteTimer = 0, shownEngine = "", saving = Promise.resolve(), countTimer = 0;
-  const views = new WeakMap(), figures = new WeakMap();   // message, picture -> its elements while shown
+  const views = new WeakMap(), figures = new WeakMap(), folds = new WeakMap();   // message, picture, tuning call -> its elements while shown
 
   const engine = () => st.sys?.engine || {};
   const ready = () => engine().status === "ready";
@@ -199,6 +202,11 @@ export function chatView(host) {
   temp.placeholder = "Default";
   temp.setAttribute("aria-label", "Temperature");
   opts.append(el("label", "", "System prompt"), system, el("label", "", "Reasoning effort"), effort, el("label", "", "Temperature"), temp);
+  const tuneRow = el("div", "chat-tune"), tuneSwitch = el("button", "switch");
+  tuneSwitch.setAttribute("role", "switch");
+  tuneSwitch.setAttribute("aria-label", "Tuning");
+  tuneRow.append(tuneSwitch, el("span", "hint", "The model can look at its own engine and try other settings on it. What fails goes back by itself; what it keeps can be undone."));
+  opts.append(el("label", "", "Tuning"), tuneRow);
 
   const log = el("div", "chat-log");
   const compose = el("div", "chat-compose"), draftsBox = el("div", "chat-drafts"), box = el("div", "chat-input");
@@ -314,10 +322,15 @@ export function chatView(host) {
   // pictures in them as tool calls (without an image model as text: the model would go on writing calls)
   function apiMessages() {
     const out = [];
-    if (chat.system.trim()) out.push({ role: "system", content: chat.system });
+    const system = [chat.tuning ? tunePrompt() : "", chat.system.trim() && chat.system].filter(Boolean).join("\n\n");
+    if (system) out.push({ role: "system", content: system });
     for (const m of chat.messages) {
       if (m.role === "assistant") {
-        if (m.pictures && !draws()) {
+        if (m.calls) {
+          const calls = m.calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args } }));
+          out.push({ role: "assistant", content: m.content, ...(m.reasoning ? { reasoning_content: m.reasoning } : {}), tool_calls: calls });
+          for (const c of m.calls) out.push({ role: "tool", tool_call_id: c.id, content: c.result || "stopped" });
+        } else if (m.pictures && !draws()) {
           const line = (p) => `[${p.data ? "You drew a picture here, which the user saw" : "You tried to draw a picture here"}, with an image model that is not loaded any more: ${p.prompt}]`;
           out.push({ role: "assistant", content: [m.content, ...m.pictures.map(line)].filter(Boolean).join("\n\n") });
         } else if (m.pictures) {
@@ -340,7 +353,8 @@ export function chatView(host) {
     const r = { model: "local-model", messages };
     if (chat.reasoning) r.reasoning_effort = chat.reasoning;
     if (chat.temperature !== null) r.temperature = chat.temperature;
-    if (draws()) r.tools = TOOLS;
+    if (chat.tuning) r.tools = TUNE_TOOLS;
+    else if (draws()) r.tools = TOOLS;
     return r;
   }
 
@@ -359,7 +373,10 @@ export function chatView(host) {
     }
     note = null;
     const controller = new AbortController(), alone = !talks();
-    for (let round = 0, more = true; more && round < ROUNDS; round++) {
+    if (chat.tuning) {
+      try { await readGuide(); } catch { /* the request fails too, and says so */ }
+    }
+    for (let round = 0, more = true; more && round < (chat.tuning ? TUNE_ROUNDS : ROUNDS); round++) {
       const messages = apiMessages(), m = { role: "assistant", content: "", time: Date.now() };
       if (alone) m.pictures = [toDraw(chat.messages.findLast((x) => x.role === "user")?.content || "")];
       chat.messages.push(m);
@@ -375,7 +392,11 @@ export function chatView(host) {
         if (controller.signal.aborted) p.error = "stopped";
         else await draw(m, p, controller.signal);
       }
-      more = !alone && !!m.pictures && !controller.signal.aborted;
+      for (const c of m.calls || []) {
+        try { c.result = await runTune(c.name, c.args, controller.signal); } catch { c.result = "stopped"; }
+        paint(m);
+      }
+      more = !alone && !!(m.pictures || m.calls) && !controller.signal.aborted;
     }
     busy = null;
     generated = 0;
@@ -402,13 +423,14 @@ export function chatView(host) {
         else if (m.reasoning && (d.content || d.tool_calls)) thought ||= performance.now();
         if (d.content) m.content += d.content;
         for (const t of d.tool_calls || []) {
-          const call = (calls[t.index] ||= { id: t.id || newId(), args: "" });
+          const call = (calls[t.index] ||= { id: t.id || newId(), name: t.function?.name || "", args: "" });
           call.args += t.function?.arguments || "";
         }
         if (c?.finish_reason) m.finish = c.finish_reason;
         paint(m);
       }
-      if (calls.length) m.pictures = calls.map(({ id, args }) => {
+      if (chat.tuning && calls.length) m.calls = calls;
+      else if (calls.length) m.pictures = calls.map(({ id, args }) => {
         let a = {};
         try { a = JSON.parse(args); } catch { /* no prompt: refused */ }
         return toDraw(triggered(String(a?.prompt ?? "")), a?.shape, id);
@@ -441,10 +463,10 @@ export function chatView(host) {
     busy.shot = null;
   }
 
-  // the reply again: its last message and the rounds of pictures before it
+  // the reply again: its last message and the rounds of pictures or calls before it
   function regenerate(m) {
     if (busy) return;
-    if (m.role === "assistant") do chat.messages.pop(); while (chat.messages.at(-1)?.pictures);
+    if (m.role === "assistant") do chat.messages.pop(); while (chat.messages.at(-1)?.pictures || chat.messages.at(-1)?.calls);
     send(true);
   }
 
@@ -524,11 +546,21 @@ export function chatView(host) {
       b.onclick = () => { chat.reasoning = v; options(); recount(); save(); };
       return b;
     }));
-    optsBtn.classList.toggle("set", !!(chat.system.trim() || chat.reasoning || chat.temperature !== null));
+    tuneSwitch.classList.toggle("on", chat.tuning);
+    tuneSwitch.setAttribute("aria-checked", String(chat.tuning));
+    marked();
   }
+  const marked = () => optsBtn.classList.toggle("set", !!(chat.system.trim() || chat.reasoning || chat.temperature !== null || chat.tuning));
+  tuneSwitch.onclick = async () => {
+    chat.tuning = !chat.tuning;
+    options();
+    if (chat.tuning) await readGuide().catch(() => {});
+    recount();
+    save();
+  };
   system.oninput = () => {
     chat.system = system.value;
-    optsBtn.classList.toggle("set", !!(chat.system.trim() || chat.reasoning || chat.temperature !== null));
+    marked();
     clearTimeout(countTimer);
     countTimer = setTimeout(recount, 500);
   };
@@ -721,7 +753,8 @@ export function chatView(host) {
       v.md = el("div", "md");
       v.err = el("div", "cm-err");
       v.pics = el("div", "cm-pics");
-      v.body.append(v.think, v.md, v.pics, v.err);
+      v.calls = el("div", "cm-calls");
+      v.body.append(v.think, v.md, v.calls, v.pics, v.err);
     } else {
       v.md = el("div", "cm-text");
       v.body.append(v.md);
@@ -741,7 +774,7 @@ export function chatView(host) {
     } else {
       v.think.hidden = !m.reasoning;
       if (m.reasoning) {
-        const thinking = live && !m.content && !m.pictures;
+        const thinking = live && !m.content && !m.pictures && !m.calls;
         v.sum.textContent = thinking ? "Thinking…" : m.stats?.thinking ? `Thought for ${m.stats.thinking.toFixed(1)} s` : "Thoughts";
         v.thought.textContent = m.reasoning;
         if (!v.touched) v.think.open = thinking;
@@ -754,8 +787,11 @@ export function chatView(host) {
         pre.replaceWith(wrap);
         wrap.append(bar, pre);
       }
-      if (live && !m.content && !m.reasoning && !m.pictures) v.md.append(el("span", "cm-wait"));
+      if (live && !m.content && !m.reasoning && !m.pictures && !m.calls) v.md.append(el("span", "cm-wait"));
       v.md.hidden = !v.md.childNodes.length;
+      const lines = (m.calls || []).map(fold);
+      if (lines.some((f, i) => v.calls.childNodes[i] !== f)) v.calls.replaceChildren(...lines);
+      v.calls.hidden = !lines.length;
       const figs = (m.pictures || []).map(picture);
       if (figs.some((f, i) => v.pics.childNodes[i] !== f)) v.pics.replaceChildren(...figs);
       v.pics.hidden = !figs.length;
@@ -763,6 +799,21 @@ export function chatView(host) {
       v.err.textContent = m.error || "";
     }
     v.meta.replaceChildren(info(m), actions(m));
+  }
+
+  // a tuning call: a line that opens to what was asked and answered
+  function fold(c) {
+    let f = folds.get(c);
+    if (!f) {
+      f = { box: el("details", "cm-think"), sum: el("summary"), text: el("div", "tx") };
+      f.box.append(f.sum, f.text);
+      folds.set(c, f);
+    }
+    f.sum.textContent = tuneLine(c);
+    let result = c.result || "";
+    try { result = JSON.stringify(JSON.parse(result), null, 1); } catch { /* as it is */ }
+    f.text.textContent = `${c.args}\n\n${result}`;
+    return f.box;
   }
 
   // a picture with its prompt: an empty frame or the latest view while it is drawn
@@ -813,7 +864,7 @@ export function chatView(host) {
 
   function info(m) {
     const span = el("span", "cm-info"), parts = [];
-    if (busy?.m === m && !m.pictures) parts.push(generated ? `${generated} tokens…` : "waiting for the first token…");
+    if (busy?.m === m && !m.pictures && !m.calls) parts.push(generated ? `${generated} tokens…` : "waiting for the first token…");
     else if (m.role === "assistant") {
       const u = m.usage, s = m.stats;
       if (m.model) parts.push(m.model);
