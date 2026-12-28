@@ -23,6 +23,9 @@ rt/fbref
 fe/target/
 fe/flashbang-desktop
 /desktop.json
+/known-good.json
+/tune-trial.json
+/tune-history.jsonl
 /chats/
 /catalog.json
 dist/

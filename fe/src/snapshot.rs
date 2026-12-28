@@ -6,12 +6,13 @@ use crate::{
 use serde_json::{Value, json};
 use std::{fmt::Write, path::Path, sync::Arc, time::Duration};
 
-pub async fn capture(backend: &Arc<Backend>, root: &Path) -> Result<Value> {
+// a second of telemetry as csv's text, and its events
+async fn record(backend: &Arc<Backend>) -> Result<(String, usize)> {
     let (session, meta) = backend.up()?;
     {
         let mut state = backend.lock();
         if state.recording.is_some() {
-            return Ok(json!({"error":"a snapshot is already recording"}));
+            return Err(ApiError::bad("a snapshot is already recording", ""));
         }
         state.recording = Some(Recording {
             meta,
@@ -19,7 +20,6 @@ pub async fn capture(backend: &Arc<Backend>, root: &Path) -> Result<Value> {
             steps: Vec::new(),
         });
     }
-    backend.watch();
     tokio::time::sleep(Duration::from_millis(1150)).await;
     let (recording, stats, valid) = {
         let mut state = backend.lock();
@@ -35,14 +35,27 @@ pub async fn capture(backend: &Arc<Backend>, root: &Path) -> Result<Value> {
                 .is_some_and(|s| Arc::ptr_eq(s, &session)),
         )
     };
-    backend.watch();
     if !valid {
-        return Ok(json!({"error":"backend disconnected during snapshot"}));
+        return Err(ApiError::unavailable("backend disconnected during snapshot"));
     }
     if recording.events.is_empty() {
-        return Ok(json!({"error":"no events (is the backend idle?)"}));
+        return Err(ApiError::bad("no events (is the backend idle?)", ""));
     }
-    let (text, count) = csv(&recording, stats.as_ref());
+    Ok(csv(&recording, stats.as_ref()))
+}
+
+// the lanes of a second that did something, 5 ms a character
+pub async fn overview(backend: &Arc<Backend>) -> Result<String> {
+    let (text, _) = record(backend).await?;
+    let key = "# E embed, N I n-grams, G A mixers, R route, X experts, C combine, H head, M copy, L load, P plan, S step, V vision, ? other\n";
+    Ok(key.to_owned() + &text.lines().filter(|l| l.starts_with("# ") && !l.starts_with("# stats") && !l.ends_with(&".".repeat(200))).map(|l| format!("{l}\n")).collect::<String>())
+}
+
+pub async fn capture(backend: &Arc<Backend>, root: &Path) -> Result<Value> {
+    let (text, count) = match record(backend).await {
+        Ok(r) => r,
+        Err(e) => return Ok(json!({"error":e.message})),
+    };
     let path = root
         .join("snap")
         .join(format!("snap-{}.csv", crate::unix_nanos() / 1_000_000));

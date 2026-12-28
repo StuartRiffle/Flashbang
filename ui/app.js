@@ -15,6 +15,7 @@ import { lorasView } from "./loras.js";
 import { speedTest } from "./speed.js";
 import { chatView } from "./chat.js";
 import { dreams as minds } from "./dream.js";
+import { trials } from "./tune.js";
 
 const F_HELLO = 1, F_EVENTS = 2, F_STATS = 3, F_MEM = 4, F_STEP = 5, F_SEQ = 6, F_CONFIG = 7, F_HEAP = 16, F_SYS = 20, F_SYNC = 21, F_TEXT = 22, F_DRAW = 23, F_LORAS = 24;
 const $ = (id) => document.getElementById(id), tipOf = (cv) => cv.parentElement.querySelector(".tip");
@@ -41,6 +42,7 @@ const speed = speedTest();
 const chat = chatView($("chat-view"));
 const mindPanel = el("div"), dreams = minds(mindPanel, $("mind-card"), { words: sv.words, followed: sv.followed });
 const sets = settings();
+const trial = trials($("trial"), sets.say);
 const legend = () => $("legend").replaceChildren(...FAMILIES.filter((f) => f.id !== "image" || st.hello?.image).map((f) => {   // again after a hello: the model names a family
   const s = el("span"), i = el("i");
   i.style.background = `var(${f.color})`;
@@ -108,6 +110,7 @@ function onFrame(buf, offset) {
     conn();
     looping(!!st.sys.stories);
     sets.engine();
+    trial();
     dreams.engine();
     loras.start();
   } else if (type === F_STEP) onStep(json());

@@ -733,7 +733,8 @@ static int serve_images(Config& cfg, img::Model& m, const string& image_json, co
             for (auto& [k, v] : parse_flat_json(js)) {
                 Setting* p = cfg.find(k);
                 const string old = p ? p->val : "";
-                changed |= p && cfg.set(k, v, "ui") && p->val != old;
+                const bool cli = p && p->src == "cli";
+                changed |= p && cfg.set(k, v, "ui") && (p->val != old || cli);
             }
 
             if (changed) {
@@ -962,6 +963,7 @@ int main(int argc, char** argv) {
     string late_path;         // bench: a prompt that arrives during the measured pass
     double late_at = 10;      // bench: its arrival, seconds into the measured pass
     string set_json;          // settings: changes from the UI, {"key":"value", ...}
+    vector<int> free_mib, layer_ns;   // --mode plan: per GPU by number; the hello's layer_ns of an earlier start
     auto list = [](const string& v) {
         vector<int> r;
         std::stringstream ss(v);
@@ -1039,6 +1041,10 @@ int main(int argc, char** argv) {
             late_at = atof(v.c_str());
         else if (a == "--set")
             set_json = v;
+        else if (a == "--free-mib")
+            free_mib = list(v);
+        else if (a == "--layer-ns")
+            layer_ns = list(v);
         else if (a != "--config")
             fprintf(stderr, "unknown option %s\n", a.c_str());
     }
@@ -1072,7 +1078,10 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (cfg.b("cpu_calibrate"))
+    const bool plan = mode == "plan";   // serve's sizes, computed without touching a GPU (free_mib: each one's free VRAM), as JSON
+    if (plan)
+        mode = "serve";
+    if (cfg.b("cpu_calibrate") && !plan)
         cpug::calibrate();
 
     string own;   // the section's settings in force
@@ -1264,6 +1273,16 @@ int main(int argc, char** argv) {
     g_gpus = gperm;
     ndev = std::min(ndev, (int)gperm.size()) - extra;
 
+    auto free_vram = [&](int d) {
+        if (plan)
+            return (size_t)(gperm[d] < (int)free_mib.size() ? free_mib[gperm[d]] : 0) << 20;
+        size_t n, total;
+        CK(cudaSetDevice(d));
+        CK(cudaFree(0));
+        CK(cudaMemGetInfo(&n, &total));
+        return n;
+    };
+
     // ---- the image model: beside the language model, or alone (RUNTIME.md 2.8)
     const ImageInfo* image_info = nullptr;
     unique_ptr<img::Model> image_model;
@@ -1317,10 +1336,9 @@ int main(int argc, char** argv) {
         image_bytes = image_model->bytes();
         image_ram = image_model->host_bytes();
         ram_avail -= std::min(ram_avail, image_ram + image_model->lora_min);
-        size_t total;
-        CK(cudaSetDevice(dev));
-        CK(cudaMemGetInfo(&image_free, &total));
-        CK(cudaSetDevice(0));
+        image_free = free_vram(dev);
+        if (!plan)
+            CK(cudaSetDevice(0));
         image_json = ",\"image\":{\"id\":\"" + string(image_info->id) + "\",\"name\":\"" + image_info->name + "\",\"model\":\"" +
                      std::filesystem::absolute(path).generic_string() + "\",\"gpu\":" + to_string(gpu_no(dev)) + ",\"steps\":" +
                      to_string(image_info->steps) + ",\"max_pixels\":" + to_string(image_model->max_px) + ",\"max_tokens\":" +
@@ -1336,6 +1354,12 @@ int main(int argc, char** argv) {
     if (mode == "image")
         return image_model ? img::test(*image_model, image_info, image, image_loras) : 1;
     if (mode == "serve" && cfg.s("model") == "none") {
+        if (plan && image_model) {
+            const int64_t left = (int64_t)image_free - (int64_t)image_bytes;
+            printf("{\"fits\":%s,\"gpus\":[{\"gpu\":%d,\"free\":%zu,\"image\":%zu,\"left\":%lld}]}\n", left > 0 ? "true" : "false",
+                   gpu_no(image_model->dev), image_free, image_bytes, (long long)left);
+            return 0;
+        }
         if (image_model)
             return serve_images(cfg, *image_model, image_json, image_loras, image_free, trace_path);
         fprintf(stderr, "neither a model nor an image_model to load\n");
@@ -1843,7 +1867,13 @@ int main(int argc, char** argv) {
         return r;
     };
 
-    if (ndev > 1 && auto_split) {
+    bool measured = true;
+    if (plan) {   // no benchmark: as an earlier start measured, else by their SMs
+        for (int g : gperm)
+            measured &= g < (int)layer_ns.size() && layer_ns[g] > 0;
+        for (int d = 0; d < ndev; d++)
+            layer_ms[d] = measured ? layer_ns[gperm[d]] * 1e-6 : 1e4 / std::max(1u, gpu_info(gperm[d]).cores);
+    } else if (ndev > 1 && auto_split) {
         bench_gemv(tc, ndev, gemv_ms, gemm_ms, dense && dn::mg ? "attn_q" : A::gemv_weight());   // (Muse Glimmer has no GDN layers)
         for (int d = 0; d < ndev; d++)
             layer_ms[d] = sqrt(gemv_ms[d] * gemm_ms[d]);
@@ -1991,12 +2021,8 @@ int main(int argc, char** argv) {
     };
 
     if (dense) {
-        for (int d = 0; d < ndev; d++) {
-            size_t tot;
-            CK(cudaSetDevice(d));
-            CK(cudaFree(0));
-            CK(cudaMemGetInfo(&freeb[d], &tot));
-        }
+        for (int d = 0; d < ndev; d++)
+            freeb[d] = free_vram(d);
 
         auto layer_of = [](const string& n) { return n.rfind("blk.", 0) == 0 ? atoi(n.c_str() + 4) : -1; };
 
@@ -2084,7 +2110,9 @@ int main(int argc, char** argv) {
             // it is preloaded, else an LRU of rows
             const fbr::Tensor& tab = tc.model.get("per_layer_token_embd.weight");
             const size_t ncap = (size_t)ngram_mib() << 20;
-            if (cfg.s("preload") != "off" && ncap >= tab.size)
+            if (plan)
+                ;   // (its RAM)
+            else if (cfg.s("preload") != "off" && ncap >= tab.size)
                 tc.ngram.init_flat(tab.nb1(), tab.size);
             else
                 tc.ngram.init(tab.nb1(), ncap);
@@ -2099,12 +2127,8 @@ int main(int argc, char** argv) {
             dxc.load(stats.substr(0, stats.size() - 4) + "-dspark.bin");
             spark_gpu = cfg.i("mtp_expert_mib") < 0 ? spark_bytes() : std::min(spark_bytes(), (size_t)std::max(0, cfg.i("mtp_expert_mib")) << 20);
         }
-        for (int d = 0; d < ndev; d++) {
-            size_t tot;
-            CK(cudaSetDevice(d));
-            CK(cudaFree(0));
-            CK(cudaMemGetInfo(&freeb[d], &tot));
-        }
+        for (int d = 0; d < ndev; d++)
+            freeb[d] = free_vram(d);
 
         for (auto& [name, t] : tc.model.t)
             if (TensorCache::dense(name))
@@ -2283,6 +2307,49 @@ int main(int argc, char** argv) {
     if (context_tokens > native * (double)yarn_factor)
         printf("context: past the %d tokens the model knows: yarn_factor extends them\n", (int)(native * yarn_factor));
     tc.assign(bnd);
+
+    if (plan) {   // what a start would take, bytes per GPU; left: what is free beside it and the reserve
+        string j;
+        bool fits = true;
+        for (int d = 0; d < ndev; d++) {
+            const int a = bnd[d], b = bnd[d + 1];
+            typename A::Model qm(tc, nullptr, nullptr, &xc, a, b, slots);
+            dn::Model dm(tc, nullptr, nullptr, a, b, slots);
+            qm.npage = dm.npage = kv_pages();
+            qm.kvt = dm.kvt = kvt;
+            qm.sfmt = dm.sfmt = sfmt;
+            qm.n2 = dm.n2 = n2;
+            qm.has_mtp = dm.has_mtp = has_mtp && d == ndev - 1;
+            qm.dvoc = dm.dvoc = dvoc;
+            const size_t work = dense ? waves * dm.vram_bytes() : over_waves(qm, [&] { return qm.vram_bytes(); });
+            const size_t state = dense ? dm.state_bytes() : qm.state_bytes();
+            const size_t experts = dense ? 0 : xc.bytes_on(d) + (spark ? dxc.bytes_on(d) : 0), vision = d == venc.dev ? vis_bytes : 0;
+            const int64_t left = usable(d) - (int64_t)(tc.dense_bytes[d] + work + state + experts + vision + image_on(d));
+            fits &= left >= 0;
+            int resident = 0;
+            for (int l = a; !dense && l < b; l++)
+                resident += xc.resident_of(l);
+            j += string(d ? "," : "") + "{\"gpu\":" + to_string(gpu_no(d)) + ",\"layers\":[" + to_string(a) + "," + to_string(b - 1) + "],\"free\":" +
+                 to_string(freeb[d]) + ",\"reserve\":" + to_string(reserve(d)) + ",\"weights\":" + to_string(tc.dense_bytes[d]) + ",\"workspaces\":" +
+                 to_string(work) + ",\"state\":" + to_string(state) + ",\"experts\":" + to_string(experts) + ",\"vision\":" + to_string(vision) +
+                 ",\"image\":" + to_string(image_on(d)) + ",\"left\":" + to_string(left) + ",\"experts_resident\":" + to_string(resident) + "}";
+        }
+
+        size_t cpu = 0;   // the experts' bytes that stay in RAM
+        for (int l = 0; !dense && l < A::NL; l++)
+            cpu += (size_t)(A::NE - xc.resident_of(l)) * xc.L[l].bytes;
+        const uint64_t all = dense ? 0 : xc.total();
+        uint64_t hit = 0;
+        for (int l = 0; !dense && l < A::NL; l++)
+            for (int e : xc.L[l].ex)
+                if (e >= 0)
+                    hit += xc.cnt[l * A::NE + e];
+        printf("{\"fits\":%s,\"context\":%d,\"slots\":%d,\"kv_pages\":%d,\"waves\":%d,\"split_estimated\":%s,\"experts_resident\":%d,"
+               "\"experts\":%d,\"expert_hits\":%.1f,\"cpu_expert_bytes\":%zu,\"gpus\":[%s]}\n",
+               fits ? "true" : "false", context_tokens, slots, kv_pages(), waves, ndev > 1 && auto_split && !measured ? "true" : "false",
+               dense ? 0 : xc.resident(), dense ? 0 : A::NL * A::NE, all ? 100.0 * hit / all : 0.0, cpu, j.c_str());
+        return 0;
+    }
 
     // ---- memory spaces
     Spaces spaces;
@@ -2692,10 +2759,13 @@ int main(int argc, char** argv) {
         string bounds;
         for (size_t d = 0; d < bnd.size(); d++)
             bounds += (d ? "," : "") + to_string(bnd[d]);
+        string speeds;   // measured where the split is auto
+        for (int d = 0; ndev > 1 && auto_split && d < ndev; d++)
+            speeds += (d ? "," : "") + to_string((int)(layer_ms[d] * 1e6));
         const string parts = ",\"slots\":" + to_string(slots) + ",\"kv_pages\":" + to_string(kv_pages()) +
                              ",\"kv_page_tokens\":" + to_string(KP) + ",\"ctx\":" + to_string(qfn::CTX) + ",\"native_ctx\":" + to_string(native) +
                              ",\"kv_token_bytes\":" + to_string(kvtb) + ",\"kv_format\":\"" + kv_name(kvt) +
-                             "\",\"state_bytes\":" + to_string(st) + ",\"gpus\":" + to_string(ndev) + ",\"bounds\":[" + bounds + "]" +
+                             "\",\"state_bytes\":" + to_string(st) + ",\"gpus\":" + to_string(ndev) + ",\"bounds\":[" + bounds + "],\"layer_ns\":[" + speeds + "]" +
                              ",\"vision\":" + to_string(vis_bytes ? venc.max_tok : 0) + ",\"abliteration\":" + to_string(has_edits) +
                              ",\"mtp_streams\":" + to_string(has_mtp || has_df || copy_only ? mtp_streams() : 0) + ",\"mtp_auto\":" + to_string(auto_depth) + ",\"dflash\":" + to_string(!dfm.empty()) +
                              ",\"model\":\"" +
@@ -3982,10 +4052,14 @@ int main(int argc, char** argv) {
                 continue;
 
             const string old = p->val;
-            if (!cfg.set(k, v, "ui") || p->val == old)
+            const bool cli = p->src == "cli";   // the same value set again is one to save (a trial's, kept)
+            if (!cfg.set(k, v, "ui") || (p->val == old && !cli))
                 continue;
 
             changed = true;
+            if (p->val == old)
+                continue;
+
             printf("setting %s: %s -> %s (%s)\n", p->key.c_str(), old.c_str(), p->val.c_str(), p->cls.c_str());
             if (p->cls == "live") {
                 prefill_budget = cfg.i("prefill_budget");

@@ -14,12 +14,14 @@ mod images;
 mod ipc;
 mod loras;
 mod metrics;
+mod observe;
 mod paths;
 mod responses;
 mod snapshot;
 mod speed;
 mod text;
 mod tokenizer;
+mod tune;
 mod update;
 mod vision;
 
@@ -56,6 +58,7 @@ pub struct App {
     engine: Mutex<engine::Engine>,
     test_number: AtomicUsize,
     speed: Arc<speed::Test>,
+    tune: Arc<tune::Tune>,
     port: AtomicU16, // the port served now
     port_flag: bool, // --port holds it for this run
 }
@@ -227,6 +230,8 @@ async fn run() -> Result<()> {
         );
     }
     loras::start();
+    tune::recover();
+    let tune = Arc::new(tune::Tune::default());
     let backend = Arc::new(backend::Backend::default());
     let mut engine = engine::Engine::new(
         root.clone(),
@@ -248,6 +253,7 @@ async fn run() -> Result<()> {
         engine: Mutex::new(engine),
         test_number: AtomicUsize::new(unix_nanos() as usize / 1000), // (each run starts elsewhere in them)
         speed: Arc::new(speed::Test::default()),
+        tune: tune.clone(),
         port: AtomicU16::new(port),
         port_flag: options.port.is_some(),
     });
@@ -274,7 +280,7 @@ async fn run() -> Result<()> {
     }
     let router = http::router(app.clone());
     let (mut stop, mut server) = serve(listener, router.clone());
-    let metrics = tokio::spawn(metrics::run(backend.clone()));
+    let metrics = tokio::spawn(metrics::run(backend.clone(), tune));
     let text_backend = backend.clone();
     let text = tokio::spawn(async move {
         let mut clock = tokio::time::interval(Duration::from_millis(100));
@@ -301,7 +307,10 @@ async fn run() -> Result<()> {
             _ = clock.tick() => {
                 let mut engine = app.engine.lock().await;
                 engine.check().await;
+                let crashed = std::mem::take(&mut engine.crashed);
                 let state = engine.state();
+                drop(engine);
+                if crashed { tune::revive(&app).await; }
                 if let Some(tray) = &tray {
                     let label = match state["status"].as_str().unwrap_or("") {
                         "ready" => state["label"].as_str().unwrap_or("").to_owned(),

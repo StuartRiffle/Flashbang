@@ -5,7 +5,7 @@ use crate::{
     engine::Change,
     fim, ipc, loras, responses,
     text::{Detokenizer, StopText, ToolText},
-    vision,
+    tune, vision,
 };
 use axum::{
     Json, Router,
@@ -35,13 +35,8 @@ pub type JsonBody = std::result::Result<Json<Value>, JsonRejection>;
 type Output = Pin<Box<dyn Stream<Item = Result<Value>> + Send>>;
 
 pub fn router(app: Arc<App>) -> Router {
-    Router::new()
-        .route("/", get(|| async { asset("index.html") }))
-        .route(
-            "/ui/{name}",
-            get(|Path(name): Path<String>| async move { asset(&name) }),
-        )
-        .route("/health", get(health))
+    // what the engine answers waits while a trial changes it
+    let served = Router::new()
         .route("/v1/models", get(models))
         .route("/props", get(props))
         .route("/v1/chat/completions", post(chat))
@@ -49,6 +44,26 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/responses", post(responses))
         .route("/infill", post(infill))
         .route("/v1/images/generations", post(crate::images::generate))
+        .route_layer(axum::middleware::from_fn_with_state(app.clone(), tune::gate));
+    Router::new()
+        .route("/", get(|| async { asset("index.html") }))
+        .route(
+            "/ui/{name}",
+            get(|Path(name): Path<String>| async move { asset(&name) }),
+        )
+        .route("/health", get(health))
+        .merge(served)
+        .route("/tune", get(tune::guide))
+        .route("/tune/status", get(tune::status_get))
+        .route("/tune/settings", get(tune::settings_get))
+        .route("/tune/observe", get(tune::observe_get))
+        .route("/tune/timeline", get(tune::timeline_get))
+        .route("/tune/measure", post(tune::measure_post))
+        .route("/tune/plan", post(tune::plan_post))
+        .route("/tune/trial", get(tune::trial_get).post(tune::trial_post))
+        .route("/tune/keep", post(tune::keep_post))
+        .route("/tune/revert", post(tune::revert_post))
+        .route("/tune/history", get(tune::history_get))
         .route("/ws", get(websocket))
         .route("/engine", get(engine_get).post(engine_post))
         .route("/catalog", get(catalog_get).post(catalog_post))
@@ -319,7 +334,7 @@ async fn pick_folder(request: JsonBody) -> Result<Json<Value>> {
 }
 // the selected models again (after an error: started again); {"undo":true}: first the settings it last ran with
 // until the engine has taken the setting changes sent: between steps, after its start or a rebuild of its memory
-async fn applied(app: &App) {
+pub async fn applied(app: &App) {
     let wait = async {
         while let Ok((session, _)) = app.backend.up() {
             let sent = session.sets.load(Ordering::Relaxed);
@@ -384,6 +399,12 @@ async fn settings_post(State(app): State<Arc<App>>, request: JsonBody) -> Result
             "Select the models on the Model and Diffusion pages; the frontend manages the engine transport",
             "",
         ));
+    }
+    if app.tune.on() && request.as_object().unwrap().keys().any(|k| tune::tunable(k)) {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            ..ApiError::bad("A trial of other settings is under way: keep or revert it first", "")
+        });
     }
     let values = request
         .as_object()
@@ -528,6 +549,7 @@ async fn chat_output(app: &App, request: Value) -> Result<(Output, Value)> {
     // without an output limit, as llama.cpp (n_predict -1 in /props): the rest of the context
     let context = meta["ctx"].as_u64().unwrap_or(0) as usize;
     let maximum = api::limits(&request, ids.len(), context, context)?;
+    app.tune.saw(ids.len());
     let stop_ids = api::token_stops(
         &request,
         session.tokens.vocab,
@@ -1341,7 +1363,7 @@ fn test_prefill(app: &App) -> Result<Json<Value>> {
 }
 // the chat template's options for a reply without reasoning: Inkling's, GLM's and Glimmer's have no thinking switch (their
 // least effort: none, low, low), Hy's is its effort no_think
-fn plain(session: &crate::backend::Session) -> serde_json::Map<String, Value> {
+pub fn plain(session: &crate::backend::Session) -> serde_json::Map<String, Value> {
     let effort = match session.tokens.kind {
         vision::Kind::Inkling => Some("none"),
         vision::Kind::Glm | vision::Kind::Glimmer => Some("low"),
@@ -1356,12 +1378,13 @@ fn plain(session: &crate::backend::Session) -> serde_json::Map<String, Value> {
 
 // stories about cats back to back, each in another scene, until Loop story is turned off; a model that is loading or
 // was changed is waited for
-async fn stories(backend: Arc<Backend>) {
+async fn stories(app: Arc<App>) {
     let scenes = include_str!("stories.txt").lines().collect::<Vec<_>>();
     let mut next = (crate::unix_nanos() / 1000) as usize;
     loop {
+        app.tune.wait_open(&app).await;
         next += 7; // (no divisor of their number: all of them before one comes again)
-        if let Ok(mut generation) = story(&backend, scenes[next % scenes.len()]) {
+        if let Ok(mut generation) = story(&app.backend, scenes[next % scenes.len()]) {
             while matches!(generation.next().await, Ok(Token::Id(_))) {}
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1416,7 +1439,7 @@ async fn test_query(State(app): State<Arc<App>>, request: JsonBody) -> Result<Js
             }
         } else if task.is_none() {
             app.backend.ready()?;
-            *task = Some(tokio::spawn(stories(app.backend.clone())));
+            *task = Some(tokio::spawn(stories(app.clone())));
         }
         return Ok(Json(json!({"stories":on})));
     }
@@ -1476,6 +1499,8 @@ fn asset(name: &str) -> Response {
         "memory.js",
         "models.js",
         "tensors.js",
+        "tune.js",
+        "tune-tools.js",
         "speed.js",
         "memory-plan.js",
         "settings.js",

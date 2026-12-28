@@ -13,6 +13,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 // A model the engine supports (model/models.h)
@@ -115,21 +116,48 @@ pub fn models() -> &'static [Model] {
     MODELS.get().map(|m| m.as_slice()).unwrap_or(&[])
 }
 
-// what the engine is to run: packages loaded beside the other kind's, the language model (or the image model) unloaded, or
-// the same again
+// what the engine is to run: packages loaded beside the other kind's, the language model (or the image model) unloaded,
+// the same again, or exactly this (tune.rs)
 pub enum Change {
     Load(Vec<String>),
     Unload { image: bool },
     Restart,
+    Run(Run),
 }
 
 // the packages of a run: a language model's, an image model's
-type Pair = (Option<String>, Option<String>);
+pub type Pair = (Option<String>, Option<String>);
+
+pub type Values = BTreeMap<String, String>; // settings by key
+
+#[derive(Clone, Default)]
+pub struct Run {
+    pub pair: Pair,
+    pub over: Values, // settings over the file's, which does not get them
+    pub temp: bool,   // a trial's or a recovery's: not what the next start of the app loads
+}
 
 // the packages that ran last, for the auto_load setting
 pub fn last() -> Vec<String> {
     let keys: Vec<String> = crate::paths::setting("last").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     keys.into_iter().filter(|k| package(k).is_some_and(|p| p.path.is_file())).collect()
+}
+
+// a command's JSON line, else its last words
+pub async fn run(mut command: std::process::Command) -> anyhow::Result<Value> {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
+    let output = tokio::task::spawn_blocking(move || command.output()).await??;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match stdout.lines().rfind(|l| l.starts_with('{')) {   // the last line, after the CPU's
+        Some(line) => Ok(serde_json::from_str(line)?),
+        None => anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).lines().last().unwrap_or("the engine printed nothing")),
+    }
+}
+
+// settings as the engine's arguments
+fn flags(values: &Values) -> Vec<String> {
+    values.iter().flat_map(|(k, v)| [format!("--{}", k.replace('_', "-")), v.clone()]).collect()
 }
 
 pub struct Engine {
@@ -142,9 +170,14 @@ pub struct Engine {
     pub image: Option<String>, // (the image model's)
     pub error: String,
     pending: Vec<String>, // settings changed while no engine ran: the next start applies them
-    ran: Option<(Pair, BTreeMap<String, String>)>, // the settings in force when these packages last ran
+    ran: Option<(Pair, Values)>, // the settings in force when these packages last ran
     log_at: u64,          // where the engine's output starts in engine.log
     up: bool,             // it got ready (else it stopped while starting: its last line is why)
+    pub over: Values,     // Run's
+    pub temp: bool,
+    pub runs: u64,        // changes of what runs so far
+    pub crashed: bool,    // it had been ready: tune::revive starts it again
+    since: Option<Instant>, // ready since, until known_good has it
     child: Option<Child>,
     pub files: Vec<PathBuf>, // the packages it runs
     backend: Arc<Backend>,
@@ -171,6 +204,11 @@ impl Engine {
             ran: None,
             log_at: 0,
             up: false,
+            over: Values::new(),
+            temp: false,
+            runs: 0,
+            crashed: false,
+            since: None,
             child: None,
             files: Vec::new(),
             backend,
@@ -193,44 +231,51 @@ impl Engine {
         args
     }
 
-    fn pair(&self) -> Pair {
+    pub fn pair(&self) -> Pair {
         (self.model.clone(), self.image.clone())
     }
 
     // the engine's arguments that name the packages, and the image model's LoRAs
-    fn model_args(&self) -> Vec<String> {
+    fn model_args(pair: &Pair) -> Vec<String> {
         let path = |key: &Option<String>| key.as_deref().and_then(package).map(|p| p.path.to_string_lossy().into_owned());
-        let image = path(&self.image).unwrap_or_default();
+        let image = path(&pair.1).unwrap_or_default();
         let none = if image.is_empty() { "" } else { "none" };
-        let id = self.image.as_deref().and_then(package).map(|p| p.model.id.clone()).unwrap_or_default();
+        let id = pair.1.as_deref().and_then(package).map(|p| p.model.id.clone()).unwrap_or_default();
         let loras = if image.is_empty() { String::new() } else { crate::loras::file(&id).to_string_lossy().into_owned() };
-        vec!["--model".into(), path(&self.model).unwrap_or(none.into()), "--image-model".into(), image, "--image-loras".into(), loras]
+        vec!["--model".into(), path(&pair.0).unwrap_or(none.into()), "--image-model".into(), image, "--image-loras".into(), loras]
     }
 
-    // While no engine runs, the engine executable's settings mode reads the file (and saves changes to it): the
-    // Settings page keeps working, and the next start applies what changed
-    pub async fn offline(&mut self, changes: Option<&Value>) -> anyhow::Result<()> {
-        let mut command = std::process::Command::new(&self.executable);
-        command.args(self.settings_args()).args(self.model_args()).args(["--mode", "settings"]);
+    // the settings these packages would run with, by the engine executable's settings mode: the file's, over's over them;
+    // changes are saved to the file first (not while an engine runs: it would write its own over them)
+    pub async fn settings_of(&self, pair: &Pair, over: &Values, changes: Option<&Value>) -> anyhow::Result<Value> {
+        let mut args = vec!["--mode".into(), "settings".into()];
         if let Some(changes) = changes {
-            command.args(["--set", &changes.to_string()]);
-            if let Some(keys) = changes.as_object() {
-                // a value from the UI replaces the front end's command-line one
-                self.args = self
-                    .args
-                    .chunks_exact(2)
-                    .filter(|pair| !keys.contains_key(&pair[0].trim_start_matches("--").replace('-', "_")))
-                    .flatten()
-                    .cloned()
-                    .collect();
-            }
+            args.extend(["--set".into(), changes.to_string()]);
         }
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
-        let output = tokio::task::spawn_blocking(move || command.output()).await??;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let json = stdout.lines().rfind(|l| l.starts_with('{')).unwrap_or_default(); // the last line, after the CPU's
-        let mut config: Value = serde_json::from_str(json)?;
+        run(self.command(pair, over, args)).await
+    }
+
+    // the executable in one of its modes that print a JSON line and end, with the settings these packages would run with
+    pub fn command(&self, pair: &Pair, over: &Values, mode: Vec<String>) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.executable);
+        command.args(self.settings_args()).args(flags(over)).args(Self::model_args(pair)).args(mode).current_dir(&self.root);
+        command
+    }
+
+    // values saved to the file replace the front end's command-line ones
+    fn drop_args(&mut self, saved: impl Fn(&str) -> bool) {
+        let keep = |pair: &&[String]| !saved(&pair[0].trim_start_matches("--").replace('-', "_"));
+        self.args = self.args.chunks_exact(2).filter(keep).flatten().cloned().collect();
+    }
+
+    // While no engine runs, settings mode reads the file (and saves changes to it): the Settings page keeps working, and
+    // the next start applies what changed
+    pub async fn offline(&mut self, changes: Option<&Value>) -> anyhow::Result<()> {
+        let output = self.settings_of(&self.pair(), &Values::new(), changes).await;
+        if let Some(keys) = changes.and_then(Value::as_object) {
+            self.drop_args(|k| keys.contains_key(k));
+        }
+        let mut config = output?;
         for key in config["restart"].as_array().into_iter().flatten().filter_map(|k| k.as_str()) {
             if !self.pending.iter().any(|p| p == key) {
                 self.pending.push(key.to_owned());
@@ -276,19 +321,27 @@ impl Engine {
         state.frames.get(&ipc::CONFIG).and_then(|f| serde_json::from_slice(&f.body).ok())
     }
 
-    // the last line the engine wrote (its reason, when it refuses to start), less its stats lines
-    fn last_words(&self) -> String {
+    // the last lines the engine wrote (the last one is its reason, when it refuses to start), less its stats lines
+    pub fn last_lines(&self, n: usize) -> Vec<String> {
         use std::io::{Read, Seek, SeekFrom};
         let Ok(mut file) = std::fs::File::open(crate::paths::log("engine.log")) else {
-            return String::new();
+            return Vec::new();
         };
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let mut tail = Vec::new();
         let _ = file.seek(SeekFrom::Start(self.log_at.max(len.saturating_sub(65536))));
         let _ = file.read_to_end(&mut tail);
         let tail = String::from_utf8_lossy(&tail);
-        let line = tail.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('{')).last();
-        line.unwrap_or_default().chars().take(600).collect()
+        let lines = tail.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('{'));
+        let lines: Vec<String> = lines.map(|l| l.chars().take(600).collect()).collect();
+        lines[lines.len().saturating_sub(n)..].to_vec()
+    }
+
+    // moves while the engine starts: its phase, what it wrote, what it read
+    pub fn progress(&self) -> (Option<String>, u64, u64) {
+        let written = std::fs::metadata(crate::paths::log("engine.log")).map(|m| m.len()).unwrap_or(0);
+        let read = self.child.as_ref().map(|c| crate::metrics::bytes_read(c.pid)).unwrap_or(0);
+        (self.phase(), written, read)
     }
 
     // what the engine's start is doing, from its stats ("" once requests run; None before the first)
@@ -299,7 +352,7 @@ impl Engine {
         Some(stats["loading"].as_str().unwrap_or_default().to_owned())
     }
 
-    fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.child.is_some() && self.phase().is_some_and(|p| p.is_empty())
     }
 
@@ -336,6 +389,9 @@ impl Engine {
     }
 
     pub fn stop(&mut self) {
+        self.runs += 1;
+        self.crashed = false;
+        self.since = None;
         self.backend.detach();
         self.child.take();
         (self.model, self.image) = (None, None);
@@ -348,6 +404,8 @@ impl Engine {
         }
         let (mut model, mut image) = self.pair();
         let restart = matches!(change, Change::Restart);
+        let exact = matches!(change, Change::Run(_));
+        let (mut over, mut temp) = (Values::new(), false); // (a change by hand ends a trial)
         match change {
             Change::Load(keys) => {
                 for key in keys {
@@ -362,8 +420,17 @@ impl Engine {
             Change::Unload { image: true } => image = None,
             Change::Unload { image: false } => model = None,
             Change::Restart => {}
+            Change::Run(run) => {
+                for key in [&run.pair.0, &run.pair.1].into_iter().flatten() {
+                    if !package(key).is_some_and(|p| p.path.is_file()) {
+                        return Err(ApiError::bad(format!("Model package missing: {key}"), "model"));
+                    }
+                }
+                (model, image) = run.pair;
+                (over, temp) = (run.over, run.temp);
+            }
         }
-        if self.pair() == (model.clone(), image.clone()) && self.child.is_some() && !restart {
+        if self.pair() == (model.clone(), image.clone()) && self.child.is_some() && !restart && !exact {
             return Ok(());
         }
         if restart {
@@ -383,23 +450,17 @@ impl Engine {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                self.args = self
-                    .args
-                    .chunks_exact(2)
-                    .filter(|pair| {
-                        !changed
-                            .contains(&pair[0].trim_start_matches("--").replace('-', "_").as_str())
-                    })
-                    .flatten()
-                    .cloned()
-                    .collect();
+                drop(state);
+                let changed: Vec<String> = changed.into_iter().map(str::to_owned).collect();
+                self.drop_args(|k| changed.iter().any(|c| c == k));
             }
         }
         let was = self.pair();
         self.stop();
         self.error.clear();
+        (self.over, self.temp) = (over, temp);
         (self.model, self.image) = (model.clone(), image.clone()); // kept after an error: Restart tries them again
-        if was.0.is_some() && model.is_none() || was.1.is_some() && image.is_none() {
+        if !exact && (was.0.is_some() && model.is_none() || was.1.is_some() && image.is_none()) {
             self.keep(); // unloaded by hand: not loaded at the next start
         }
         let path = |key: &Option<String>| key.as_deref().and_then(package).map(|p| p.path);
@@ -439,7 +500,8 @@ impl Engine {
             let memory = SharedMemory::create()?;
             let mut command = vec![self.executable.to_string_lossy().into_owned()];
             command.extend(self.settings_args());
-            command.extend(self.model_args());
+            command.extend(flags(&self.over));
+            command.extend(Self::model_args(&self.pair()));
             command.extend(["--mode".into(), "serve".into(), "--ipc".into(), memory.name.clone()]);
             let path = crate::paths::log("engine.log");
             let mut log = OpenOptions::new().create(true).append(true).open(path)?;
@@ -502,10 +564,12 @@ impl Engine {
             .map(|s| s.memory.fault())
             .unwrap_or(0);
         if exited.is_some() || fault != 0 {
+            self.crashed = self.up;
             // the model stays selected (Restart or Load starts it again) and its settings stay editable
             self.backend.detach();
             self.child.take();
-            let words = self.last_words();
+            let words = self.last_lines(1).pop().unwrap_or_default();
+            self.since = None;
             let log = crate::paths::log("engine.log");
             self.error = match exited {
                 Some(code) if !self.up && !words.is_empty() => format!("{words} (engine exit code {code})"),
@@ -519,12 +583,48 @@ impl Engine {
                 let mut known = loaded_before();
                 known.extend([&self.model, &self.image].into_iter().flatten().filter(|k| !loaded_before().contains(k)).cloned());
                 let _ = crate::paths::set("loaded", json!(known));
-                self.keep();
+                if !self.temp {
+                    self.keep();
+                }
+                self.since = Some(Instant::now());
                 crate::loras::send(&self.backend); // changed while it started
             }
             self.up = true;
-            self.remember();
+            if !self.temp {
+                self.remember();
+                if self.since.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+                    self.known_good();
+                }
+            }
         }
+        self.publish();
+    }
+
+    // what runs and its settings, for a recovery (tune.rs) in this run of the app or a later one
+    fn known_good(&mut self) {
+        self.since = None;
+        if let Some((pair, settings)) = &self.ran {
+            let _ = crate::paths::write("known-good.json", &json!({"model":pair.0, "image":pair.1, "settings":settings}).to_string());
+        }
+    }
+
+    // a trial's settings are in the file now: what runs is the user's
+    pub fn kept(&mut self) {
+        let over = std::mem::take(&mut self.over);
+        self.drop_args(|k| over.contains_key(k));
+        self.temp = false;
+        self.keep();
+        self.remember();
+        self.known_good();
+        self.publish();
+    }
+
+    // stopped as it was before a trial: its packages selected, with the reason it had stopped for
+    pub async fn park(&mut self, pair: Pair, error: String) {
+        self.stop();
+        (self.model, self.image) = pair;
+        (self.over, self.temp, self.error) = (Values::new(), false, error);
+        let _ = self.offline(None).await;
         self.publish();
     }
 
@@ -541,7 +641,7 @@ impl Engine {
         };
         let pair = self.pair();
         if self.ran.as_ref().is_none_or(|(p, _)| *p != pair) {
-            self.ran = Some((pair, BTreeMap::new()));
+            self.ran = Some((pair, Values::new()));
         }
         let ran = &mut self.ran.as_mut().unwrap().1;
         let restart: Vec<&str> = config["restart"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
