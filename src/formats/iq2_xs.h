@@ -36,6 +36,9 @@ struct IQ2_XS {
         d1 = d * (0.5f + (float)(b.scales[c] >> 4));
     }
 
+    // the float of a block that its integer sub-block scales multiply (gemm.h mk_i8b)
+    static FB_INLINE float dsb(const B& b) { return f16(b.d) * 0.125f; }
+
     static FB_INLINE uint64_t group(const B& b, int c, int l, uint64_t& sg) {
         uint16_t v = b.qs[4 * c + l];
         sg = kSignBytes7.v[v >> 9];
@@ -85,6 +88,16 @@ struct IQ2_XS {
         float d0, d1;
         scales(b, c, d0, d1);
         s = bcast2(d0, d1);
+    }
+
+    // gemm.h mk_i8b (AVX2): |q| (the grid), +-1 signs, the integer scales 2 sc + 1 of each 16 (x = dsb * that * grid * sign)
+    static FB_INLINE void dec256u(const B& b, int c, __m256i& u, __m256i& g, __m256i& sc) {
+        uint64_t s0, s1, s2, s3;
+        const uint64_t g0 = group(b, c, 0, s0), g1 = group(b, c, 1, s1), g2 = group(b, c, 2, s2), g3 = group(b, c, 3, s3);
+        u = _mm256_set_epi64x(g3, g2, g1, g0);
+        g = _mm256_or_si256(_mm256_set_epi64x(s3, s2, s1, s0), _mm256_set1_epi8(1));
+        sc = _mm256_set_m128i(_mm_load_si128((const __m128i*)kOdd16.v[b.scales[c] >> 4]),
+                              _mm_load_si128((const __m128i*)kOdd16.v[b.scales[c] & 15]));
     }
 #endif
 };

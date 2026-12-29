@@ -20,6 +20,13 @@ settings, packages or the engine protocol.
 - **An engine that crashes is started again** by itself: as it was, then with the settings that last worked; after three crashes
   in ten minutes it stays stopped.
 
+### Changed
+
+- **DeepSeek V4.1 Flash Q2 writes faster where its experts run on a CPU without AVX-512**: IQ1_M, IQ2_XXS and IQ2_XS have
+  kernels of their own there (1.2 to 4 times as fast), and a layer's few misses are cut finer over the workers. On a 3090 with
+  a Ryzen 9 5950X and 128 GB of RAM one stream writes stories at 20.3 tokens a second instead of 11.8, eight at 49.9 instead
+  of 31.3, with the same settings.
+
 ## [0.18.3] - 2026-12-25
 
 ### Changed

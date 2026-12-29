@@ -11,6 +11,32 @@ struct blk_iq1_m {
 };
 static_assert(sizeof(blk_iq1_m) == 56);
 
+// 8 * grid + delta + 9 (0 .. 18) of 8 elements by the 11-bit grid index and, above it, the delta's sign
+struct Iq1Codes {
+    alignas(64) uint64_t v[4096];
+};
+inline constexpr Iq1Codes make_iq1_codes() {
+    Iq1Codes t{};
+    for (int i = 0; i < 4096; i++)
+        for (int j = 0; j < 8; j++)
+            t.v[i] |= (uint64_t)(8 * (int8_t)(iq1s_grid[i & 2047] >> 8 * j & 255) + (i & 2048 ? -1 : 1) + 9) << 8 * j;
+    return t;
+}
+inline constexpr auto kIq1Codes = make_iq1_codes();
+
+// vpshufb patterns: word 2 i of a lane into every word of the low lane, word 2 i + 1 into the high one's
+struct WordPairs {
+    alignas(32) uint8_t v[4][32];
+};
+inline constexpr WordPairs make_word_pairs() {
+    WordPairs t{};
+    for (int i = 0; i < 4; i++)
+        for (int k = 0; k < 32; k++)
+            t.v[i][k] = (uint8_t)(4 * i + k / 16 * 2 + k % 2);
+    return t;
+}
+inline constexpr auto kWordPairs = make_word_pairs();
+
 }
 
 namespace FB_NS {
@@ -31,10 +57,17 @@ struct IQ1_M {
 
     static FB_INLINE int dsign(const B& b, int c, int l) { return b.qh[2 * c + l / 2] & (8 << 4 * (l & 1)) ? -1 : 1; }
 
+    // the float of a block that its integer sub-block scales multiply (gemm.h mk_i8b)
+    static FB_INLINE float dsb(const B& b) {
+        uint16_t sc[4];
+        memcpy(sc, b.scales, 8);
+        return f16((uint16_t)((sc[0] >> 12) | (sc[1] >> 8 & 0xf0) | (sc[2] >> 4 & 0xf00) | (sc[3] & 0xf000))) * 0.125f;
+    }
+
     static FB_INLINE void scales(const B& b, int c, float& d0, float& d1) {
         uint16_t sc[4];
         memcpy(sc, b.scales, 8);
-        float d = f16((uint16_t)((sc[0] >> 12) | (sc[1] >> 8 & 0xf0) | (sc[2] >> 4 & 0xf00) | (sc[3] & 0xf000))) * 0.125f;
+        float d = dsb(b);
         int v = sc[c / 2] >> 6 * (c % 2);
         d0 = d * (float)(2 * (v & 7) + 1);
         d1 = d * (float)(2 * (v >> 3 & 7) + 1);
@@ -94,6 +127,44 @@ struct IQ1_M {
         float d0, d1;
         scales(b, c, d0, d1);
         s = bcast2(d0, d1);
+    }
+
+    // gemm.h mk_i8b (AVX2): a block's 32 indices into kIq1Codes and integer scales 2 sc + 1, for its groups
+    struct Open {
+        alignas(16) uint16_t at[32];
+        __m256i sc[2];   // of the first and the last 8 groups of 16, in both lanes
+        __m256i bias;    // 9 times the 16 scales
+    };
+
+    static FB_INLINE void open(const B& b, Open& o) {
+        const __m128i low = _mm_set1_epi8(15);
+        for (int i = 0; i < 2; i++) {
+            const __m128i q = _mm_loadu_si128((const __m128i*)(b.qs + 16 * i)), h = _mm_loadl_epi64((const __m128i*)(b.qh + 8 * i));
+            const __m128i n = _mm_unpacklo_epi8(_mm_and_si128(h, low), _mm_and_si128(_mm_srli_epi16(h, 4), low));
+            _mm_store_si128((__m128i*)(o.at + 16 * i), _mm_unpacklo_epi8(q, n));
+            _mm_store_si128((__m128i*)(o.at + 16 * i + 8), _mm_unpackhi_epi8(q, n));
+        }
+
+        const __m256i w = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i*)b.scales)),
+                                              _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 4, 5, 4, 5, 4, 5, 4, 5,
+                                                               6, 7, 6, 7, 6, 7, 6, 7));
+        const __m256i v = _mm256_srli_epi16(_mm256_mullo_epi16(w, _mm256_set1_epi64x(0x0010008004002000)), 13);
+        const __m256i s = _mm256_add_epi16(_mm256_add_epi16(v, v), _mm256_set1_epi16(1));
+        o.sc[0] = _mm256_permute4x64_epi64(s, 0x44);
+        o.sc[1] = _mm256_permute4x64_epi64(s, 0xee);
+        o.bias = _mm256_add_epi16(_mm256_slli_epi16(s, 3), s);
+    }
+
+    // group c of 32: q + 9 (unsigned, so no signs; bias256 takes the 9s off again) and its scales (x = dsb * that * q)
+    static FB_INLINE void dec256u(const Open& o, int c, __m256i& u, __m256i& sc) {
+        const uint16_t* p = o.at + 4 * c;
+        u = _mm256_set_epi64x(kIq1Codes.v[p[3]], kIq1Codes.v[p[2]], kIq1Codes.v[p[1]], kIq1Codes.v[p[0]]);
+        sc = _mm256_shuffle_epi8(o.sc[c / 4], _mm256_load_si256((const __m256i*)kWordPairs.v[c % 4]));
+    }
+
+    // 9 * sum(scale * a) of a block, from the activations' 16 group sums (Q8_K bsums)
+    static FB_INLINE __m256i bias256(const Open& o, const int16_t* bsums) {
+        return _mm256_madd_epi16(o.bias, _mm256_loadu_si256((const __m256i*)bsums));
     }
 #endif
 };

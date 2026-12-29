@@ -1191,9 +1191,10 @@ struct Model {
             mo.ord.push_back(k);
         std::sort(mo.ord.begin(), mo.ord.end(), [&](int i, int j) { return mo.used[i] < mo.used[j]; });
 
-        // few misses: each expert's rows in chunks over the workers, up to 16 (whole panels of 64 columns each, as the CPU
-        // GEMM writes them: span)
-        mo.C = std::clamp(workers / std::max(n, 1), 1, 16);
+        // few misses: each expert's rows in chunks over the workers, about 3 a worker in all, so that a slow one (its core's
+        // other hyperthread runs a GPU lane) takes fewer of them (whole panels of 64 columns each, as the CPU GEMM writes
+        // them: span)
+        mo.C = std::clamp((3 * workers + n - 1) / std::max(n, 1), 1, FF / 64);
 
         mo.xe.resize(n);
         mo.h.resize(n);

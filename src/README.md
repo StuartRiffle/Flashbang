@@ -50,7 +50,9 @@ offset, activations Q8_0 / Q8_1 / Q8_K), `bf16` (AVX512_BF16 dot), `amx-i8`, `am
   `dec256u`, Q2_K, Q4_K, Q5_K, Q6_K) against Q8_K: vpmaddwd applies the scales, int32 sums over each 256 block, one
   float step per block; Q2_K's, Q4_K's and Q5_K's mins come in once per block from Q8_K's group sums. Those three take
   it at any row count (4-row tiles), about twice the packed path's speed (Q5_K and Q6_K at one row: 36 and 27 GOP/s
-  against 19 for `mk_i8`).
+  against 19 for `mk_i8`), and so do IQ2_XXS, IQ2_XS and IQ1_M. IQ1_M's blocks are opened first (`W::Open`: table
+  indices and scales), its codes come biased to unsigned from a table and the bias comes off per block like a min (one
+  row at 32 GOP/s instead of 9, four at 73 instead of 17, 5950X, one thread, 2304 x 5120).
 - **Packed driver** (more rows, BLIS-like): per panel of up to 512 columns, K block and row block, each weight
   micro-panel is decoded once into an L1-sized buffer (int8 records, or fp32 transposed for a 6 x 16 outer-product
   FMA kernel) and reused by every row tile. A persistent thread pool splits N panels, and rows when there are fewer
