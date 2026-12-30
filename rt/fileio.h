@@ -493,20 +493,26 @@ struct BlobLru {
         }
     }
 
-    // an n-byte blob for a load: a spare one of that size, else a new one; returns to sp when its last holder drops it
+    // an n-byte blob for a load: a spare one of that size (a pinned one first), else a new one; returns to sp when its last
+    // holder drops it
     Blob blob(size_t n) {
         heap::Scope scope(tag);
         unique_ptr<Bytes> raw;
         const size_t lim = pool;
         if (lim) {
             lock_guard l(sp->mu);
-            for (auto& b : sp->v)
-                if (b->size() == n) {
-                    raw = std::move(b);
-                    b = std::move(sp->v.back());
-                    sp->v.pop_back();
-                    break;
+            size_t at = sp->v.size();
+            for (size_t i = 0; i < sp->v.size(); i++)
+                if (sp->v[i]->size() == n && (at == sp->v.size() || pins.has(sp->v[i]->data()))) {
+                    at = i;
+                    if (pins.has(sp->v[i]->data()))
+                        break;
                 }
+            if (at < sp->v.size()) {
+                raw = std::move(sp->v[at]);
+                sp->v[at] = std::move(sp->v.back());
+                sp->v.pop_back();
+            }
         }
         if (!raw) {
             raw = make_unique<Bytes>(n);

@@ -574,7 +574,7 @@ struct Pump {
         return te;
     }
 
-    // a promotion plan done: per GPU a mark when its slot map was patched, with that GPU's swaps
+    // a promotion plan done: a mark for each patch of a GPU's slot map, with its swaps
     void promoted(Step* s) {
         if (g_tel.xrow < 0)
             return;
@@ -584,8 +584,8 @@ struct Pump {
                 continue;
 
             uint32_t n = 0;
-            for (auto& u : s->jobs)
-                n += u->kind == K_COPY && u->lane == j->lane && u->stream == 1;
+            for (Job* u : j->deps)
+                n += u->lane == j->lane;
             g_tel.emit({ j->t_end, j->t_end, s->id, n, (uint16_t)(g_tel.xrow + 1), K_LOAD, 0, -1, 0 });
         }
     }

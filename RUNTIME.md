@@ -893,7 +893,8 @@ mixer L+1 ...
 
 - No misses (every expert resident in that layer): no CPU leg at all. Otherwise the combine waits on the CPU sum
   (a completion edge; with no actual misses that step it completes as soon as the routing lands).
-- Steps of up to `HOST_T` (16) tokens have no d2h copy: the route graph's routing branch ends with a kernel that writes
+- Steps of up to `HOST_T` (16) tokens have no d2h copy (DeepSeek with its drafter and Hy4.1 the same), which would
+  wait behind a promotion's bundles on the copy engine: the route graph's routing branch ends with a kernel that writes
   the routing and `xf` into the mapped staging (M5N: its pre_route job, ahead of the mixer), and the CPU leg starts when
   the route job's event completes. Every layer's route graph does it where any expert is on the CPU, so one graph a
   shape serves whatever the residency.
@@ -1140,8 +1141,9 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   Promotions (`promote`) run alongside the steps: each layer has up to 8 spare slots (`expert_spares`, default 8; `-1`
   uses 0 when `promote` is off; fewer frees VRAM for more resident experts), and per spare the j-th best non-resident
   expert replaces the j-th worst resident one when their scores differ by more than 1.5 times their noise (the root of
-  their sum), the largest margins first. Bundles go through a 32-bundle pinned ring to the h2d stream, then a patch of
-  `dslot` on the layer's compute stream switches them in (earlier steps keep the old map, later ones the new). Freed
+  their sum), the largest margins first. Bundles not pinned already go through a 32-bundle pinned ring to the h2d stream;
+  every 8 swaps of a GPU a patch of `dslot` on its compute stream switches them in (earlier steps keep the old map, later
+  ones the new). Freed
   slots are spares again after the plan, reused once the steps that may still read them are done (the conductor's
   fence).
   The constants come from replaying routing dumps (`FB_ROUTES=<file>` writes one) of stories, code, reasoning, chat,
@@ -1182,10 +1184,13 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
     layer's total to a constant `S0` (preventing early layers processed first in a long step from losing DRAM slots
     to later layers), evictions always pick the lowest `drec` score (including decode), and misses on prompt steps of
     at least 256 tokens skip caching when scored no higher than the cache floor.
-  - A promotion takes its hot expert out of DRAM (it moves to the GPU; a `copy` in the timeline, a `load` only when
-    DRAM lacks it and it is read from the files, which bench counts) and copies its cold one back from its slot:
-    d2h into an 8-bundle pinned ring, paced by the hot reads, then an IO worker. Most of those are hit on the CPU
-    later; without it a demoted expert is a file read away even when the cache could hold every CPU expert.
+  - A promotion copies its hot expert from DRAM (a `copy` in the timeline, a `load` only when DRAM lacks it and it is
+    read from the files, which bench counts) and its cold one back from its slot: d2h into an 8-bundle pinned ring, paced
+    by the hot reads, then an IO worker. The cold one takes the hot one's place in DRAM once the patch that switches them
+    has run, so a step before it still finds the hot one there. Bundles in pinned memory (HY's and DSF's hybrid pins most of
+    the cache, 2.10) are copied from and to their place, without the rings: a copy in RAM slows the CPU experts beside it.
+    Most demoted experts are hit on the CPU later; without the copy one is a file read away even when the cache could hold
+    every CPU expert.
   - Up to 32 freed bundles (48 on M5N) are returned to a spare pool via a shared-pointer deleter and reused by the
     next loads of their size: fresh pages cost about as much as the read itself.
   - `xreads` in the stats counts the bundles read from the file (TUNING.md 2.1).

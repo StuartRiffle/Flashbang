@@ -198,6 +198,7 @@ struct Model {
     float* hmind = nullptr;   // rows of the residual for Residual view (last stage)
     float* hwts;
     int *hids, *hpos;
+    bool stage = false;   // some layer here has experts on the CPU: route() stages their input for T <= HOST_T
     Meta* hm;
     Meta* hdm = nullptr;        // the drafter's (last stage): its rows, inputs, tokens, confidences
     float *hdx = nullptr, *hdconf = nullptr;
@@ -210,6 +211,7 @@ struct Model {
     static constexpr int MMA_T = 64;                   // tokens a step from which the experts run on the tensor cores
     static size_t a2() { return (size_t)(PT + 2) * TOPK; }   // the experts' rows a pass or lot
     static constexpr int RC = 8;                       // the CPU sum in RC column chunks
+    static constexpr int HOST_T = 16;                  // steps up to this long stage the CPU leg's input in route()
 
     Model(TensorCache& t, GpuLane* gl, CpuLane* c, XCache* x_, int a_, int b_, int ns) : tc(t), g(gl), cpu(c), xc(x_), l0(a_), l1(b_), nslot(ns) {
         std::fill(eng, eng + NL, -1);
@@ -634,11 +636,17 @@ struct Model {
         graphs.run((uint64_t)key << 16 | T, st, f, key % 1024);
     }
 
+    // route() stages the CPU leg's input of T tokens (in every layer, so the graphs hold whatever residency comes)
+    bool staged(int T) const { return stage && T <= HOST_T; }
+
     void prepare_graphs(int T, cudaStream_t st) {
         graphs.preparing = true;
+        stage = false;
+        for (int l = std::max(l0, NDENSE); l < l1; l++)
+            stage |= (int)xc->L[l].ex.size() < NE;
         for (int l = l0; l < l1; l++) {
             run(l * 8, T, st, [&](cudaStream_t q) { mixer(l, T, q); });
-            run(l * 8 + 1, T, st, [&](cudaStream_t q) { route(l, T, q); });
+            run(l * 8 + 1, T, st, [&](cudaStream_t q) { route(l, T, q, staged(T)); });
             run(l * 8 + 3, T, st, [&](cudaStream_t q) { combine(l, T, q); });
             if (!xc->L[l].ex.empty())
                 run(l * 8 + 2, T, st, [&](cudaStream_t q) { moe(l, T, q); });
@@ -766,7 +774,9 @@ struct Model {
     }
 
     // layer l's FFN up to the experts: its coefficients, its input, routing, the latent and the shared expert (layer 0: its FFN)
-    void route(int l, int T, cudaStream_t st) {
+    // host: the routing and the experts' input rows also into the CPU leg's mapped staging (staged(T)): a copy
+    // would wait behind a promotion's
+    void route(int l, int T, cudaStream_t st, bool host = false) {
         Layer& lw = L[l];
         gemm(lw.hc_fn[1], R, raw, T, st);
         hy_hc_in(raw, R, fp(lw.hc_scale[1]), fp(lw.hc_base[1]), fp(lw.ffn_norm), eps, heps, mag, true, mixf, xf, T, st);
@@ -782,6 +792,11 @@ struct Model {
         gemm(lw.router, xf, lg, T, st);
         hy_route(lg, fp(lw.bias), rscale, T, ids, wts, xc->L[l].dslot, ng, gslot, goff, rows, pos, nmiss, st);
         gemm(lw.ldown, xf, zl, T, st);
+        if (host) {
+            const size_t o = l * at();
+            const int A = T * TOPK;
+            op_copies({ { hids + o, hwts + o, hpos + o, hxf }, { ids, wts, pos, zl }, { A, A, A, T * DL } }, st);
+        }
         gemm(lw.sh_gate, xf, hg, T, st, &lw.ldown);
         gemm(lw.sh_up, xf, hu, T, st, &lw.sh_gate);
         hy_swiglu(hg, hu, (size_t)T * FF, st);
@@ -2166,7 +2181,7 @@ struct Pipe {
                 prev = long_ffn(s, m, l, T, mix, last_routing, ls);
                 continue;
             }
-            Job* rt = gpu(*m, K_ROUTE, l, [m, l, T](cudaStream_t q) { m->run(l * 8 + 1, T, q, [=](cudaStream_t sq) { m->route(l, T, sq); }); });
+            Job* rt = gpu(*m, K_ROUTE, l, [m, l, T](cudaStream_t q) { m->run(l * 8 + 1, T, q, [=](cudaStream_t sq) { m->route(l, T, sq, m->staged(T)); }); });
             edge(mix, rt);
 
             Job* cpu_sum = nullptr;
@@ -2178,19 +2193,24 @@ struct Pipe {
                     m->xc->n_hit += T * TOPK;
                     m->xc->n_all += T * TOPK;
                 } else {
-                    Job* to_cpu = add_job(s, m->g, K_COPY, l, 2);
-                    to_cpu->what = C_TO_CPU;
-                    to_cpu->gpu = [m, l, T](Job&, void* st) {
-                        const size_t A = (size_t)T * TOPK, o = l * m->at();
-                        CK(cudaMemcpyAsync(m->hids + o, m->ids, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
-                        CK(cudaMemcpyAsync(m->hwts + o, m->wts, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
-                        CK(cudaMemcpyAsync(m->hpos + o, m->pos, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
-                        CK(cudaMemcpyAsync(m->hxf, m->zl, (size_t)T * DL * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
-                    };
+                    // the routing and the experts' input rows to the CPU: from the routing graph for small steps, else a copy
+                    Job* to_cpu = rt;
+                    if (!m->staged(T)) {
+                        to_cpu = add_job(s, m->g, K_COPY, l, 2);
+                        to_cpu->what = C_TO_CPU;
+                        to_cpu->gpu = [m, l, T](Job&, void* st) {
+                            const size_t A = (size_t)T * TOPK, o = l * m->at();
+                            CK(cudaMemcpyAsync(m->hids + o, m->ids, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                            CK(cudaMemcpyAsync(m->hwts + o, m->wts, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                            CK(cudaMemcpyAsync(m->hpos + o, m->pos, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                            CK(cudaMemcpyAsync(m->hxf, m->zl, (size_t)T * DL * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                        };
 
-                    to_cpu->aux = (uint32_t)((size_t)T * (3 * TOPK * 4 + DL * 4));
-                    edge(rt, to_cpu);
-                    last_routing = to_cpu;
+                        to_cpu->aux = (uint32_t)((size_t)T * (3 * TOPK * 4 + DL * 4));
+                        edge(rt, to_cpu);
+                        last_routing = to_cpu;
+                    }
+
                     auto mo = make_shared<Model::Moe>();
                     int nw = 0;
                     for (CpuLane* c : m->xc->lane)

@@ -688,16 +688,19 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     // Promotions alongside the running steps (CPU policy). Per layer up to one a spare slot: the j-th highest scoring
     // expert that is not resident replaces the j-th lowest resident one when their scores differ by more than Z times
     // their noise (Poisson: the root of their sum), the largest margins first. A bundle goes to a spare slot (an IO
-    // worker into a ring of RING pinned bundles, then the GPU's h2d stream), then a patch of the slot map on the compute
-    // stream that runs the layer: steps launched before it use the old residency, later ones the new. The host maps
+    // worker into a ring of RING pinned bundles, then the GPU's h2d stream), then, every PATCH swaps of a GPU, a patch of
+    // the slot map on its compute stream: steps launched before it use the old residency, later ones the new. The host maps
     // change at once (the next plan builds on them); the cold experts' slots are spares again only after the plan, and
     // reused only after the steps in flight when its patch ran (the conductor's fence). One plan in flight at a time.
     // With DRAM caches (no full preload) a cold expert goes back into its cache from its slot (the d2h stream into a
-    // ring of BACK pinned bundles, then an IO worker), one with each hot expert's read
+    // ring of BACK pinned bundles, then an IO worker), one with each hot expert's read, and takes the hot one's place there
+    // once the patch is done: until then steps compute the hot one from DRAM. Bundles in pinned memory (fio::pins) are
+    // copied from there and to there, without the rings: a copy in RAM slows the CPU experts beside it
     static constexpr int SP = 8;         // spare slots a layer
     static constexpr int PB = SP * NL;   // swaps a plan at most
     static constexpr int RING = 32;      // pinned bundles
     static constexpr int BACK = 8;       // pinned bundles of demoted experts
+    static constexpr int PATCH = 8;      // swaps a slot-map patch
     static constexpr double Z = 1.5;     // noise multiple (lower adapts faster, higher churns less under load)
     uint8_t* ring = nullptr;             // RING pinned bundles
     uint8_t* back = nullptr;             // BACK pinned bundles (DRAM caches only)
@@ -744,8 +747,46 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         s->id = id;
         s->wave = -1;
         s->t0 = now_ns();
-        vector<int> np(gpu.size(), 0);
-        vector<vector<Job*>> ups(gpu.size());
+        struct Trade {
+            fio::BlobLru* from;   // the hot expert's cache
+            fio::BlobLru* to;     // the cold one's (null: not kept)
+            uint64_t hot, cold;
+            fio::BlobLru::Blob h, b;   // the hot bundle where it is pinned; the cold one's
+        };
+        vector<int> np(gpu.size(), 0), done(gpu.size(), 0);   // per GPU: swaps so far, and those with a patch
+        vector<vector<Job*>> ins(gpu.size());                 // the next patch's uploads and copies into DRAM
+        vector<shared_ptr<vector<Trade>>> trades(gpu.size());
+        for (auto& t : trades)
+            t = make_shared<vector<Trade>>();
+        auto flush = [&](int g) {
+            if (np[g] == done[g])
+                return;
+
+            Job* pj = add_job(s, gpu[g], K_LOAD, -1, 0);
+            pj->gpu = [p = patch[g] + 4 * done[g], n = 2 * (np[g] - done[g])](Job&, void* st) { op_patch(p, n, (cudaStream_t)st); };
+            for (Job* j : ins[g])
+                edge(j, pj);
+            if (!full) {
+                Job* tj = add_job(s, io, K_COPY, -1);
+                tj->cpu = [t = trades[g]](Job&, int) {
+                    heap::Scope scope(heap::Experts);
+                    for (auto& x : *t) {
+                        x.from->erase(x.hot);
+                        if (x.to)
+                            x.to->put(x.cold, x.b);
+                        x.h.reset();
+                        x.b.reset();
+                    }
+                };
+
+                edge(pj, tj);
+            }
+
+            done[g] = np[g];
+            ins[g].clear();
+            trades[g] = make_shared<vector<Trade>>();
+        };
+
         vector<Job*> sent;              // every upload in plan order: a ring bundle is read again after its last upload
         vector<Job*> kept;              // every demoted bundle's copy into DRAM, in plan order
         vector<pair<int, int>> freed;   // (layer, slot): spares after this plan
@@ -760,27 +801,40 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             y.spares.pop_back();
             const size_t nb = y.payload();
             uint8_t* buf = ring + (n % RING) * stride;
-            Job* rd = add_job(s, io, K_LOAD, l);   // immutable preload, else the DRAM cache (moves to the GPU), else files
+            const bool keep = back && dram[dom(c)]->cap >= nb;
+            auto& tr = *trades[y.gpu];
+            tr.push_back({ full ? nullptr : dram[dom(h)].get(), keep ? dram[dom(c)].get() : nullptr, (uint64_t)l * NE + h,
+                           (uint64_t)l * NE + c, {}, {} });
+            const auto trade = [t = trades[y.gpu], i = tr.size() - 1]() -> Trade& { return (*t)[i]; };
+            Job* rd = add_job(s, io, K_LOAD, l);   // immutable preload, else the DRAM cache, else files
             rd->aux = (uint32_t)nb;
-            rd->cpu = [this, &y, l, h, buf, nb](Job& j, int) {
+            rd->cpu = [this, &y, l, h, buf, nb, trade](Job& j, int) {
+                heap::Scope scope(heap::Experts);
+                Trade& x = trade();
+                if (x.to)
+                    x.b = x.to->blob(nb);
                 j.kind = K_COPY;   // in the timeline a load only when it reads the files
                 if (full)
                     memcpy(buf, preloaded(l, h), nb);
-                else if (auto bb = dram[dom(h)]->find((uint64_t)l * NE + h))
-                    memcpy(buf, bb->data(), nb);
-                else {
+                else if (auto bb = dram[dom(h)]->find((uint64_t)l * NE + h)) {
+                    if (fio::pins.has(bb->data()))
+                        x.h = bb;
+                    else
+                        memcpy(buf, bb->data(), nb);
+                } else {
                     j.kind = K_LOAD;
                     read_bundle(y, h, buf);
                     n_promo_read++;
                 }
-                if (!full)
-                    dram[dom(h)]->erase((uint64_t)l * NE + h);
             };
 
             Job* up = add_job(s, gpu[y.gpu], K_COPY, l, 1);
             up->what = C_XIN;
             uint8_t* dst = y.slab + (size_t)to * y.bytes;
-            up->gpu = [dst, buf, nb](Job&, void* st) { CK(cudaMemcpyAsync(dst, buf, nb, cudaMemcpyHostToDevice, (cudaStream_t)st)); };
+            up->gpu = [dst, buf, nb, trade](Job&, void* st) {
+                const Trade& x = trade();
+                CK(cudaMemcpyAsync(dst, x.h ? x.h->data() : buf, nb, cudaMemcpyHostToDevice, (cudaStream_t)st));
+            };
             up->aux = (uint32_t)nb;
             edge(rd, up);
             if (prev)
@@ -789,20 +843,22 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
                 edge(sent[n - RING], rd);
             prev = rd;
             sent.push_back(up);
-            ups[y.gpu].push_back(up);
-            if (back && dram[dom(c)]->cap >= nb) {
+            ins[y.gpu].push_back(up);
+            if (keep) {
                 uint8_t* bb = back + (kept.size() % BACK) * stride;
                 const uint8_t* src = y.slab + (size_t)from * y.bytes;
                 Job* dn = add_job(s, gpu[y.gpu], K_COPY, l, 2);
                 dn->what = C_XOUT;
-                dn->gpu = [bb, src, nb](Job&, void* st) { CK(cudaMemcpyAsync(bb, src, nb, cudaMemcpyDeviceToHost, (cudaStream_t)st)); };
+                dn->gpu = [bb, src, nb, trade](Job&, void* st) {
+                    uint8_t* b = trade().b->data();
+                    CK(cudaMemcpyAsync(fio::pins.has(b) ? b : bb, src, nb, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                };
                 dn->aux = (uint32_t)nb;
                 Job* kp = add_job(s, io, K_COPY, l);
-                kp->cpu = [this, l, c, bb, nb](Job&, int) {
-                    heap::Scope scope(heap::Experts);
-                    auto b = dram[dom(c)]->blob(nb);
-                    memcpy(b->data(), bb, nb);
-                    dram[dom(c)]->put((uint64_t)l * NE + c, b);
+                kp->cpu = [bb, nb, trade](Job&, int) {
+                    uint8_t* b = trade().b->data();
+                    if (!fio::pins.has(b))
+                        memcpy(b, bb, nb);
                 };
 
                 edge(rd, dn);
@@ -810,6 +866,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
                 if (kept.size() >= BACK)
                     edge(kept[kept.size() - BACK], dn);
                 kept.push_back(kp);
+                ins[y.gpu].push_back(kp);
             }
             int64_t* pt = patch[y.gpu] + 4 * np[y.gpu]++;
             pt[0] = (int64_t)(y.dslot + h);
@@ -824,19 +881,14 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             on_gpu[l * NE + c] = false;
             on_gpu[l * NE + h] = true;
             n_promo++;
+            if (np[y.gpu] - done[y.gpu] == PATCH)
+                flush(y.gpu);
         }
 
+        for (size_t g = 0; g < gpu.size(); g++)
+            flush((int)g);
         for (auto [l, slot] : freed)
             L[l].spares.push_back(slot);
-        for (size_t g = 0; g < gpu.size(); g++) {
-            if (!np[g])
-                continue;
-
-            Job* pj = add_job(s, gpu[g], K_LOAD, -1, 0);
-            pj->gpu = [p = patch[g], n = 2 * np[g]](Job&, void* st) { op_patch(p, n, (cudaStream_t)st); };
-            for (Job* up : ups[g])
-                edge(up, pj);
-        }
 
         return s;
     }
