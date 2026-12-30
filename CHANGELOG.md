@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.18.4] - 2026-12-29
+
 ### Added
 
 - **Trials of settings over the API** (`/tune/trial`, `/tune/keep`, `/tune/revert`, `/tune/history`, `/tune/settings`): an agent
@@ -31,6 +33,10 @@ settings, packages or the engine protocol.
   on the tensor cores. On that 3090 a 3.8K-token prompt starts to answer after 7 seconds instead of 41, a 15.6K one after 17
   instead of 128. The buffers take about 1 GiB of VRAM from the resident experts (`step_tokens 256` gives it back).
 - **The pinned part of the expert cache wastes no RAM** where a quant's experts differ in size by layer (DeepSeek's Q2: 8 GiB).
+- **Q2_K and Q3_K experts run faster on CPUs with AVX-512 VNNI** (by NomenAK): direct kernels, 5 and 4 times as fast at one row. How
+  many rows they and the MXFP4 one take is timed on this CPU at the start (`cpu_calibrate`).
+- **Mistral 5 Nano drafts by copying from its own context** (by NomenAK; `copy_drafts`, at most 3 tokens a step), also without
+  its MTP layer: replies that repeat their context, such as edited code, came 45 - 49% faster with `mtp 0`.
 
 ## [0.18.3] - 2026-12-25
 

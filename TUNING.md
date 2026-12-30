@@ -133,7 +133,9 @@ python tool\load.py --n 16                                        the same throu
   256-token step routes to nearly every expert of every layer, so in such steps the CPU's experts bind prefill; a long step
   (up to 8192 tokens, RUNTIME.md 2.3) reads each expert once for all its rows and streams part of them to the GPU. Of
   a 3.9K-token step's 7.1 s on one 3090 the attention takes 1.7, uploads 5.0; the CPU's experts and the uploads end
-  together. A deeper ring (12 or 16 parts, not 8) gains 1%. Long steps on several GPUs are not measured yet. The stats line's `prefill_s` is a 250 ms sample; time long prompts with bench's
+  together. A deeper ring (12 or 16 parts, not 8) gains 1%. With a 4090
+  beside it (`--slots 8 --kv-pages 256 --expert-dram-mib 80000`) that prompt's first token comes after 5.9 s, 22 in
+  256-token steps, with 3496 resident experts instead of 3856. The stats line's `prefill_s` is a 250 ms sample; time long prompts with bench's
   first-token time. One stream's token waits on a CPU leg in every layer (2-3 misses each): the misses split into panel
   ranges, about 3 a worker in all, so that a worker whose core also runs a GPU lane takes fewer (QFN's few misses split
   too). Against at most one a worker, Q2 decoded one stream at 13.6 tok/s instead of 11.5 and eight at 31 instead of 27
