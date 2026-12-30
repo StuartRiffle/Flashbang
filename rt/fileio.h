@@ -335,37 +335,56 @@ inline bool write_file(const string& path, const uint8_t* src, size_t n, bool di
     return true;
 }
 
-// Pinned slots for the expert caches' bundles, which the GPUs then read in place; the heap once all are in use
+// Pinned memory for the expert caches' bundles, which the GPUs then read in place: ranges of whole pages, first fit; the heap
+// where none is long enough
 struct PinSlots {
     uint8_t* base = nullptr;
-    size_t slot = 0, n = 0;   // slot bytes, slots
+    size_t size = 0, most = 0;   // bytes, those of the largest bundle
     mutex mu;
-    vector<uint32_t> free;
+    std::map<size_t, size_t> free;   // offset -> length, no two adjacent
 
-    void init(uint8_t* p, size_t slot_bytes, size_t slots) {
+    static size_t pages(size_t n) { return (n + 4095) / 4096 * 4096; }
+
+    void init(uint8_t* p, size_t bytes, size_t bundle) {
         base = p;
-        slot = slot_bytes;
-        n = slots;
-        for (size_t i = n; i-- > 0;)
-            free.push_back((uint32_t)i);
+        size = bytes;
+        most = bundle;
+        free[0] = size;
     }
 
-    bool has(const void* p) const { return p >= base && p < base + slot * n; }
+    bool has(const void* p) const { return p >= base && p < base + size; }
 
-    void* take(size_t bytes) {   // null: not a bundle, or none is free
-        if (heap::current != heap::Experts || bytes > slot || bytes < slot / 4 * 3)
+    void* take(size_t bytes) {   // null: not a bundle, or no range holds it
+        if (heap::current != heap::Experts || bytes > most || bytes < most / 2)
             return nullptr;
+        const size_t n = pages(bytes);
         lock_guard l(mu);
-        if (free.empty())
-            return nullptr;
-        const size_t i = free.back();
-        free.pop_back();
-        return base + i * slot;
+        for (auto it = free.begin(); it != free.end(); ++it) {
+            const auto [at, len] = *it;
+            if (len < n)
+                continue;
+            free.erase(it);
+            if (len > n)
+                free[at + n] = len - n;
+            return base + at;
+        }
+        return nullptr;
     }
 
-    void give(void* p) {
+    void give(void* p, size_t bytes) {
+        size_t at = (uint8_t*)p - base, len = pages(bytes);
         lock_guard l(mu);
-        free.push_back((uint32_t)(((uint8_t*)p - base) / slot));
+        auto it = free.lower_bound(at);
+        if (it != free.end() && it->first == at + len) {
+            len += it->second;
+            it = free.erase(it);
+        }
+        if (it != free.begin())
+            if (auto b = std::prev(it); b->first + b->second == at) {
+                b->second += len;
+                return;
+            }
+        free[at] = len;
     }
 };
 inline PinSlots pins;
@@ -387,7 +406,7 @@ template <class T> struct PageAlloc {
         return (T*)(p ? p : heap::allocate(n * sizeof(T), AL));
     }
 
-    void deallocate(T* p, size_t) noexcept { pins.has(p) ? pins.give(p) : heap::release(p); }
+    void deallocate(T* p, size_t n) noexcept { pins.has(p) ? pins.give(p, n * sizeof(T)) : heap::release(p); }
     template <class U> void construct(U* p) noexcept { ::new ((void*)p) U; }
     template <class U, class... A> void construct(U* p, A&&... a) { ::new ((void*)p) U(std::forward<A>(a)...); }
     template <class U> bool operator==(const PageAlloc<U>&) const { return true; }

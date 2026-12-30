@@ -108,7 +108,8 @@ Ngram:   mix_2 = t0·m0 ^ t1·m1; mix_3 = mix_2 ^ t2·m2 (m = ple.layer_multipli
 ```
 
 A step of the expert models takes up to 1024 tokens (`step_tokens`; 256 with a DFlash2 drafter) and 64 logit rows: an
-expert's weights, on a GPU or in a CPU leg, are then read once for four times the rows.
+expert's weights, on a GPU or in a CPU leg, are then read once for four times the rows. Mistral 5 Nano's, Hy4.1 Flash's and
+DeepSeek V4.1 Flash's take up to 8192 (2.9, 2.10, 2.3).
 
 MTP (separate `mtp.manifest.txt` in the package): `R'_c = W_fh RMSNorm(R)_c + W_fe RMSNorm(E[next])`, one attention
 and one MoE sublayer (every expert resident) through GR read/write, then the GR mixer and the main lm head. The draft
@@ -277,7 +278,16 @@ of them, through the same CPU legs as the model's layers. `FB_DSPARK_DUMP` write
 Prefill skips the decoder where it can (`Pipe::plan`): layers from 20 on read only layer 20's latents and their own
 windows, so a prompt chunk ending at least 22 pages before both its prompt's end and its next cache point runs layer
 20's latents and nothing after (about half the work of a long prompt); the logits are the same
-(`FB_DSF_FULL_PREFILL=1` runs everything).
+(`FB_DSF_FULL_PREFILL=1` runs everything). A long step that holds such a point runs its decoder layers for the rows from
+there on only.
+
+Long steps are as Hy4.1 Flash's (2.10): up to 8192 tokens on wave 0, all but the routed experts in passes of 256, those in
+lots over the whole step, the misses divided between the CPU and the stream (`expert_policy hybrid`, the default). What
+differs: the ring has 8 parts of 4 slots (a bundle is up to about 10 MB), each layer's stream runs on the layer's own GPU, the
+GPU reads the Engram rows from pinned memory, and the CPU returns the sums of the tokens it computed rows for, not of all.
+
+The attention (`k_attn`) runs on the tensor cores, 32 queries against 64 keys at a time; steps of up to 128 tokens divide each
+head's keys over 2, 4 or 16 blocks, whose sums `k_attn_join` adds.
 
 Vision (`rt/dsf_vision.h`): a ViT of 32 blocks of 1024 over 14 x 14 patches (RMSNorm, 2-D rotary embedding, SwiGLU),
 a 3 x 3 merge and a GELU MLP to 5120; an image's tokens are `[start] ([image] x w [newline]) x h [end]`, the whole block
@@ -795,7 +805,8 @@ end together, by what an expert on the link and a row on the CPU took lately; th
 - Every GPU streams for every layer, through a ring of 12 parts of 8 bundle slots each. Another GPU than the layer's gets the
   step's latents, routing weights and plan through host memory, and its latent sum comes back the same way.
 - The DRAM cache's bundles are in pinned memory as far as the system allows (`fio::PinSlots`; Windows: about half the RAM,
-  less 5 GiB for the rest), and are uploaded from there in place. The others are copied through a pinned staging ring first.
+  less 5 GiB for the rest; each takes the pages it needs, since a quant's bundles may differ in size by layer), and are uploaded
+  from there in place. The others are copied through a pinned staging ring first.
 - While a layer runs, the likeliest misses of the next one (by their scores, those due 8 rows) are queued behind its copies,
   at most two uploads in flight, so the links work through attention. The resident experts run after those parts.
 Only wave 0 takes long steps, and only it has buffers for them; sequences with more than 256 prompt tokens go there.
@@ -969,7 +980,7 @@ loop:
 ```
 
 - `build(w)`: one decode token per decoding sequence of wave w ([next, draft, ..] when it may draft), then prompt chunks
-  up to 256 tokens in all (GLM, M5N and the QFN expert models: `step_tokens`), at most `prefill_budget` beside decode
+  up to 256 tokens in all (GLM, M5N, HY, DSF and the QFN expert models: `step_tokens`), at most `prefill_budget` beside decode
   tokens, at most 64 logit rows / segments (GLM's and M5N's longer steps: 128; `prefill_balance`: a long prompt in equal
   chunks, as many as full ones take). A chunk ends at the next cache point. Only positions its KV pages hold. A sequence
   in a step in flight is skipped.
@@ -993,7 +1004,7 @@ loop:
   every stream.
 - Waves (`waves`, 0: two per GPU for QFN with CPU experts, about four in all for DSF, GLM and M5N, one per GPU for dense
   models or when every expert fits):
-  each has fixed per-stage workspaces sized for 256 tokens (GLM, M5N and the QFN expert models: `step_tokens`), so the count is fixed at startup. The streams are spread
+  each has fixed per-stage workspaces sized for 256 tokens (GLM, M5N and the QFN expert models: `step_tokens`; HY and DSF: wave 0's), so the count is fixed at startup. The streams are spread
   evenly over them. More waves than needed only add weight reads; a count that is not a multiple of the GPUs convoys.
 - Waves in use (QFN with `waves` 0): while the CPU has little to do for them, the decoding sequences share one wave per GPU
   (a step reads each weight once for all of them) and the other waves are for prompts; where CPU experts leave gaps, every
@@ -1153,7 +1164,7 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   spill, steps of 8192 tokens) streams instead: a step of at least `expert_upload_min` prompt tokens sends its misses of at least
   `expert_prefill_rows` rows through a ring of 4 parts of 8 bundle slots in VRAM (batched direct reads into pinned
   slots, through the DRAM cache), which the GPU runs as resident experts while the CPU takes the rest; promotions stay
-  on. HY's hybrid (its default, with `prefill_balance`) streams too, on every GPU: 2.10.
+  on. HY's and DSF's hybrid (their default, with `prefill_balance`) streams too: 2.10, 2.3.
   `expert_host_copies` keeps uploaded bundles in DRAM so evictions need no d2h copy. Promotions are off.
 - **DRAM caches**: per CPU domain a cache of bundles `[gate | up | down]` (M5N's, without a gate, `[up | down]`;
   `expert_dram_mib` split evenly; -1, the
@@ -1680,7 +1691,7 @@ count tuned for QFN can keep a dense model from starting, or slow it. `gpus: 2` 
   `<image>.f32` with it; `--round f16|bf16` rounds where the engine (f16) or vLLM (bf16) does, for the scale of that
   noise; `--make <picture> <image> --size WxH` crops and resizes a picture into an input.
 - `tool/hy_pack.py` converts HY's checkpoint into its text (by quant), Engram, DFly and vision GGUFs (2.6, 2.10);
-  `tool/hy_vis_ref.py` is the reference of its vision encoder, `tool/check_hy.cu` its kernels' check.
+  `tool/hy_vis_ref.py` is the reference of its vision encoder, `tool/check_hy.cu` its kernels' check (`tool/check_dsf.cu`: DSF's).
 - `tool/m5n_pack.py` converts M5N's checkpoint into its text (by quant), MTP and vision GGUFs (2.6, 2.9); `tool/m5n_tok.py`
   its `tekken.json` (v15) into a tokenizers `tokenizer.json` (byte-level BPE, ids the rank + 1000, the 1000 control
   tokens as added tokens 0 - 999, the merges rebuilt from the ranks).

@@ -129,20 +129,25 @@ python tool\load.py --n 16                                        the same throu
   may only fall at layers 8, 14, 20, 24, 28, 32 or 36 (the startup line says when the benchmark's was moved), so it
   runs on at most 8 GPUs. Long prompts run the decoder only near their end and their cache points (RUNTIME.md 2.3): a
   16K-token prompt's first token in 213 s instead of 343 s (`FB_DSF_FULL_PREFILL=1` runs every layer; same output
-  hash; 4090 + 3090, 5950X, `--mode bench --streams 1 --gen 16 --promote 0 --preload wait`). Prefill is bound by the
-  CPU experts: a 256-token step routes to nearly every expert of every layer, so each step streams most of the
-  CPU-side experts from DRAM. The stats line's `prefill_s` is a 250 ms sample; time long prompts with bench's
+  hash; 4090 + 3090, 5950X, `--mode bench --streams 1 --gen 16 --promote 0 --preload wait --step-tokens 256`). A
+  256-token step routes to nearly every expert of every layer, so in such steps the CPU's experts bind prefill; a long step
+  (up to 8192 tokens, RUNTIME.md 2.3) reads each expert once for all its rows and streams part of them to the GPU. Of
+  a 3.9K-token step's 7.1 s on one 3090 the attention takes 1.7, uploads 5.0; the CPU's experts and the uploads end
+  together. A deeper ring (12 or 16 parts, not 8) gains 1%. Long steps on several GPUs are not measured yet. The stats line's `prefill_s` is a 250 ms sample; time long prompts with bench's
   first-token time. One stream's token waits on a CPU leg in every layer (2-3 misses each): the misses split into panel
   ranges, about 3 a worker in all, so that a worker whose core also runs a GPU lane takes fewer (QFN's few misses split
   too). Against at most one a worker, Q2 decoded one stream at 13.6 tok/s instead of 11.5 and eight at 31 instead of 27
   (3090, 5950X, `--mode bench --promote 0 --mtp 0 --preload wait`; the same output hash); `trace.py layers --decode`
   shows the wait.
   **One 24 GB GPU** (Q2 of 1214 on a 3090, 5950X, 128 GB of DDR4-3200): `--vision 0 --mtp 0 --context 32768 --slots 32
-  --kv-pages 640 --expert-spares 1 --reserve-mib 0,400 --expert-dram-mib 98000 --ngram-dram-mib 1024` holds 1884 experts
-  on the GPU, where the defaults hold 1275, and leaves 10 - 13 GiB of RAM free. Stories (`tool/bench_api.py --prose
-  --max-tokens 192`) decode at 20.6 / 29.7 / 42.9 / 55.6 / 66.2 / 76.2 tok/s with 1 / 2 / 4 / 8 / 16 / 32 streams, 74 - 79%
-  of routings on the GPU. Source code prefills (`--prefill`) at 38 tok/s (1.1K tokens, the first prompt of its kind; 73 -
-  99 once promotions followed it), 92 - 99 (3.8K) and 122 (15.6K); `--expert-spares 8` gains nothing.
+  --kv-pages 640 --expert-spares 1 --reserve-mib 0,400 --expert-dram-mib 96000 --ngram-dram-mib 1024` holds 1711 experts
+  on the GPU and leaves 11 - 13 GiB of RAM free. Stories (`tool/bench_api.py --prose
+  --max-tokens 192`) decode at 21.2 / 30.6 / 40.1 / 50.4 / 60.2 / 70.9 tok/s with 1 / 2 / 4 / 8 / 16 / 32 streams, 74 - 76%
+  of routings on the GPU. Source code (`--prefill`) has its first token after 4.4 - 5.2 s (1.1K tokens, 208 - 246 tok/s), 7.2 -
+  7.6 s (3.8K, 493 - 526) and 17 s (15.6K, 911 - 930); in steps of 256 tokens 15.6K took 128 s. The long steps' buffers cost
+  170 resident experts, and decoding 3 - 7% from 8 streams up; `--step-tokens 4096` gives 65 of them back (15.6K then
+  takes 20.5 s). A 3.9K prompt that comes beside three streams (`--late`) has its first token after 7.8 s, not 81, and their gap
+  between tokens meanwhile is about 0.9 s (at most 1.1, not 4.6).
 - **GLM** (GLM 5.3 Flash): two 24 GB GPUs hold about a quarter of its 12,960 experts (8.3 MB each in Q2) beside 160K
   of context, 3000 with DFlash2's 1.25 GiB and 3283 without, and decode finds 51% and 58% of its routings there. The
   hottest quarter by the saved statistics, fixed in advance, would catch 56%: the promotions (70 - 125 a second) add
@@ -328,7 +333,7 @@ python tool\load.py --n 16                                        the same throu
   step against 2.67 over the same dump; in the engine 92 of its experts fit the 1 GiB instead of 57, its DRAM copy
   takes 4.2 GiB instead of 6.7, and one stream ran 12.2 tok/s against 12.4.
   On one 3090 (the settings of the DSF entry above, `--slots 8 --kv-pages 256`, with drafts `--mtp 1 --expert-dram-mib
-  93600`) drafts help one stream of code: 22.6 tok/s against 15.9 (4 x 384 tokens, faster in every round). They do not
+  93600`, in steps of 256 tokens) drafts help one stream of code: 22.6 tok/s against 15.9 (4 x 384 tokens, faster in every round). They do not
   pay with more streams of code (2: 18.8 against 20.9, 4: 28.2 against 27.9) or in stories (1: 20.2 against 21.0, 2: 24.4
   against 27.7): the drafter takes the VRAM of 220 experts.
   With VRAM to spare, give the drafter all of its experts: on four RTX 5090s (Q3, 82% of routings on the GPUs) one

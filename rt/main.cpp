@@ -70,7 +70,7 @@ template <class S> struct QfnArchT {
     using Pipe = qfn::PipeT<S>;
     using XC = typename Model::ExpertCache;
     using Vision = vis::QwenOrGlimmer;
-    static constexpr bool qfn = true, dsf = false, ink = false, glm = false, m5n = false, hy = false;
+    static constexpr bool qfn = true, dsf = false, ink = false, glm = false, m5n = false, hy = false, passes = false;   // (passes: long steps, on wave 0 only)
     static constexpr const char* kind = "qfn";
     static constexpr int NL = S::NL, NE = S::NE, TOPK = S::TOPK, NV = S::NV, D = S::D, DONE = NL + 1;
     // a token's K and V; a page's indexer region; a slot's recurrent state (GDN states, conv tails in f32, the n-gram history)
@@ -94,7 +94,7 @@ struct DsfArch {
     using Pipe = dsf::Pipe;
     using XC = dsf::XCache;
     using Vision = dsf::Vision;
-    static constexpr bool qfn = false, dsf = true, ink = false, glm = false, m5n = false, hy = false;
+    static constexpr bool qfn = false, dsf = true, ink = false, glm = false, m5n = false, hy = false, passes = true;
     static constexpr const char* kind = "dsf";
     static constexpr int NL = dsf::NL, NE = dsf::NE, TOPK = dsf::TOPK, NV = dsf::NV, D = dsf::D, DONE = NL + 1;
     // a token's latents and index keys over the KV sources (layers 2, 8, 14 at 2:1, 20 at 1:1); a slot's window rings
@@ -125,7 +125,7 @@ struct InkArch {
     using Pipe = ink::Pipe;
     using XC = ink::XCache;
     using Vision = ink::Vision;
-    static constexpr bool qfn = false, dsf = false, ink = true, glm = false, m5n = false, hy = false;
+    static constexpr bool qfn = false, dsf = false, ink = true, glm = false, m5n = false, hy = false, passes = false;
     static constexpr const char* kind = "ink";
     static constexpr int NL = ink::NL, NE = ink::NE, TOPK = ink::TOPK, NV = ink::NV, D = ink::D, DONE = ink::DONE;
     // a token's K and V rows of the 8 global visits; a slot's window rings (40 visits) and convolution rings
@@ -145,7 +145,7 @@ struct GlmArch {
     using Pipe = glm::Pipe;
     using XC = glm::XCache;
     using Vision = glm::Vision;
-    static constexpr bool qfn = false, dsf = false, ink = false, glm = true, m5n = false, hy = false;
+    static constexpr bool qfn = false, dsf = false, ink = false, glm = true, m5n = false, hy = false, passes = false;
     static constexpr const char* kind = "glm";
     static constexpr int NL = glm::NL, NE = glm::NE, TOPK = glm::TOPK, NV = glm::NV, D = glm::D, DONE = NL + 1;
     // a token's latent, index key, pool gate and a quarter of a pooled key in each of the 11 attention layers; a slot's
@@ -163,7 +163,7 @@ struct M5nArch {
     using Pipe = m5n::Pipe;
     using XC = m5n::XCache;
     using Vision = m5n::Vision;
-    static constexpr bool qfn = false, dsf = false, ink = false, glm = false, m5n = true, hy = false;
+    static constexpr bool qfn = false, dsf = false, ink = false, glm = false, m5n = true, hy = false, passes = false;
     static constexpr const char* kind = "m5n";
     static constexpr int NL = m5n::NL, NE = m5n::NE, TOPK = m5n::TOPK, NV = m5n::NV, D = m5n::D, DONE = NL + 1;
     // a token's K, V and index key in each of the 8 attention blocks; a slot's GDP states and convolution tails
@@ -180,7 +180,7 @@ struct HyArch {
     using Pipe = hy::Pipe;
     using XC = hy::XCache;
     using Vision = hy::Vision;
-    static constexpr bool qfn = false, dsf = false, ink = false, glm = false, m5n = false, hy = true;
+    static constexpr bool qfn = false, dsf = false, ink = false, glm = false, m5n = false, hy = true, passes = true;
     static constexpr const char* kind = "hy";
     static constexpr int NL = hy::NL, NE = hy::NE, TOPK = hy::TOPK, NV = hy::NV, D = hy::D, DONE = NL + 1;
     // a token's latent, rotary key and a quarter of a pooled key in each of the 12 sparse layers; a slot's rings
@@ -1477,16 +1477,16 @@ int main(int argc, char** argv) {
         if (!A::qfn)
             step_rows = step_tokens > MT ? MSX : MS;
     }
-    if (A::hy)
+    if (A::passes)
         step_tokens = cfg.i("step_tokens") > 0 ? std::clamp(cfg.i("step_tokens"), MT, MTX) : MTX;
     cu_fp4_parts = std::clamp(cfg.i("fp4_parts"), 0, 2);
-    const int TMAX = A::glm || A::m5n || A::hy ? step_tokens : qfn::TMAX, LMAX = A::glm || A::m5n || A::hy ? step_rows : qfn::LMAX;   // tokens, logit rows a step
-    // HY: wave 0 takes the steps of more than MT tokens (every GPU streams experts for them), the others hold no buffers for them
-    auto tmax = [&](int w) { return A::hy && w ? std::min(TMAX, MT) : TMAX; };
+    const int TMAX = step_tokens, LMAX = A::glm || A::m5n || A::hy ? step_rows : qfn::LMAX;   // tokens, logit rows a step
+    // HY, DSF: wave 0 takes the steps of more than MT tokens (the GPUs stream experts for them), the others hold no buffers for them
+    auto tmax = [&](int w) { return A::passes && w ? std::min(TMAX, MT) : TMAX; };
     auto over_waves = [&](auto& m, auto bytes) {   // the sum of a workspace's bytes
         size_t n = 0;
         for (int w = 0; w < waves; w++) {
-            if constexpr (A::hy)
+            if constexpr (A::passes)
                 m.tm = tmax(w);
             n += bytes();
         }
@@ -1722,7 +1722,7 @@ int main(int argc, char** argv) {
     xc.full = cfg.b("expert_preload_all");
     xc.upload = cfg.s("expert_policy") == "upload" || cfg.s("expert_policy") == "hybrid";
     xc.hybrid = cfg.s("expert_policy") == "hybrid";
-    const bool stream = (A::m5n || A::hy) && xc.hybrid;   // M5N's and HY's hybrid: a prefill step's misses of many rows through a GPU ring
+    const bool stream = (A::m5n || A::passes) && xc.hybrid;   // M5N's, HY's and DSF's hybrid: a prefill step's misses of many rows through a GPU ring
     if (!A::qfn && xc.upload) {
         if (stream)
             printf("expert_policy hybrid: %s streams a prefill step's misses of many rows through a GPU ring\n", A::kind);
@@ -2087,7 +2087,7 @@ int main(int argc, char** argv) {
 
     if (!dense) {
         xc.init(tc.model);
-        if constexpr (A::m5n || A::hy)
+        if constexpr (A::m5n || A::passes)
             if (stream) {   // the stream's ring slots: the largest bundle, 4096-aligned for direct reads
                 size_t mb = 0;
                 for (auto& y : xc.L)
@@ -2540,7 +2540,7 @@ int main(int argc, char** argv) {
                    kv_dram() / 1073741824.0);
 
         // a stream uploads from the cache in place where its bundles are pinned: as many as leave the rest 5 GiB
-        if constexpr (A::hy)
+        if constexpr (A::passes)
             if (stream && !xc.full && dcpus.size() == 1) {
                 WddmBudget wb;
                 wb.init(ndev);
@@ -2549,7 +2549,7 @@ int main(int argc, char** argv) {
                 Space* sp = spaces.add("expert DRAM cache (pinned)", -1, 0);
                 uint8_t* p = n && sp->reserve(n * sb) ? sp->alloc(n * sb, "expert bundles", 4096) : nullptr;
                 if (p)
-                    fio::pins.init(p, sb, n);
+                    fio::pins.init(p, n * sb, sb);
                 printf("expert DRAM cache: %.1f GiB of it pinned (the system allows %.1f GiB)\n", p ? n * sb / 1073741824.0 : 0.0,
                        std::min<size_t>(can, ram_total) / 1073741824.0);
             }
@@ -2965,7 +2965,7 @@ int main(int argc, char** argv) {
                 m.dvoc = dvoc;
                 if constexpr (A::dsf)
                     m.dxc = &dxc;
-                if constexpr (A::hy)
+                if constexpr (A::passes)
                     m.tm = tmax(w);
                 m.init(vram[d], ss[d], pinned, w ? pipes[0].stages[d] : nullptr);
                 if constexpr (A::qfn)
@@ -3620,11 +3620,11 @@ int main(int argc, char** argv) {
 
     // every wave is in use: their number is what keeps the hardware busy (`waves`), the running streams are spread
     // evenly over them
-    auto least = [&](const vector<qfn::Seq*>& act, size_t prompt) {   // the wave with the fewest sequences (HY's long prompts: wave 0)
+    auto least = [&](const vector<qfn::Seq*>& act, size_t prompt) {   // the wave with the fewest sequences (HY's and DSF's long prompts: wave 0)
         vector<int> n(waves, 0);
         for (qfn::Seq* q : act)
             n[q->wave]++;
-        return (int)(std::min_element(n.begin(), n.begin() + (A::hy && prompt > (size_t)MT ? 1 : waves)) - n.begin());
+        return (int)(std::min_element(n.begin(), n.begin() + (A::passes && prompt > (size_t)MT ? 1 : waves)) - n.begin());
     };
 
     // the KV page pool: the free pages; a sequence's pages, taken and given back. A free page that still holds a run of
@@ -4797,7 +4797,7 @@ int main(int argc, char** argv) {
                     for (int v = 0; v < waves; v++)
                         if (!pw[v] && (to < 0 || n[v] < n[to]))
                             to = v;
-                    if (q->wave == w && out(q.get()) && to != w && n[to] < share && (!A::hy || !to || (int)q->pending.size() <= MT)) {
+                    if (q->wave == w && out(q.get()) && to != w && n[to] < share && (!A::passes || !to || (int)q->pending.size() <= MT)) {
                         n[w]--;
                         q->wave = to;
                         n[to]++;

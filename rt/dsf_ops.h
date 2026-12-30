@@ -50,9 +50,10 @@ void dsf_idx_top(const float* sc, int cap, int ratio, int* sel, int t0, int nq, 
 void dsf_cand(const float* sc, int cap, int ratio, uint8_t* cmask, int t0, int nq, const Meta* m, cudaStream_t st);
 // sparse latent attention, 64 heads of 512 over one shared K = V: each query's window (its position and the 127 before,
 // from the layer's ring) and its selected latents (sel rows of 512, -1 unused; null: window only) from the source's
-// pages; softmax with a learned sink per head; out group-major [8][T][8 x 512]
+// pages; softmax with a learned sink per head; out group-major [8][T][8 x 512]; part: DSF_PART floats
+constexpr size_t DSF_PART = (size_t)16 * 64 * 16 * 514;
 void dsf_attn(const float* q, const void* ring, size_t sstride, const void* pages, int ratio, const int* sel, int kvt, const float* sink,
-              float* out, int T, const Meta* m, cudaStream_t st);
+              float* out, float* part, int T, const Meta* m, cudaStream_t st);
 // out[t][g * n + i] = x[g][t][i]: the grouped output projection's 8 groups side by side
 void dsf_group_cat(const float* x, float* out, int T, int n, cudaStream_t st);
 
@@ -68,6 +69,11 @@ void dsf_spark_route(const float* lg, const float* b, float scale, int T, int* i
 // buffers) g *= .. in place
 void dsf_swiglu_rows(const float* gu, float* h, int rows, float c, cudaStream_t st);
 void dsf_swiglu(float* g, const float* u, size_t n, float c, cudaStream_t st);
+// a long step's: the routing alone; a lot's output rows yd added to the sums z of its nu tokens tok, token u's (assignment, row)
+// pairs ent[start[u]] .. ent[start[u + 1]]; n rows of 5120 in host memory added to the rows idx of z
+void dsf_topk(const float* lg, const float* b, const float* bv, float scale, int T, int* ids, float* wts, const Meta* m, cudaStream_t st);
+void dsf_lot_sum(const float* yd, const int* tok, const int* start, const int* ent, const float* wts, float* z, int nu, cudaStream_t st);
+void dsf_add_rows(float* z, const float* y, const int* idx, int n, cudaStream_t st);
 // yg[t] = sum over the token's resident experts k of wts * yd[pos]
 void dsf_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st);
 void dsf_spark_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st);   // 3 a token

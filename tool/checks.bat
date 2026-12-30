@@ -20,6 +20,7 @@ set NV="%CUDA%\bin\nvcc" -O3 -std=c++17 -gencode arch=compute_86,code=[sm_86,com
 %NV% tool\check_m5n.cu build\m5n.obj -o %OUT%\check_m5n.exe || exit /b 1
 %NV% tool\check_gdn.cu build\ops.obj build\fbcu_rt.obj -o %OUT%\check_gdn.exe || exit /b 1
 %NV% -std=c++20 tool\check_hy.cu build\ops.obj build\hy.obj -o %OUT%\check_hy.exe || exit /b 1
+%NV% -std=c++20 tool\check_dsf.cu build\ops.obj build\dsf.obj -o %OUT%\check_dsf.exe || exit /b 1
 
 rem host checks
 set CF=/nologo /O2 /std:c++20 /EHsc /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I"%CUDA%\include" /Fo%OUT%\
@@ -45,6 +46,7 @@ call python tool\check_model.py %OUT%\check_model.exe || exit /b 1
 %OUT%\check_fusion.exe || exit /b 1
 %OUT%\check_m5n.exe || exit /b 1
 %OUT%\check_hy.exe || exit /b 1
+%OUT%\check_dsf.exe || exit /b 1
 %OUT%\check_gdn.exe --no-times || exit /b 1
 node tool\check_terminal.mjs || exit /b 1
 node tool\check_memory_ui.mjs || exit /b 1

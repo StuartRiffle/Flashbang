@@ -1,4 +1,5 @@
-// GPU ops of DeepSeek V4.1 Flash (rt/dsf_ops.h). Straightforward kernels: correctness first, tuned later.
+// GPU ops of DeepSeek V4.1 Flash (rt/dsf_ops.h). Straightforward kernels but the attention's, on the tensor cores
+// (tool/check_dsf.cu checks it).
 #include "dsf_ops.h"
 #include "../cuda/launch.h"
 #include <cuda_fp16.h>
@@ -497,98 +498,209 @@ __global__ void __launch_bounds__(1024) k_cand(const float* sc, int cap, int rat
     collect(key, nb, thr, ntie, [o](int b, int) { o[b] = 1; });
 }
 
-// ---- sparse latent attention: a block per (token, group of 8 heads), a warp per head; a lane owns dims lane + 32 i
+// ---- sparse latent attention on the tensor cores, as rt/hy.cu's k_attn: a block per (token, 32 heads, split of the keys), 32 keys
+// a tile; a warp owns 64 of the 512 dims in q.K and P V, and four heads in the softmax between
+constexpr int AB = 32, AT = 32, AW = 64, KW = AD / AW;   // heads a block, keys a tile, dims a warp, warps
+struct AttnMem {
+    __half k[AT][AD];
+    float s[KW][AB][AT];   // the warps' parts of the scores
+    __half p[AB][AT];
+    float f[AB];           // what the tile's new maximum leaves of the sums so far
+};
 
-constexpr int AT = 8;   // keys a tile
+// c (16 x 8) += a (16 x 16, row major) b (16 x 8, column major): f16 in, f32 sums
+__device__ __forceinline__ void mma(float* c, const uint32_t* a, const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
 
-__global__ void __launch_bounds__(256) k_attn(const float* q, const void* ring, size_t sstride, const void* pages, int ratio, const int* sel,
-                                              int kvt, const float* sink, float* out, int T, const Meta* m) {
-    __shared__ float ks[AT][AD];
-    __shared__ int nsel;
-    const int g = blockIdx.x, t = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31, h = g * 8 + w;
-    const int p = m->pos[t], s = m->tseg[t], slot = m->slot[t];
-    const int nw = min(p + 1, WIN);
+__device__ __forceinline__ uint32_t h2(__half a, __half b) {
+    const __half2 h = __halves2half2(a, b);
+    return *(const uint32_t*)&h;
+}
+
+__global__ void __launch_bounds__(KW * 32) k_attn(const float* q, const void* ring, size_t sstride, const void* pages, int ratio, const int* sel,
+                                                  int kvt, const float* sink, float* out, float* part, int T, const Meta* m) {
+    extern __shared__ char smem[];
+    AttnMem& M = *(AttnMem*)smem;
+    constexpr int G = AB / 16;   // the block's groups of 16 heads: the tensor cores' rows
+    const int t = blockIdx.y, h0 = blockIdx.x * AB, ns = gridDim.z, i = threadIdx.x, w = i >> 5, lane = i & 31;
+    const int r = lane >> 2, c = 2 * (lane & 3), d0 = w * AW;   // a fragment's row (and row + 8), its pair of columns
+    const int p = m->pos[t], s = m->tseg[t], nw = min(p + 1, WIN);
     const int* st = sel ? sel + (size_t)t * ITOP : nullptr;
-    if (!threadIdx.x)
-        nsel = 0;
-    __syncthreads();
+    int ns1 = 0;
     if (st) {   // the selection is ascending with -1 after
-        int c = 0;
-        for (int i = threadIdx.x; i < ITOP; i += blockDim.x)
-            c += st[i] >= 0;
-        c = (int)block_sum((float)c);
-        if (!threadIdx.x)
-            nsel = c;
-        __syncthreads();
+        for (int j = i; j < ITOP; j += blockDim.x)
+            ns1 += st[j] >= 0;
+        ns1 = (int)block_sum((float)ns1);
     }
 
-    const int nk = nw + nsel;
+    const int nk = nw + ns1;   // the window's keys, then the selected latents
+    const int k0 = (int)((int64_t)nk * blockIdx.z / ns), k1 = (int)((int64_t)nk * (blockIdx.z + 1) / ns);
+
+    uint32_t qa[G][AW / 16][4];
+    const float* qh = q + ((size_t)t * AH + h0) * AD + d0 + c;
     const float scale = rsqrtf((float)AD);
-    float qv[AD / 32], acc[AD / 32] = {};
-    const float* qh = q + ((size_t)t * AH + h) * AD;
+    auto q2 = [qh, scale](int h, int d) {
+        const __half2 v = __floats2half2_rn(qh[h * AD + d] * scale, qh[h * AD + d + 1] * scale);
+        return *(const uint32_t*)&v;
+    };
 #pragma unroll
-    for (int i = 0; i < AD / 32; i++)
-        qv[i] = qh[lane + 32 * i] * scale;
-    float mx = -1e30f, l = 0;
-    for (int k0 = 0; k0 < nk; k0 += AT) {
-        const int nt = min(AT, nk - k0);
+    for (int g = 0; g < G; g++)
+#pragma unroll
+        for (int k = 0; k < AW / 16; k++) {
+            qa[g][k][0] = q2(g * 16 + r, k * 16);
+            qa[g][k][1] = q2(g * 16 + r + 8, k * 16);
+            qa[g][k][2] = q2(g * 16 + r, k * 16 + 8);
+            qa[g][k][3] = q2(g * 16 + r + 8, k * 16 + 8);
+        }
+
+    float acc[G][AW / 8][4] = {}, mx[AB / KW], l[AB / KW] = {};
+#pragma unroll
+    for (int j = 0; j < AB / KW; j++)
+        mx[j] = -1e30f;
+
+    for (int kb = k0; kb < k1; kb += AT) {
+        const int nt = min(AT, k1 - kb);
         __syncthreads();
-        {
-            const int kk = threadIdx.x >> 5, d0 = (threadIdx.x & 31) * (AD / 32);
-            if (kk < nt) {
-                const int i = k0 + kk;
-                const void* src;
-                size_t off;
-                if (i < nw) {
-                    src = ring;
-                    off = (size_t)slot * sstride + (size_t)((p - nw + 1 + i) % RING) * AD;
-                } else {
-                    src = pages;
-                    off = lat_at(m, s, st[i - nw], ratio, false);
-                }
+        for (int j = i; j < AT * (AD / 8); j += blockDim.x) {   // 8 dims of a key at a time
+            const int kk = j / (AD / 8), d = j % (AD / 8) * 8;
+            uint4* o = (uint4*)&M.k[kk][d];
+            if (kk >= nt) {
+                *o = make_uint4(0, 0, 0, 0);
+                continue;
+            }
+
+            const int x = kb + kk;
+            const void* src = x < nw ? ring : pages;
+            const size_t off = (x < nw ? (size_t)m->slot[t] * sstride + (size_t)((p - nw + 1 + x) % RING) * AD : lat_at(m, s, st[x - nw], ratio, false)) + d;
+            if (kvt == KV_F16)
+                *o = *(const uint4*)((const __half*)src + off);
+            else
 #pragma unroll
-                for (int e = 0; e < AD / 32; e++)
-                    ks[kk][d0 + e] = ldk(src, off + d0 + e, kvt);
+                for (int e = 0; e < 8; e++)
+                    M.k[kk][d + e] = __float2half(ldk(src, off + e, kvt));
+        }
+
+        __syncthreads();
+#pragma unroll
+        for (int kg = 0; kg < AT / 8; kg++) {   // q.K
+            float v[G][4] = {};
+            const __half* kr = &M.k[kg * 8 + r][d0 + c];
+#pragma unroll
+            for (int k = 0; k < AW / 16; k++) {
+                const uint32_t kv[2] = { *(const uint32_t*)(kr + k * 16), *(const uint32_t*)(kr + k * 16 + 8) };
+#pragma unroll
+                for (int g = 0; g < G; g++)
+                    mma(v[g], qa[g][k], kv);
+            }
+
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                float *a = &M.s[w][g * 16 + r][kg * 8 + c], *b = &M.s[w][g * 16 + r + 8][kg * 8 + c];
+                a[0] = v[g][0], a[1] = v[g][1], b[0] = v[g][2], b[1] = v[g][3];
             }
         }
 
         __syncthreads();
-        float sc[AT], tm = mx;   // the rows past nt hold stale keys: their scores are not used
 #pragma unroll
-        for (int kk = 0; kk < AT; kk++) {
-            float a = 0;
+        for (int j = 0; j < AB / KW; j++) {   // the softmax under a running maximum
+            const int h = w * (AB / KW) + j;
+            float v = 0;
 #pragma unroll
-            for (int i = 0; i < AD / 32; i++)
-                a += qv[i] * ks[kk][lane + 32 * i];
-            sc[kk] = warp_sum(a);
-            if (kk < nt)
-                tm = fmaxf(tm, sc[kk]);
+            for (int x = 0; x < KW; x++)
+                v += M.s[x][h][lane];
+            float tm = lane < nt ? v : -1e30f;
+            for (int o = 16; o; o >>= 1)
+                tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, o));
+            tm = fmaxf(tm, mx[j]);
+            const float f = expf(mx[j] - tm);
+            const __half e = __float2half(lane < nt ? expf(v - tm) : 0.f);
+            M.p[h][lane] = e;
+            l[j] = l[j] * f + warp_sum(__half2float(e));
+            mx[j] = tm;
+            if (!lane)
+                M.f[h] = f;
         }
 
-        const float f = expf(mx - tm);
-        l *= f;
+        __syncthreads();
+
+        uint32_t pa[G][AT / 16][4];
 #pragma unroll
-        for (int i = 0; i < AD / 32; i++)
-            acc[i] *= f;
+        for (int g = 0; g < G; g++) {
+            const float f0 = M.f[g * 16 + r], f1 = M.f[g * 16 + r + 8];
 #pragma unroll
-        for (int kk = 0; kk < AT; kk++) {
-            if (kk < nt) {
-                const float pk = expf(sc[kk] - tm);
-                l += pk;
+            for (int n = 0; n < AW / 8; n++)
+                acc[g][n][0] *= f0, acc[g][n][1] *= f0, acc[g][n][2] *= f1, acc[g][n][3] *= f1;
 #pragma unroll
-                for (int i = 0; i < AD / 32; i++)
-                    acc[i] += pk * ks[kk][lane + 32 * i];
+            for (int k = 0; k < AT / 16; k++) {
+                pa[g][k][0] = *(const uint32_t*)&M.p[g * 16 + r][k * 16 + c];
+                pa[g][k][1] = *(const uint32_t*)&M.p[g * 16 + r + 8][k * 16 + c];
+                pa[g][k][2] = *(const uint32_t*)&M.p[g * 16 + r][k * 16 + 8 + c];
+                pa[g][k][3] = *(const uint32_t*)&M.p[g * 16 + r + 8][k * 16 + 8 + c];
             }
         }
-
-        mx = tm;
+#pragma unroll
+        for (int k = 0; k < AT / 16; k++)   // P V
+#pragma unroll
+            for (int n = 0; n < AW / 8; n++) {
+                const int d = d0 + n * 8 + r, x = k * 16 + c;
+                const uint32_t kv[2] = { h2(M.k[x][d], M.k[x + 1][d]), h2(M.k[x + 8][d], M.k[x + 9][d]) };
+#pragma unroll
+                for (int g = 0; g < G; g++)
+                    mma(acc[g][n], pa[g][k], kv);
+            }
     }
 
-    l += expf(sink[h] - mx);
-    float* o = out + ((size_t)g * T + t) * 8 * AD + (size_t)w * AD;
+    // rows of 512 sums over their weights' sum and the sink's, or (split keys) the partial sums, their maximum and weight for
+    // k_attn_join
+    __syncthreads();
+    if (lane < AB / KW) {
+        const int h = h0 + w * (AB / KW) + lane;
+        if (ns == 1) {
+            const float tm = fmaxf(mx[lane], sink[h]), f = expf(mx[lane] - tm);
+            M.f[h - h0] = f / (l[lane] * f + expf(sink[h] - tm));
+        } else {
+            float* pp = part + (((size_t)t * AH + h) * ns + blockIdx.z) * (AD + 2);
+            pp[AD] = mx[lane];
+            pp[AD + 1] = l[lane];
+        }
+    }
+
+    __syncthreads();
 #pragma unroll
-    for (int i = 0; i < AD / 32; i++)
-        o[lane + 32 * i] = acc[i] / l;
+    for (int g = 0; g < G; g++)
+#pragma unroll
+        for (int x = 0; x < 2; x++) {
+            const int h = g * 16 + r + 8 * x;
+            const float f = ns == 1 ? M.f[h] : 1.f;
+            float* o = ns == 1 ? out + ((size_t)((h0 + h) / 8) * T + t) * 8 * AD + (size_t)(h % 8) * AD : part + (((size_t)t * AH + h0 + h) * ns + blockIdx.z) * (AD + 2);
+#pragma unroll
+            for (int n = 0; n < AW / 8; n++) {
+                o[d0 + n * 8 + c] = acc[g][n][2 * x] * f;
+                o[d0 + n * 8 + c + 1] = acc[g][n][2 * x + 1] * f;
+            }
+        }
+}
+
+__global__ void k_attn_join(const float* part, const float* sink, int T, float* out, int ns) {
+    const int th = blockIdx.x, h = th % AH;   // token * AH + head
+    float* o = out + ((size_t)(h / 8) * T + th / AH) * 8 * AD + (size_t)(h % 8) * AD;
+    const float* pp = part + (size_t)th * ns * (AD + 2);
+    const float sk = sink[h];
+    float M = sk;
+    for (int z = 0; z < ns; z++)
+        M = fmaxf(M, pp[z * (AD + 2) + AD]);
+    float L = expf(sk - M);
+    for (int z = 0; z < ns; z++)
+        L += pp[z * (AD + 2) + AD + 1] * expf(pp[z * (AD + 2) + AD] - M);
+    for (int d = threadIdx.x; d < AD; d += blockDim.x) {
+        float a = 0;
+        for (int z = 0; z < ns; z++)
+            a += pp[z * (AD + 2) + d] * expf(pp[z * (AD + 2) + AD] - M);
+        o[d] = a / L;
+    }
 }
 
 __global__ void k_group_cat(const float* x, float* out, int T, int n) {
@@ -742,6 +854,25 @@ template <int MK_ = MK> __global__ void k_moe_gather(const float* yd, const int*
     }
 
     yg[i] = s;
+}
+
+__global__ void __launch_bounds__(256)
+    k_lot_sum(const float* yd, const int* tok, const int* start, const int* ent, const float* wts, float* z) {
+    const int u = blockIdx.x, e0 = start[u], e1 = start[u + 1];
+    float* y = z + (size_t)tok[u] * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float s = 0;
+        for (int e = e0; e < e1; e++)
+            s += wts[ent[2 * e]] * yd[(size_t)ent[2 * e + 1] * D + d];
+        y[d] += s;
+    }
+}
+
+__global__ void k_add_rows(float* z, const float* y, const int* idx) {
+    const int u = blockIdx.x;
+    float* o = z + (size_t)idx[u] * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x)
+        o[d] += y[(size_t)u * D + d];
 }
 
 // ---- DSpark
@@ -1067,8 +1198,12 @@ void dsf_cand(const float* sc, int cap, int ratio, uint8_t* cmask, int t0, int n
 }
 
 void dsf_attn(const float* q, const void* ring, size_t sstride, const void* pages, int ratio, const int* sel, int kvt, const float* sink,
-              float* out, int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_attn, dim3(AH / 8, T), 256, 0, st, q, ring, sstride, pages, ratio, sel, kvt, sink, out, T, m);
+              float* out, float* part, int T, const Meta* m, cudaStream_t st) {
+    const int ns = T <= 16 ? 16 : T <= 64 ? 4 : T <= 128 ? 2 : 1;   // key splits: decode-sized steps fill the GPU
+    cudaFuncSetAttribute(k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(AttnMem));
+    cu_launch(k_attn, dim3(AH / AB, T, ns), KW * 32, sizeof(AttnMem), st, q, ring, sstride, pages, ratio, sel, kvt, sink, out, part, T, m);
+    if (ns > 1)
+        cu_launch(k_attn_join, T * AH, 128, 0, st, part, sink, T, out, ns);
 }
 
 void dsf_group_cat(const float* x, float* out, int T, int n, cudaStream_t st) {
@@ -1079,6 +1214,18 @@ void dsf_route(const float* lg, const float* b, const float* bv, float scale, in
                int* gslot, int* off, int* rows, int* pos, int* nmiss, const Meta* m, cudaStream_t st) {
     cu_launch(k_topk<>, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, bv, scale, T, ids, wts, m);
     cu_launch(k_moe_plan<>, 1, NE, 0, st, ids, slot, T * MK, ng, gslot, off, rows, pos, nmiss);
+}
+
+void dsf_topk(const float* lg, const float* b, const float* bv, float scale, int T, int* ids, float* wts, const Meta* m, cudaStream_t st) {
+    cu_launch(k_topk<>, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, bv, scale, T, ids, wts, m);
+}
+
+void dsf_lot_sum(const float* yd, const int* tok, const int* start, const int* ent, const float* wts, float* z, int nu, cudaStream_t st) {
+    cu_launch(k_lot_sum, nu, 256, 0, st, yd, tok, start, ent, wts, z);
+}
+
+void dsf_add_rows(float* z, const float* y, const int* idx, int n, cudaStream_t st) {
+    cu_launch(k_add_rows, n, 256, 0, st, z, y, idx);
 }
 
 void dsf_spark_route(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off,

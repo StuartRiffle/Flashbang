@@ -37,6 +37,6 @@ inline constexpr ModelInfo deepseek41_flash = {
     .arch = Arch::DSF,
     .shape = { dsf::D, dsf::NL, dsf::FF, 0, dsf::AH, 1, dsf::NV },
     .image_pad = 129264,
-    .defaults = "ngram_dram_mib 8192",   // a larger Engram row cache
+    .defaults = "expert_policy hybrid; prefill_balance 1; ngram_dram_mib 8192",   // (a larger Engram row cache)
     .was = "DeepSeek-V4.1-Flash-1017",
 };

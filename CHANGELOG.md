@@ -26,6 +26,11 @@ settings, packages or the engine protocol.
   kernels of their own there (1.2 to 4 times as fast), and a layer's few misses are cut finer over the workers. On a 3090 with
   a Ryzen 9 5950X and 128 GB of RAM one stream writes stories at 20.3 tokens a second instead of 11.8, eight at 49.9 instead
   of 31.3, with the same settings.
+- **DeepSeek V4.1 Flash reads long prompts up to 7 times as fast**: a step takes up to 8192 prompt tokens, as Hy4.1 Flash's,
+  the experts missing in VRAM streamed to the GPU beside the CPU's (`expert_policy hybrid`, now its default), and attention runs
+  on the tensor cores. On that 3090 a 3.8K-token prompt starts to answer after 7 seconds instead of 41, a 15.6K one after 17
+  instead of 128. The buffers take about 1 GiB of VRAM from the resident experts (`step_tokens 256` gives it back).
+- **The pinned part of the expert cache wastes no RAM** where a quant's experts differ in size by layer (DeepSeek's Q2: 8 GiB).
 
 ## [0.18.3] - 2026-12-25
 
