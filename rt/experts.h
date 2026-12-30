@@ -108,6 +108,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
 
     Lane* io = nullptr;   // the IO workers: file reads and DRAM copies
     atomic<int> reading{ 0 };   // the steps' bundle() calls in flight: the preload waits while there are any
+    atomic<int> steps{ 0 };     // the waves' steps in flight
 
     // the expert policy (expert_policy): misses computed on the CPU, or exchanged with the GPU cache
     bool upload = false;     // upload or hybrid: misses can be uploaded

@@ -3456,6 +3456,7 @@ int main(int argc, char** argv) {
                 g.sq->mtp_ok = false;
 
         Step* s = fl[w].s = dense ? dpipes[w].plan(segs, next_id++, mtp, after, sig) : pipes[w].plan(segs, next_id++, mtp, after, sig);
+        xc.steps++;
         fl[w].segs = segs;
         fl[w].sig = sig;
         for (auto& g : *segs) {
@@ -3562,6 +3563,7 @@ int main(int argc, char** argv) {
         else
             delete s;
         fl[w].s = nullptr;
+        xc.steps--;
         t_idle[w] = now_ns();
         for (auto& g : *fl[w].segs) {
             const int n = g.draft >= 0 ? g.acc : (int)g.tok.size();

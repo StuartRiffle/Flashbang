@@ -1566,16 +1566,21 @@ struct Model {
 
         // few misses: each expert's rows in chunks over the workers, about 3 a worker in all, so that a slow one (its core's
         // other hyperthread runs a GPU lane) takes fewer of them (whole panels of 64 columns each, as the CPU GEMM writes
-        // them: span)
-        mo.C = std::clamp((3 * workers + n - 1) / std::max(n, 1), 1, FF / 64);
+        // them: span). In more where one expert has many of the rows (a short prompt's): a chunk at most half a worker's
+        // share of them, or the layer waits for the worker that runs it (not beside other steps, whose work fills the wait)
+        size_t Rn = 0, top = 0;
+        for (int e : mo.used) {
+            Rn += mo.rows[e].size();
+            top = std::max(top, mo.rows[e].size());
+        }
+
+        const int even = xc->steps > 1 ? 1 : (int)(2 * workers * top / std::max<size_t>(Rn, 1));
+        mo.C = std::clamp(std::max((3 * workers + n - 1) / std::max(n, 1), even), 1, FF / 64);
 
         mo.xe.resize(n);
         mo.h.resize(n);
         mo.out.resize(n);
         mo.w.resize(n);
-        size_t Rn = 0;
-        for (int e : mo.used)
-            Rn += mo.rows[e].size();
         mo.nrow = T;
         if (g) {
             mo.at.assign(T, -1);
@@ -2284,6 +2289,7 @@ struct Pipe {
             });
 
             rj->lane = pm->xc->io;
+            rj->back = true;   // the experts' reads first: layers before le wait for them
             eng_up[ei] = lng ? rj : copy(*pm, C_NGRAM, le, 1, pm->e[ei], pm->he[ei], (size_t)T * NGH * ED * 4);
             if (!lng)
                 edge(rj, eng_up[ei]);

@@ -150,6 +150,15 @@ python tool\load.py --n 16                                        the same throu
   first ones: GPU 0's first kernel came 1.4 ms after the step's start (mean; at most 10). One at a time and planned behind the
   step: 0.4 ms, 20.3 tok/s instead of 19.3, a step 2.0 ms shorter with the misses and file reads accounted for (2.6 ms of 65 on
   the 3090 alone). Holding them until a GPU is past its layers gained nothing more.
+  A short prompt's rows are uneven over its experts: split so that no chunk is more than half a worker's share, a 43-token
+  prompt's first token comes after 0.98 s instead of 1.15, a layer's CPU leg 23 ms instead of 28 (4090 + 3090, `--mode bench
+  --streams 1 --promote 0 --mtp 0 --preload wait --expert-dram-mib 75000`, the same output hash). Beside other steps the split
+  only shares the workers among them: four such prompts at once had theirs after 3.7 s instead of 3.2, so it is for a step alone.
+  An 8.1K-token step of text the n-gram cache has not seen reads its Engram rows for 0.7 - 1.2 s; with the experts' reads ahead of
+  them layer 1 starts after 0.60 s instead of 0.93 and the step takes 8.35 s instead of 8.70 (four runs each; Hy4.1's 5.92 instead
+  of 6.08, two each).
+  With four streams the drafter costs more than it brings: stories 46.5 tok/s against 51.8 with `--mtp 0` (three runs each), code
+  28.2 against 29.4 (one); with `--mtp-streams 1` stories ran at 47.7, so most of it is the VRAM its experts take.
   **One 24 GB GPU** (Q2 of 1214 on a 3090, 5950X, 128 GB of DDR4-3200): `--vision 0 --mtp 0 --context 32768 --slots 32
   --kv-pages 640 --expert-spares 1 --reserve-mib 0,400 --expert-dram-mib 96000 --ngram-dram-mib 1024` holds 1711 experts
   on the GPU and leaves 11 - 13 GiB of RAM free. Stories (`tool/bench_api.py --prose

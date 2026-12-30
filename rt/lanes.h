@@ -239,6 +239,7 @@ inline void pin_thread(pair<int, int> c) {
 }
 
 // n threads running f(i), pinned round robin to cpus (empty: not pinned); background: at low CPU and IO priority
+// (Windows would give the memory they touch a low one too, for good: the caches they fill would be the first paged out)
 inline vector<thread> spawn(int n, CpuList cpus, bool background, function<void(int)> f) {
     vector<thread> t;
     for (int i = 0; i < n; i++) {
@@ -246,8 +247,11 @@ inline vector<thread> spawn(int n, CpuList cpus, bool background, function<void(
             if (!cpus.empty())
                 pin_thread(cpus[i % cpus.size()]);
 #ifdef _WIN32
-            if (background)
+            if (background) {
+                MEMORY_PRIORITY_INFORMATION mp{ MEMORY_PRIORITY_NORMAL };
                 SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+                SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, &mp, sizeof mp);
+            }
 #else
             if (background)
                 setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
@@ -327,7 +331,10 @@ struct CpuPool {
                     ++it;
                 dq.insert(it, { seq++, j });
             } else {
-                dq.push_back({ seq++, j });
+                auto it = dq.end();
+                while (!j->back && it != dq.begin() && std::prev(it)->j->back)
+                    --it;
+                dq.insert(it, { seq++, j });
             }
         }
 

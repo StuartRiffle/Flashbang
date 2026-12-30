@@ -2099,6 +2099,7 @@ struct Pipe {
             });
 
             rj->lane = pm->xc->io;
+            rj->back = true;   // the experts' reads first: layers before le wait for them
             eng_up[ei] = copy(*pm, C_NGRAM, le, 1, pm->e[ei], pm->he[ei], (size_t)T * NGH * ED * 4);
             edge(rj, eng_up[ei]);
         }

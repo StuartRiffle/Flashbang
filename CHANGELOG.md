@@ -6,6 +6,17 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The expert cache stays in RAM** (Windows): what the background preload read had the lowest memory priority, so it was the
+  first to go to the page file when RAM ran short, and replies stalled while it came back.
+
+### Changed
+
+- **DeepSeek V4.1 Flash answers prompts sooner** (Q2, 4090 + 3090, Ryzen 9 5950X): a short prompt alone has its first token after
+  0.98 s instead of 1.15, its experts split evenly over the CPU's workers. An 8K-token step of new text takes 8.35 s instead of
+  8.70, its first experts no longer read from the drive after n-gram rows that later layers need; Hy4.1 Flash's 5.92 instead of 6.08.
+
 ## [0.18.6] - 2026-12-30
 
 ### Fixed

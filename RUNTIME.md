@@ -286,6 +286,9 @@ lots over the whole step, the misses divided between the CPU and the stream (`ex
 differs: the ring has 8 parts of 4 slots (a bundle is up to about 10 MB), each layer's stream runs on the layer's own GPU, the
 GPU reads the Engram rows from pinned memory, and the CPU returns the sums of the tokens it computed rows for, not of all.
 
+The Engram rows of every module are queued at a step's start, behind the experts' reads (`Job::back`; HY's too): layer 0's CPU
+experts would otherwise wait for the rows of layer 14.
+
 The attention (`k_attn`) runs on the tensor cores, 32 queries against 64 keys at a time; steps of up to 128 tokens divide each
 head's keys over 2, 4 or 16 blocks, whose sums `k_attn_join` adds.
 
@@ -1178,6 +1181,8 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   it, down to 1 GiB, since a snapshot it drops is still on disk), filled by IO reads (`fio::BlobLru`).
   `preload` fills them at startup with the hottest non-resident experts, on their domain's CPUs (first touch); in the
   background its reads wait while a step's are in flight (`reading`), so a prompt that comes meanwhile has the drive.
+  On Windows its threads run in background mode but at normal memory priority: the pages a thread touches first keep its
+  priority, and those of a low one are the first Windows pages out when RAM runs short.
   `expert_preload_all` instead loads every bundle into one immutable store (no cache), on as many threads as IO workers. Under the cpu policy:
   - A miss of a step with prompt tokens evicts the lowest DRAM score (`drec`: the residency score with each step's
     units divided by its 1 + T / 32, so what a copy saves per unit of time), in order from a scan's 256 lowest. A
