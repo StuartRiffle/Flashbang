@@ -13,6 +13,9 @@ settings, packages or the engine protocol.
 
 ### Changed
 
+- **Fewer experts read from the drive**: an automatic expert cache (`expert_dram_mib` -1) also uses the RAM set aside for n-gram
+  rows and snapshots until they need it. DeepSeek V4.1 Flash Q2 with one stream reads 1.0 experts a token instead of 1.6
+  (4090 + 3090, 128 GB of RAM).
 - **DeepSeek V4.1 Flash answers prompts sooner** (Q2, 4090 + 3090, Ryzen 9 5950X): a short prompt alone has its first token after
   0.98 s instead of 1.15, its experts split evenly over the CPU's workers. An 8K-token step of new text takes 8.35 s instead of
   8.70, its first experts no longer read from the drive after n-gram rows that later layers need; Hy4.1 Flash's 5.92 instead of 6.08.

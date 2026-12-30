@@ -354,6 +354,14 @@ struct PinSlots {
 
     bool has(const void* p) const { return p >= base && p < base + size; }
 
+    size_t room() {   // the bytes free
+        lock_guard l(mu);
+        size_t n = 0;
+        for (auto& [at, len] : free)
+            n += len;
+        return n;
+    }
+
     void* take(size_t bytes) {   // null: not a bundle, or no range holds it
         if (heap::current != heap::Experts || bytes > most || bytes < most / 2)
             return nullptr;
@@ -491,6 +499,17 @@ struct BlobLru {
             lock_guard sl(sp->mu);
             sp->v.clear();
         }
+    }
+
+    // down to c bytes, for the system: the least recent blobs outside pinned memory (which stays the process's) go
+    void shrink(size_t c) {
+        lock_guard l(mu);
+        cap = c;
+        for (auto it = lru.end(); used > cap && it != lru.begin();)
+            if (auto e = std::prev(it); pins.has(e->second->data()))
+                it = e;
+            else
+                erase_locked(e->first);
     }
 
     // an n-byte blob for a load: a spare one of that size (a pinned one first), else a new one; returns to sp when its last

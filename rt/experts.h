@@ -267,6 +267,19 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             c->set_cap(full ? 0 : total / dram.size());
     }
 
+    // towards total bytes: up at once, down by at most `most` (a few bundles freed at a time)
+    void fit_dram(size_t total, size_t most) {
+        size_t cap = 0;
+        for (auto& c : dram)
+            cap += c->cap;
+        if (full || total / dram.size() * dram.size() == cap)
+            return;
+        if (total > cap)
+            return set_dram(total);
+        for (auto& c : dram)
+            c->shrink(std::max(total, cap > most ? cap - most : 0) / dram.size());
+    }
+
     uint64_t dram_hits() const {
         uint64_t n = full_hits.load();
         for (auto& c : dram)

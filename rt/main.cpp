@@ -2503,7 +2503,9 @@ int main(int argc, char** argv) {
     // the expert DRAM cache: expert_dram_mib, or (-1) every CPU expert as far as the RAM available at the start allows
     // beside the n-gram (a model with a table) and snapshot caches (which fill as they go) and the reserve; an auto
     // snapshot cache makes way for it, down to 1 GiB (a snapshot it drops is still on disk; an expert is read every miss)
+    // What those two do not use yet is the experts' meanwhile
     const bool ngram_tab = tc.model.find("per_layer_token_embd.weight");
+    fio::BlobLru* snapshot_cache = nullptr;
     auto cpu_room = [&](size_t& cpu) {   // the non-resident experts' bundles; returns the RAM for them and the snapshots
         cpu = 0;
         for (int l = 0; l < A::NL; l++)
@@ -2519,12 +2521,25 @@ int main(int argc, char** argv) {
         const size_t room = cpu_room(cpu);
         return std::clamp<size_t>(room > cpu ? room - cpu : 0, 1ull << 30, mib);
     };
+    size_t beside = 0;   // the RAM the engine takes beside its caches (4 GiB of it once it runs): not lent
+    auto lent = [&]() -> size_t {
+        size_t n = kv_dram();
+        if (snapshot_cache) {
+            lock_guard l(snapshot_cache->mu);
+            n -= std::min(n, snapshot_cache->used);
+        }
+        auto& t = tc.ngram;
+        lock_guard l(t.mu);
+        if (ngram_tab && !t.flat_n && t.nmax)
+            n += (size_t)((double)(t.nmax - t.used) / t.nmax * ((size_t)ngram_mib() << 20));
+        return n > beside ? n - beside : 0;
+    };
     auto expert_dram = [&]() -> size_t {
         if (cfg.i("expert_dram_mib") >= 0)
             return (size_t)cfg.i("expert_dram_mib") << 20;
         size_t cpu;
         const size_t room = cpu_room(cpu), kv = kv_dram();
-        return std::max<size_t>(std::min(cpu, room > kv ? room - kv : 0), 2ull << 30);
+        return std::max<size_t>(std::min(cpu, (room > kv ? room - kv : 0) + lent()), 2ull << 30);
     };
 
     if (!dense) {
@@ -2534,8 +2549,8 @@ int main(int argc, char** argv) {
         xc.domains(v, expert_dram());
         dxc.domains(v, 0);
         if (cfg.i("expert_dram_mib") < 0 && !xc.full)
-            printf("expert DRAM cache (auto): %.1f GiB of %.1f GiB available RAM (%.0f GiB in all, %.0f GiB kept free, snapshots "
-                   "%.1f GiB)\n",
+            printf("expert DRAM cache (auto): up to %.1f GiB of %.1f GiB available RAM (%.0f GiB in all, %.0f GiB kept free), less as "
+                   "n-gram rows and up to %.1f GiB of snapshots come\n",
                    expert_dram() / 1073741824.0, ram_avail / 1073741824.0, ram_total / 1073741824.0, ram_reserve(ram_total) / 1073741824.0,
                    kv_dram() / 1073741824.0);
 
@@ -2696,7 +2711,6 @@ int main(int argc, char** argv) {
     const auto* ng_table = tc.model.find("per_layer_token_embd.weight");
     memory_info += "],\"expert_bytes\":" + to_string(expert_bytes) + ",\"ngram_bytes\":" + to_string(ng_table ? ng_table->size : 0) +
                    ",\"layer_experts\":" + to_string(dense ? 0 : A::NE) + "}";
-    fio::BlobLru* snapshot_cache = nullptr;
     pump.graph_stats = [&] {
         string r = "[";
         for (int d = 0; d < ndev; d++)
@@ -2888,6 +2902,14 @@ int main(int argc, char** argv) {
 
     // preload: each domain's CPU experts into its cache (its own CPUs read them, so the memory is local), the n-gram table
     // when its cache holds all of it (read by threads over all the workers' CPUs: interleaved); `wait` blocks here
+    if (!dense && !xc.full && cfg.i("expert_dram_mib") < 0) {
+        size_t avail = 0, total = 0;
+        host_memory(avail, total);
+        const size_t want = expert_dram() + ram_reserve(total) + (4ull << 30), have = xc.dram_bytes() + fio::pins.room() + avail;
+        beside = want > have ? want - have : 0;
+        xc.set_dram(expert_dram());
+    }
+
     if (!dense && cfg.s("preload") != "off" && (!xc.full || tc.ngram.flat_n)) {
         const bool bg = cfg.s("preload") == "background" && !xc.upload;
         const uint64_t t0 = now_ns();
@@ -4040,7 +4062,7 @@ int main(int argc, char** argv) {
     };
 
     // settings from the front end
-    uint64_t t_save = now_ns(), t_sweep = t_save;   // the last stats save and KV sweep
+    uint64_t t_save = now_ns(), t_sweep = t_save, t_fit = t_save;   // the last stats save, KV sweep and fit_dram
     uint64_t t_graph_mem = t_save;
     bool reconf_pending = false;   // a drain-class setting changed: likewise, then rebuild the memory
     bool edits_pending = false;    // abliterated changed: likewise, then switch the edits
@@ -4288,6 +4310,11 @@ int main(int argc, char** argv) {
         }
 
         // housekeeping
+        if (!dense && now_ns() - t_fit > 20000000) {   // an auto expert cache makes way for the others as they fill
+            xc.fit_dram(expert_dram(), 64u << 20);
+            t_fit = now_ns();
+        }
+
         if (now_ns() - t_save > 30000000000ull) {   // routing counts
             xc.save();
             dxc.save();

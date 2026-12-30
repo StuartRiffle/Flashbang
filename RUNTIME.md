@@ -1178,7 +1178,10 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   `expert_dram_mib` split evenly; -1, the
   default: every CPU expert as far as the RAM available at the start allows beside the n-gram and snapshot caches and
   a reserve of an eighth of RAM, at least 16 GiB or a quarter of a smaller RAM; an auto snapshot cache makes way for
-  it, down to 1 GiB, since a snapshot it drops is still on disk), filled by IO reads (`fio::BlobLru`).
+  it, down to 1 GiB, since a snapshot it drops is still on disk), filled by IO reads (`fio::BlobLru`). What the n-gram and
+  snapshot caches do not use of their budgets, less the RAM the engine takes beside its caches (measured before the
+  preload, and 4 GiB for what it takes later), is the auto cache's meanwhile: as they fill, the conductor shrinks it, at most 64 MiB every 20 ms (`fit_dram`),
+  by the least recent bundles outside pinned memory, which would stay the process's.
   `preload` fills them at startup with the hottest non-resident experts, on their domain's CPUs (first touch); in the
   background its reads wait while a step's are in flight (`reading`), so a prompt that comes meanwhile has the drive.
   On Windows its threads run in background mode but at normal memory priority: the pages a thread touches first keep its

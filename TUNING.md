@@ -125,7 +125,11 @@ python tool\load.py --n 16                                        the same throu
   while serving and at the end of a bench) decide what the GPUs and the cache hold: a first start without them
   preloads arbitrary experts: on four RTX 5090s one stream of Q2 decoded 36 tok/s on a first start and 52 with the
   statistics of the runs before (95% of routings then on the GPUs), Q3 24.5 and 29.8. `expert_dram_mib -1` (the
-  default) takes what the RAM available at the start allows; set a number to leave room for other programs. Its split
+  default) takes what the RAM available at the start allows; set a number to leave room for other programs. A layer waits
+  for an expert in neither RAM nor VRAM, 2.2 ms a read from NVMe: one stream of Q2 read 1.6 a token with 76.6 GiB of cache and
+  waited for them 4.8% of its time (20.6 tok/s), 1.0 and 2.9% (21.1, within noise) with the 82 GiB auto takes while the n-gram
+  and snapshot caches are empty, 0.1 and 0.5% (21.2) with 93 GiB, too much for that machine (means of two runs each: 4090 + 3090, 128 GB of RAM, `--mode bench --streams 1 --gen 300
+  --preload wait --ngram-dram-mib 8192 --kv-dram-mib 8192`). Its split
   may only fall at layers 8, 14, 20, 24, 28, 32 or 36 (the startup line says when the benchmark's was moved), so it
   runs on at most 8 GPUs. Long prompts run the decoder only near their end and their cache points (RUNTIME.md 2.3): a
   16K-token prompt's first token in 213 s instead of 343 s (`FB_DSF_FULL_PREFILL=1` runs every layer; same output

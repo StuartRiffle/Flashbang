@@ -305,8 +305,8 @@ struct Config {
         add("expert_dram_mib", "-1", "live", "Caches", "int", "",
             "DRAM cache of expert bundles, MiB in all, split evenly over CPU domains (CPU policy: a prompt's misses evict the lowest DRAM "
             "scores, decode's the least recent, and a promotion's demoted expert comes back from the GPU); expert_host_copies also retains "
-            "uploaded experts here (0: read misses from the file; -1: auto, every CPU expert as far as RAM allows beside the other "
-            "caches, an auto kv_dram_mib making way down to 1 GiB, and a reserve of an eighth of RAM, at least 16 GiB or a quarter of "
+            "uploaded experts here (0: read misses from the file; -1: auto, every CPU expert as far as RAM allows beside what the "
+            "other caches hold at the time, an auto kv_dram_mib making way down to 1 GiB, and a reserve of an eighth of RAM, at least 16 GiB or a quarter of "
             "a smaller RAM; ignored with expert_preload_all)");
         add("ngram_dram_mib", "-1", "restart", "Caches", "int", "",
             "DRAM cache of n-gram table rows, MiB (0: read from the file every time; -1: auto, 1/32 of RAM, 512 to 4096); with a preload "
