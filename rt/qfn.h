@@ -2923,14 +2923,13 @@ template <class Sh> struct PipeT {
                     edge(up, unpack);
                     prev = unpack;
                 }
-                if (src->l0 == 0) {   // the step has left stage 0: tell the conductor
-                    Job* p0 = cpu1(K_PLAN, l, [s] {
-                        s->past0 = true;
-                        g_inbox.wake();
-                    });
+                // the step has left a stage: tell the conductor
+                Job* p0 = cpu1(K_PLAN, l, [s, m, l] {
+                    s->past = m->xc->L[l].gpu;
+                    g_inbox.wake();
+                });
 
-                    edge(down, p0);
-                }
+                edge(down, p0);
             }
 
             // the n-gram branch, ahead of its layer's mixer

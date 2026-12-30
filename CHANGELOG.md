@@ -13,6 +13,8 @@ settings, packages or the engine protocol.
 
 ### Changed
 
+- **Each GPU swaps experts while the others work**: with several GPUs and one stream, a GPU's experts move once the step has gone on
+  to the next GPU, not while it computes its own layers. The speed is the same.
 - **Fewer experts read from the drive**: an automatic expert cache (`expert_dram_mib` -1) also uses the RAM set aside for n-gram
   rows and snapshots until they need it. DeepSeek V4.1 Flash Q2 with one stream reads 1.0 experts a token instead of 1.6
   (4090 + 3090, 128 GB of RAM).

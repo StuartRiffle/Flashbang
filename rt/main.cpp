@@ -3537,7 +3537,7 @@ int main(int argc, char** argv) {
     auto in_stage0 = [&] {   // waves with a step in the first GPU's layers
         int n = 0;
         for (auto& f : fl)
-            n += ndev > 1 && f.s && !f.s->past0;
+            n += ndev > 1 && f.s && !f.s->past;
         return n;
     };
 
@@ -3554,8 +3554,9 @@ int main(int argc, char** argv) {
 
     // a step done: its accounting, and its segments' tokens into their sequences; returns its wave (its segments stay in
     // fl[w].segs until the caller is done with them)
-    Step* pstep = nullptr;     // the expert promotions in flight
-    uint32_t promo_fence = 0;  // their freed slots wait for the steps up to this id
+    vector<Step*> pstep(ndev, nullptr);     // per GPU: the expert promotions in flight
+    vector<uint32_t> promo_fence(ndev, 0);  // their freed slots wait for the steps up to this id to leave the GPU
+    auto promoting = [&] { return std::any_of(pstep.begin(), pstep.end(), [](Step* s) { return s != nullptr; }); };
     auto kept = [](const qfn::Seg& g) {   // the kept rows' samples (a dense model's step: out, out2)
         vector<int> o = g.outs;
         if (o.empty()) {
@@ -3637,7 +3638,7 @@ int main(int argc, char** argv) {
     // one wave at a time in stage 0: the next starts when the last one has moved on, so the waves pipeline
     auto stage0_busy = [&] {
         for (auto& f : fl)
-            if (ndev > 1 && f.s && !f.s->past0)
+            if (ndev > 1 && f.s && !f.s->past)
                 return true;
         return false;
     };
@@ -4429,12 +4430,12 @@ int main(int argc, char** argv) {
                            xc.duplicate_bytes());
             }
 
-            while (pstep)   // the promotions in flight, then the device residency against the host's
+            while (promoting())   // the promotions in flight, then the device residency against the host's
                 for (Step* s : pump.wait(2))
-                    if (s == pstep) {
+                    if (auto p = std::find(pstep.begin(), pstep.end(), s); p != pstep.end()) {
                         pump.account(s);
                         delete s;
-                        pstep = nullptr;
+                        *p = nullptr;
                     }
             if (!dense)
                 printf("bench: %llu expert promotions (%llu read from the files), residency check %s\n",
@@ -4684,7 +4685,7 @@ int main(int argc, char** argv) {
         bool any = false;
         for (auto& f : fl)
             any |= f.s != nullptr;
-        any |= !vsteps.empty() || pstep || (imager && imager->step);
+        any |= !vsteps.empty() || promoting() || (imager && imager->step);
         // nor a copy under way, or done since the loops above let go of theirs: its slot and pages are the old memory's
         any |= kv.inflight || !held.empty() || std::any_of(act.begin(), act.end(), [](auto& q) { return q->kv != nullptr; });
         if (!any && reconf_pending) {
@@ -4877,15 +4878,25 @@ int main(int argc, char** argv) {
             }
         }
 
-        // expert promotions alongside the steps: a plan when the last one is done and every step in flight began after it
-        // (planned behind the steps just launched: their first copies go ahead of its)
-        if (!dense && !xc.upload && cfg.b("promote") && !pstep && !reconf_pending && !edits_pending) {
-            bool clear = true;
-            for (auto& f : fl)
-                clear &= !f.s || f.s->id > promo_fence;
-            if (clear && (pstep = xc.plan_promote(&io, gpu, next_id)))
-                next_id++, submit(pstep);
-        }
+        // expert promotions alongside the steps: a GPU's plan when its last one is done and every step in flight began after
+        // it or has left the GPU (planned behind the steps just launched: their first copies go ahead of its). A lone
+        // decoding step's not while it is on the GPU: each GPU swaps while the others work
+        if (!dense && !xc.upload && cfg.b("promote") && !reconf_pending && !edits_pending)
+            for (int g = 0; g < ndev; g++) {
+                bool clear = !pstep[g], here = false;
+                int running = 0;
+                for (auto& f : fl)
+                    if (f.s) {
+                        const int past = f.s->past;
+                        clear &= f.s->id > promo_fence[g] || past > g;
+                        here |= past == g && !f.s->prefill;
+                        running++;
+                    }
+                if (ndev > 1 && running == 1 && here)
+                    continue;
+                if (clear && (pstep[g] = xc.plan_promote(&io, gpu, next_id, g)))
+                    next_id++, submit(pstep[g]);
+            }
 
         for (Step* s : retired)
             delete s;
@@ -4894,12 +4905,12 @@ int main(int argc, char** argv) {
 
         // finished steps: images encoded; the sampled tokens to their sequences and the front end
         for (Step* s : pump.wait(2)) {
-            if (s == pstep) {
+            if (auto p = std::find(pstep.begin(), pstep.end(), s); p != pstep.end()) {
                 pump.promoted(s);
                 pump.account(s);
                 delete s;
-                pstep = nullptr;
-                promo_fence = next_id - 1;
+                *p = nullptr;
+                promo_fence[p - pstep.begin()] = next_id - 1;
                 continue;
             }
 

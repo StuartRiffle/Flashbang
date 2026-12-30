@@ -2140,15 +2140,13 @@ struct Pipe {
                     edge(up, unpack);
                     prev = unpack;
                 }
-                if (src->l0 == 0) {
-                    Job* p0 = add_job(s, stages[0]->cpu, K_PLAN, l);
-                    p0->cpu = [s](Job&, int) {
-                        s->past0 = true;
-                        g_inbox.wake();
-                    };
+                Job* p0 = add_job(s, stages[0]->cpu, K_PLAN, l);
+                p0->cpu = [s, m, l](Job&, int) {
+                    s->past = m->xc->L[l].gpu;
+                    g_inbox.wake();
+                };
 
-                    edge(down, p0);
-                }
+                edge(down, p0);
             }
 
             if (m->eng[l] >= 0) {

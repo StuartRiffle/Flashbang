@@ -153,7 +153,10 @@ python tool\load.py --n 16                                        the same throu
   tok/s instead of 19.3 (the same command, three runs each). Those copies are ready at once and queued ahead of the next step's
   first ones: GPU 0's first kernel came 1.4 ms after the step's start (mean; at most 10). One at a time and planned behind the
   step: 0.4 ms, 20.3 tok/s instead of 19.3, a step 2.0 ms shorter with the misses and file reads accounted for (2.6 ms of 65 on
-  the 3090 alone). Holding them until a GPU is past its layers gained nothing more.
+  the 3090 alone). A plan a GPU, each while the others work, moves the cost and does not lower it: none of GPU 0's copies run
+  during its own layers instead of 48%, its part of a step is 10% shorter and GPU 1's as much longer, where they now slow the CPU's
+  experts; one stream 21.0 tok/s before and after, four 42.0 and 42.4 (two runs each, 4090 + 3090, `--mode bench --streams 1 --gen
+  300` and `--streams 4 --gen 130`, `--preload wait --expert-dram-mib 76000`).
   A short prompt's rows are uneven over its experts: split so that no chunk is more than half a worker's share, a 43-token
   prompt's first token comes after 0.98 s instead of 1.15, a layer's CPU leg 23 ms instead of 28 (4090 + 3090, `--mode bench
   --streams 1 --promote 0 --mtp 0 --preload wait --expert-dram-mib 75000`, the same output hash). Beside other steps the split

@@ -1058,7 +1058,7 @@ struct Pipe {
                 if (src.l0 == 0) {   // the step has left stage 0: tell the conductor
                     Job* p0 = add_job(s, m0->cpu, K_PLAN, l);
                     p0->cpu = [s](Job&, int) {
-                        s->past0 = true;
+                        s->past = 1;
                         g_inbox.wake();
                     };
 

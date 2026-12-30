@@ -174,7 +174,7 @@ struct Step {
     uint64_t t0 = 0;               // planned (ns)
     vector<unique_ptr<Job>> jobs;
     atomic<int> left{ 0 };         // jobs not done
-    atomic<bool> past0{ false };   // its stage-0 work is done (the conductor starts the next wave then)
+    atomic<int> past{ 0 };         // the stages whose work is done (after the first the conductor starts the next wave)
     atomic<int> cpu_rows{ 0 };     // routings its CPU experts compute, over the layers (QFN)
     uint64_t mtp_t0 = 0, mtp_ns = 0;   // DSpark's draft pass: its start, its time (sampled to drafts, ns)
 };
@@ -192,7 +192,7 @@ struct Inbox {
     mutex mu;
     condition_variable cv;
     deque<Step*> done;
-    bool poke = false;   // wake the conductor without a step (requests, settings, stage 0 left)
+    bool poke = false;   // wake the conductor without a step (requests, settings, a stage left)
 
     void post(Step* s) {
         {

@@ -1270,7 +1270,7 @@ struct Pipe {
                 if (src == stages[0]) {
                     Job* p0 = add_job(s, stages[0]->cpu, K_PLAN, l);
                     p0->cpu = [s](Job&, int) {
-                        s->past0 = true;
+                        s->past = 1;
                         g_inbox.wake();
                     };
                     edge(down, p0);

@@ -1219,15 +1219,13 @@ struct Pipe {
                     edge(up, unpack);
                     prev = unpack;
                 }
-                if (src->l0 == 0) {
-                    Job* p0 = add_job(s, stages[0]->cpu, K_PLAN, l);
-                    p0->cpu = [s](Job&, int) {
-                        s->past0 = true;
-                        g_inbox.wake();
-                    };
+                Job* p0 = add_job(s, stages[0]->cpu, K_PLAN, l);
+                p0->cpu = [s, m, l](Job&, int) {
+                    s->past = m->xc->L[l].gpu;
+                    g_inbox.wake();
+                };
 
-                    edge(down, p0);
-                }
+                edge(down, p0);
             }
 
             Job* mix = gpu(*m, K_QSA, l, [m, l, T](cudaStream_t q) { m->run(l * 8, T, q, [=](cudaStream_t sq) { m->mixer(l, T, sq); }); });

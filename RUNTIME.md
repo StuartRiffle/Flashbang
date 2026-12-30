@@ -858,7 +858,7 @@ in 96.0% and the Q2 in 87%.
   `on_launch`, `on_done` hold the edges. A GPU job's `gpu(job, stream)` enqueues work; a CPU job's `cpu(job, item)`
   runs one of `items` work items, and `prep(job)` runs once on release (it may set `items` from data, e.g. the
   routing). Workers take items from an atomic counter; whoever finishes the last completes the job.
-- `Step`: its jobs and a count of those not done; `past0` when it has left stage 0.
+- `Step`: its jobs and a count of those not done; `past`, the stages it has left.
 - `edge(a, b)`: same GPU lane: a *launch* edge (stream order, or `cudaStreamWaitEvent` across that GPU's streams;
   nothing waits on the host). Anything else: a *completion* edge, released by whichever thread sees `a` finish.
 - A sequence is in at most one step in flight, so there are no edges between steps.
@@ -920,7 +920,7 @@ mixer L+1 ...
 ### 3.4 The whole step
 
 - Per stage: the metadata copy (and fresh slots' state reset) ahead of its first compute job.
-- Stage boundary: residual d2h into the next stage's pinned `hR`, then h2d. Leaving stage 0 sets `past0` and wakes
+- Stage boundary: residual d2h into the next stage's pinned `hR`, then h2d. Leaving a stage sets `past` and wakes
   the conductor (it may start another wave there).
 - End: head over the logit rows, logits d2h (f32), sampling on the CPU (one item per sampled segment), then the
   MTP pass when drafting: the CPU lays out every row whose next token is now known with that token's embedding, the
@@ -981,8 +981,9 @@ loop:
   each idle wave, longest idle first, while stage 0 has room (stage0_waves): end cancelled / full sequences,
       grow or park at page boundaries, rebalance (decoders off prompt waves), build() and launch() its step
   each still idle wave no other sequence calls home, while stage 0 has room: a prompt's next chunk chained to its last one
-  CPU-policy expert promotions: a plan when none is in flight and every running step began after the last one ended
-      (behind the steps just launched, whose first copies go ahead of its)
+  CPU-policy expert promotions, a plan a GPU: when none of the GPU's is in flight and every running step began after its
+      last one ended or has left the GPU (Step::past); a lone decoding step's not while it is on the GPU, so each GPU swaps
+      while the others work (behind the steps just launched, whose first copies go ahead of its)
   wait up to 2 ms for finished steps: commit tokens, reply, take snapshots
 ```
 
@@ -1233,7 +1234,7 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
 2. The state a step touches belongs to its sequences, each in at most one step.
 3. A job starts only when its inputs are complete, or ordered before it on the same GPU.
 4. Slot ownership spans GPU completion: upload policies hold the layer's gate; promotions write only a spare slot and
-   reuse a freed one after every step that began before its patch; reconfigurations run with nothing in flight.
+   reuse a freed one after every step that began before its patch is done or has left the GPU; reconfigurations run with nothing in flight.
 5. A copy holds its sequence (or a finished one's slot and pages) until it is done.
 
 ## 7. KV snapshots (`rt/kvstore.h`)

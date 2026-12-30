@@ -2343,14 +2343,12 @@ struct Pipe {
                     edge(up, unpack);
                     prev = unpack;
                 }
-                if (src->l0 == 0) {
-                    Job* p0 = cpu1(K_PLAN, l, [s] {
-                        s->past0 = true;
-                        g_inbox.wake();
-                    });
+                Job* p0 = cpu1(K_PLAN, l, [s, m, l] {
+                    s->past = m->xc->L[l].gpu;
+                    g_inbox.wake();
+                });
 
-                    edge(down, p0);
-                }
+                edge(down, p0);
             }
 
             if (m->eng[l] >= 0) {
