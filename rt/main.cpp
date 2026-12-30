@@ -4674,15 +4674,6 @@ int main(int argc, char** argv) {
             edits_pending = false;
         }
 
-        // expert promotions alongside the steps: a plan when the last one is done and every step in flight began after it
-        if (!dense && !xc.upload && cfg.b("promote") && !pstep && !reconf_pending && !edits_pending) {
-            bool clear = true;
-            for (auto& f : fl)
-                clear &= !f.s || f.s->id > promo_fence;
-            if (clear && (pstep = xc.plan_promote(&io, gpu, next_id)))
-                next_id++, submit(pstep);
-        }
-
         // the image's next step; its kernels share a GPU of the language model's while that has work
         if (imager) {
             imager->lane->shared = !extra && (!act.empty() || !vsteps.empty());
@@ -4855,6 +4846,16 @@ int main(int argc, char** argv) {
                 launch(w, segs, q->chain);
                 break;
             }
+        }
+
+        // expert promotions alongside the steps: a plan when the last one is done and every step in flight began after it
+        // (planned behind the steps just launched: their first copies go ahead of its)
+        if (!dense && !xc.upload && cfg.b("promote") && !pstep && !reconf_pending && !edits_pending) {
+            bool clear = true;
+            for (auto& f : fl)
+                clear &= !f.s || f.s->id > promo_fence;
+            if (clear && (pstep = xc.plan_promote(&io, gpu, next_id)))
+                next_id++, submit(pstep);
         }
 
         for (Step* s : retired)

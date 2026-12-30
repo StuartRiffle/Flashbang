@@ -830,6 +830,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
 
             Job* up = add_job(s, gpu[y.gpu], K_COPY, l, 1);
             up->what = C_XIN;
+            up->back = true;
             uint8_t* dst = y.slab + (size_t)to * y.bytes;
             up->gpu = [dst, buf, nb, trade](Job&, void* st) {
                 const Trade& x = trade();
@@ -849,6 +850,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
                 const uint8_t* src = y.slab + (size_t)from * y.bytes;
                 Job* dn = add_job(s, gpu[y.gpu], K_COPY, l, 2);
                 dn->what = C_XOUT;
+                dn->back = true;
                 dn->gpu = [bb, src, nb, trade](Job&, void* st) {
                     uint8_t* b = trade().b->data();
                     CK(cudaMemcpyAsync(fio::pins.has(b) ? b : bb, src, nb, cudaMemcpyDeviceToHost, (cudaStream_t)st));

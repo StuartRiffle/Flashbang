@@ -940,10 +940,12 @@ mixer L+1 ...
 - **GPU lane**: one thread per GPU. Streams: compute (the thread's per-thread default stream, where fbcu launches),
   h2d, d2h. Launches every ready job, oldest step first, except that while some stream decodes at most
   `prefill_kernels` compute jobs of prompt work (steps with prompt tokens) are in flight, so a decoding step's kernel
-  waits behind that many of a prompt's kernels rather than its queued layers. With `drafts_first` (auto: GLM) the last GPU
-  starts no later step's layers between a step's head and its DFlash2 pass, while the step samples: queued there they would
-  all run before the pass, and the wave's next step, which needs its drafts, would leave the first GPU idle. An image model's
-  pieces are not in that order: one goes first when it is due, else not at all (2.8). Every job records an end event;
+  waits behind that many of a prompt's kernels rather than its queued layers. A promotion's copies (`Job::back`) go one at a
+  time behind every other ready job: queued together they would hold up the next step's metadata and embeddings. With
+  `drafts_first` (auto: GLM) the last GPU starts no later step's layers between a step's head and its DFlash2 pass, while
+  the step samples: queued there they would all run before the pass, and the wave's next step, which needs its drafts,
+  would leave the first GPU idle. An image model's pieces are not in that order: one goes first when it is due, else not
+  at all (2.8). Every job records an end event;
   polls them for completion; yields for `poll_spin_us` with nothing done, then naps up to `poll_max_us`. Event times
   are mapped to the host clock through a reference event. A GeForce card under WDDM has one copy engine for both
   directions, so an upload can wait behind downloads queued before it (the last GPU's logits, for one), and the driver
@@ -972,11 +974,12 @@ loop:
   finished copies: parked streams to the back of the queue, restores done, held slots released
   admit from the queue head while a slot and its pages are free (resume from a snapshot when one matches)
   nothing in flight: reconfigure (drain settings)
-  CPU-policy expert promotions: a plan when none is in flight and every running step began after the last one ended
   the image model's next step when its last one is done (2.8)
   each idle wave, longest idle first, while stage 0 has room (stage0_waves): end cancelled / full sequences,
       grow or park at page boundaries, rebalance (decoders off prompt waves), build() and launch() its step
   each still idle wave no other sequence calls home, while stage 0 has room: a prompt's next chunk chained to its last one
+  CPU-policy expert promotions: a plan when none is in flight and every running step began after the last one ended
+      (behind the steps just launched, whose first copies go ahead of its)
   wait up to 2 ms for finished steps: commit tokens, reply, take snapshots
 ```
 

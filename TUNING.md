@@ -146,7 +146,10 @@ python tool\load.py --n 16                                        the same throu
   means of three runs each: 4090 + 3090, `--mode bench --streams 1 --gen 256 --mtp 0 --preload wait --expert-dram-mib 75000`).
   A leg takes about 0.2 ms and 0.27 ms a missed expert, the workers 70 - 94% busy, and about 1.6 times as long while a promotion
   copies its bundles in RAM. Copied from and to the pinned cache instead (6.3), 380 legs of a run met such a copy, not 1300: 19.8
-  tok/s instead of 19.3 (the same command, three runs each).
+  tok/s instead of 19.3 (the same command, three runs each). Those copies are ready at once and queued ahead of the next step's
+  first ones: GPU 0's first kernel came 1.4 ms after the step's start (mean; at most 10). One at a time and planned behind the
+  step: 0.4 ms, 20.3 tok/s instead of 19.3, a step 2.0 ms shorter with the misses and file reads accounted for (2.6 ms of 65 on
+  the 3090 alone). Holding them until a GPU is past its layers gained nothing more.
   **One 24 GB GPU** (Q2 of 1214 on a 3090, 5950X, 128 GB of DDR4-3200): `--vision 0 --mtp 0 --context 32768 --slots 32
   --kv-pages 640 --expert-spares 1 --reserve-mib 0,400 --expert-dram-mib 96000 --ngram-dram-mib 1024` holds 1711 experts
   on the GPU and leaves 11 - 13 GiB of RAM free. Stories (`tool/bench_api.py --prose

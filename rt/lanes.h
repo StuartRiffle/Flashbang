@@ -443,6 +443,8 @@ struct GpuLane : Lane {
     mutex mu;
     condition_variable cv;
     deque<Job*> q;                 // ready jobs
+    deque<Job*> bq;                // ready copies of the promotions (Job::back), one in flight, behind every other job
+    int back_runs = 0;
     deque<Job*> fl[3];             // per stream: launched jobs, not seen finished yet
     uint64_t last_end[3] = {};     // per stream: the end of the last job seen finished
     double pace[3] = {};           // per stream: the fastest large copy's ns a byte (0: none seen)
@@ -494,7 +496,7 @@ struct GpuLane : Lane {
     void push(Job* j) override {
         {
             lock_guard l(mu);
-            q.push_back(j);
+            (j->back ? bq : q).push_back(j);
         }
 
         cv.notify_one();
@@ -643,6 +645,9 @@ struct GpuLane : Lane {
                     if (it != q.end()) {
                         j = *it;
                         q.erase(it);
+                    } else if (back_due()) {
+                        j = bq.front();
+                        bq.pop_front();
                     }
                 }
 
@@ -678,10 +683,13 @@ struct GpuLane : Lane {
             } else {
                 misses = 0;
                 unique_lock l(mu);
-                cv.wait_for(l, std::chrono::milliseconds(2), [&] { return !q.empty(); });
+                cv.wait_for(l, std::chrono::milliseconds(2), [&] { return !q.empty() || back_due(); });
             }
         }
     }
+
+    // a promotion's copy: one at a time, so that a step's own waits behind one at most
+    bool back_due() const { return !bq.empty() && !back_runs; }
 
     void launch(Job* j) {
         const int k = j->stream;
@@ -693,6 +701,7 @@ struct GpuLane : Lane {
         // streams is the same within noise as with events only where the host or another stream needs one)
         j->ev[1] = take();
         prompt_runs += prompt(j) && k == 0;
+        back_runs += j->back;
         image_runs += image(j);
         if (j->hold)
             held = j->hold == 1 && drafts_first ? j->st : nullptr;
@@ -734,6 +743,7 @@ struct GpuLane : Lane {
             j->t_start = std::max(j->t_start, j->t_end - (uint64_t)(20000 + j->aux * (pace[k] ? pace[k] : 1.0 / 8)));
 
         prompt_runs -= prompt(j) && k == 0;
+        back_runs -= j->back;
         if (image(j)) {
             const double ns = (double)(j->t_end - j->t_start);
             image_runs--;
