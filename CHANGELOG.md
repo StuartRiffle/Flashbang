@@ -6,6 +6,20 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.18.5] - 2026-12-29
+
+### Changed
+
+- **Moving experts into VRAM holds up decoding less**: with DeepSeek V4.1 Flash and Hy4.1 Flash the experts' copies no longer
+  delay the start of a layer's CPU experts (0.04 ms instead of 0.40), and most of them no longer pass through a second buffer
+  in RAM, which slowed the CPU's work meanwhile. DeepSeek's Q2 writes about 3% faster with one stream (19.8 tokens a second
+  instead of 19.3; 4090 + 3090, Ryzen 9 5950X).
+
+### Fixed
+
+- An expert on its way into VRAM left the RAM cache before the GPU could use it, so steps in between read it from the disk
+  again (every mixture-of-experts model with experts on the CPU).
+
 ## [0.18.4] - 2026-12-29
 
 ### Added
