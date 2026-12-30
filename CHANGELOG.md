@@ -6,6 +6,14 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.18.6] - 2026-12-30
+
+### Fixed
+
+- **Steps start on time while experts move into VRAM**: since 0.18.5 their copies went ahead of a step's own first ones, which
+  held up its first layer by 1 ms on average and up to 10. They now go one at a time, behind the step's. DeepSeek V4.1 Flash Q2
+  writes at 20.3 tokens a second with one stream instead of 19.3 (4090 + 3090, Ryzen 9 5950X).
+
 ## [0.18.5] - 2026-12-29
 
 ### Changed
