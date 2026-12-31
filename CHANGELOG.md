@@ -6,6 +6,8 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+## [0.18.7] - 2026-12-31
+
 ### Fixed
 
 - **The expert cache stays in RAM** (Windows): what the background preload read had the lowest memory priority, so it was the
